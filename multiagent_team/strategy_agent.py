@@ -40,10 +40,10 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "BTCUSD": {
         "symbol": "BTCUSD",
         "max_spread_pct": 0.05,       # Institutional liquidity on BTC
-        "target_rr_ratio": 2.0,
+        "target_rr_ratio": 2.5,
         "min_confluence_score": 80,   # High-conviction primary alpha floor
-        "atr_stop_min_mult": 0.40,
-        "atr_stop_max_mult": 3.5,
+        "atr_stop_min_mult": 0.30,
+        "atr_stop_max_mult": 1.80,
         "fvg_min_gap_pct": 0.03,
         "pivot_window": 2,
         "is_primary": True,
@@ -52,10 +52,10 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "ETHUSD": {
         "symbol": "ETHUSD",
         "max_spread_pct": 0.07,
-        "target_rr_ratio": 2.0,
+        "target_rr_ratio": 2.5,
         "min_confluence_score": 80,   # High-conviction primary alpha floor
-        "atr_stop_min_mult": 0.40,
-        "atr_stop_max_mult": 3.5,
+        "atr_stop_min_mult": 0.30,
+        "atr_stop_max_mult": 1.80,
         "fvg_min_gap_pct": 0.04,
         "pivot_window": 2,
         "is_primary": True,
@@ -64,10 +64,10 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "XAUUSD": {
         "symbol": "XAUUSD",
         "max_spread_pct": 0.10,       # Gold market microstructure
-        "target_rr_ratio": 2.4,
+        "target_rr_ratio": 2.5,
         "min_confluence_score": 84,   # Stricter filter on Gold to avoid chop
-        "atr_stop_min_mult": 0.40,
-        "atr_stop_max_mult": 3.5,
+        "atr_stop_min_mult": 0.30,
+        "atr_stop_max_mult": 1.80,
         "fvg_min_gap_pct": 0.03,
         "pivot_window": 2,
         "is_primary": True,
@@ -76,10 +76,10 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "SOLUSD": {
         "symbol": "SOLUSD",
         "max_spread_pct": 0.12,       # Higher altcoin volatility & spread
-        "target_rr_ratio": 2.5,
+        "target_rr_ratio": 2.8,
         "min_confluence_score": 85,   # Only A+ altcoin setups
-        "atr_stop_min_mult": 0.40,
-        "atr_stop_max_mult": 3.5,
+        "atr_stop_min_mult": 0.30,
+        "atr_stop_max_mult": 1.80,
         "fvg_min_gap_pct": 0.05,
         "pivot_window": 2,
         "is_primary": False,
@@ -88,10 +88,10 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "XRPUSD": {
         "symbol": "XRPUSD",
         "max_spread_pct": 0.15,
-        "target_rr_ratio": 2.5,
+        "target_rr_ratio": 2.8,
         "min_confluence_score": 85,
-        "atr_stop_min_mult": 0.40,
-        "atr_stop_max_mult": 3.5,
+        "atr_stop_min_mult": 0.30,
+        "atr_stop_max_mult": 1.80,
         "fvg_min_gap_pct": 0.05,
         "pivot_window": 2,
         "is_primary": False,
@@ -100,10 +100,10 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "DEFAULT": {
         "symbol": "DEFAULT",
         "max_spread_pct": 0.15,
-        "target_rr_ratio": 2.5,
+        "target_rr_ratio": 2.8,
         "min_confluence_score": 85,
-        "atr_stop_min_mult": 0.40,
-        "atr_stop_max_mult": 3.5,
+        "atr_stop_min_mult": 0.30,
+        "atr_stop_max_mult": 1.80,
         "fvg_min_gap_pct": 0.04,
         "pivot_window": 2,
         "is_primary": False,
@@ -571,16 +571,29 @@ class StrategyAgent:
         sl = float(hp_setup.get("stop_loss_price") or 0.0)
         tp = float(hp_setup.get("take_profit_price") or 0.0)
 
-        # If SL not provided by hp_setup, derive technically from swing structure or ATR
+        # If SL not provided by hp_setup, derive tightly from Order Block / swing structure or ATR
+        ob_1h_pre = analysis.get("order_blocks") or {}
+        ob_15m_pre = (macro_15m.get("order_blocks") if macro_15m else {}) or {}
+        active_ob_pre = (ob_15m_pre.get("active_retest_ob") if ob_15m_pre.get("retest_active") else None) or (
+            ob_1h_pre.get("active_retest_ob") if ob_1h_pre.get("retest_active") else None
+        )
         if sl <= 0 or sl == entry:
             if side == "buy":
-                raw_support = smc_15m["recent_swing_low"] if smc_15m["recent_swing_low"] > 0 else (entry - atr_15m)
-                sl = min(raw_support, entry - (0.50 * atr_15m)) - (0.10 * atr_15m)
+                if active_ob_pre and active_ob_pre.get("type") == "BULLISH_OB" and float(active_ob_pre.get("low", 0)) < entry:
+                    sl = float(active_ob_pre["low"]) - (0.08 * atr_15m)
+                else:
+                    raw_support = smc_15m["recent_swing_low"] if smc_15m["recent_swing_low"] > 0 else (entry - 0.70 * atr_15m)
+                    sl = max(raw_support - (0.08 * atr_15m), entry - (0.95 * atr_15m))
+                    sl = min(sl, entry - (0.35 * atr_15m))
             else:
-                raw_resistance = smc_15m["recent_swing_high"] if smc_15m["recent_swing_high"] > 0 else (entry + atr_15m)
-                sl = max(raw_resistance, entry + (0.50 * atr_15m)) + (0.10 * atr_15m)
+                if active_ob_pre and active_ob_pre.get("type") == "BEARISH_OB" and float(active_ob_pre.get("high", 0)) > entry:
+                    sl = float(active_ob_pre["high"]) + (0.08 * atr_15m)
+                else:
+                    raw_resistance = smc_15m["recent_swing_high"] if smc_15m["recent_swing_high"] > 0 else (entry + 0.70 * atr_15m)
+                    sl = min(raw_resistance + (0.08 * atr_15m), entry + (0.95 * atr_15m))
+                    sl = max(sl, entry + (0.35 * atr_15m))
 
-        # Hard Veto E: Stop Loss Orientation
+        # Hard Veto E: Stop Loss Orientation (must run before Tight SL Cap so inverted SLs are never silently flipped)
         if side == "buy" and sl >= entry:
             reason = f"Structural stop loss (${sl:.4f}) is above or at entry (${entry:.4f}) for buy order."
             self._record_rejection(symbol, reason, "INVALID_SL_VETO")
@@ -590,6 +603,11 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "INVALID_SL_VETO")
             return None
 
+        # Tight SL Cap: keep SL distance low (<= min(1.50 * ATR, 0.90% of entry)) for maximum risk efficiency
+        max_sl_dist = min(1.50 * atr_15m, entry * 0.0090) if (atr_15m > 0 and entry > 0) else (entry * 0.0090)
+        if entry > 0 and max_sl_dist > 0 and abs(entry - sl) > max_sl_dist:
+            sl = round(entry - max_sl_dist, 4) if side == "buy" else round(entry + max_sl_dist, 4)
+
         stop_distance = abs(entry - sl)
         atr_multiple = round(stop_distance / atr_15m, 2) if atr_15m > 0 else 1.0
 
@@ -597,11 +615,9 @@ class StrategyAgent:
         min_atr_mult = cfg["atr_stop_min_mult"]
         max_atr_mult = cfg["atr_stop_max_mult"]
         stop_pct = (stop_distance / entry) if entry > 0 else 0.0
-        if cfg.get("is_primary") and stop_pct <= 0.0160:
-            max_atr_mult = max(max_atr_mult, 3.5)
 
-        # Micro-stop protection: reject only if stop is both sub-ATR AND dangerously tight in percentage terms (< 0.80%)
-        if atr_multiple < min_atr_mult and stop_pct < 0.0080:
+        # Micro-stop protection: reject only if stop is both sub-ATR AND dangerously tight (< 0.35%)
+        if atr_multiple < min_atr_mult and stop_pct < 0.0035:
             reason = f"Stop loss distance (${stop_distance:.2f}) is only {atr_multiple:.2f}x ATR (< {min_atr_mult:.2f}x ATR of ${atr_15m:.2f}). Highly vulnerable to noise stop-outs."
             self._record_rejection(symbol, reason, "MICRO_STOP_VETO", {"atr_multiple": atr_multiple, "min_required": min_atr_mult})
             return None
@@ -771,6 +787,32 @@ class StrategyAgent:
                 if "SUPPORT BULLISH FVG" not in thesis:
                     thesis = f"⚠️ [SUPPORT BULLISH FVG DEMAND NEARBY] {thesis}"
 
+        # Category D2: Institutional Order Block (OB) Retest & Supply/Demand Confluence
+        ob_1h = analysis.get("order_blocks") or {}
+        ob_15m = (macro_15m.get("order_blocks") if macro_15m else {}) or {}
+        ob_data = ob_15m if (ob_15m and ob_15m.get("retest_active")) else ob_1h
+        ob_retest_type = ob_data.get("retest_type", "NONE")
+        ob_wick_rej = bool(ob_data.get("wick_rejection", False))
+        nearest_bull_ob = ob_data.get("nearest_bullish_ob")
+        nearest_bear_ob = ob_data.get("nearest_bearish_ob")
+        bull_ob_dist = ob_data.get("bullish_ob_distance_pct")
+        bear_ob_dist = ob_data.get("bearish_ob_distance_pct")
+        ob_boost = 0
+        if side == "buy":
+            if ob_retest_type == "BULLISH_OB_RETEST":
+                ob_boost += 10 if ob_wick_rej else 7
+                if "BULLISH OB" not in thesis:
+                    thesis = f"🧱 [BULLISH ORDER BLOCK RETEST] {thesis}"
+            if nearest_bear_ob and bear_ob_dist is not None and bear_ob_dist <= 0.35:
+                ob_boost -= 6
+        else:
+            if ob_retest_type == "BEARISH_OB_RETEST":
+                ob_boost += 10 if ob_wick_rej else 7
+                if "BEARISH OB" not in thesis:
+                    thesis = f"🧱 [BEARISH ORDER BLOCK RETEST] {thesis}"
+            if nearest_bull_ob and bull_ob_dist is not None and bull_ob_dist <= 0.35:
+                ob_boost -= 6
+
         # Category E: 5M Entry Trigger, ATR Stop & VWAP Momentum
         atr_boost = 0
         if 0.70 <= atr_multiple <= 1.50:
@@ -933,12 +975,12 @@ class StrategyAgent:
             total_normalized_score = (
                 base_score + (10 if is_primary else 0) +
                 atr_boost + vwap_boost + macd_boost +
-                liq_boost + fvg_boost + order_flow_boost + pat_adj
+                liq_boost + fvg_boost + ob_boost + order_flow_boost + pat_adj
             )
         else:
             total_normalized_score = (
                 score_1h + score_15m +
-                liq_boost + fvg_boost +
+                liq_boost + fvg_boost + ob_boost +
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
@@ -1083,8 +1125,10 @@ class StrategyAgent:
                 "liquidity_detail": f"BSL: ${nearest_bsl:,.2f} | SSL: ${nearest_ssl:,.2f} | State: {liq_structure} | Spread: {spread_pct:.3f}%",
                 "atr_detail": f"15m ATR: ${atr_15m:,.2f} | SL Multiple: {atr_multiple:.2f}x ATR",
                 "fvg_detail": f"Retest: {retest_type} (CE: {'YES' if ce_tested else 'NO'} | Wick: {'YES' if wick_rejection else 'NO'})",
+                "order_block_detail": f"OB: {ob_retest_type} (Wick: {'YES' if ob_wick_rej else 'NO'} | BullOBs: {ob_data.get('active_bullish_count', 0)} | BearOBs: {ob_data.get('active_bearish_count', 0)})",
                 "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})"
-            }
+            },
+            "order_block_profile": ob_data
         }
 
     def find_best_candidates(self, scan_results: Dict[str, Any]) -> List[Dict[str, Any]]:

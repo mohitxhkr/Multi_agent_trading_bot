@@ -73,7 +73,7 @@ class MultiAgentTradingOrchestrator:
         self.telegram_bot._active_orchestrator = self
 
         self.risk_manager = RiskManager(
-            max_risk_per_trade_pct=float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.05")),
+            max_risk_per_trade_pct=float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.02")),
             max_dollar_risk_per_trade=float(os.getenv("MAX_DOLLAR_RISK_PER_TRADE", "25.00")),
             max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "3")),
             max_daily_drawdown_pct=float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.03")),
@@ -659,7 +659,6 @@ class MultiAgentTradingOrchestrator:
                     try:
                         if hasattr(self, "telegram_bot") and getattr(self.telegram_bot, "is_configured", False):
                             side_val = "buy" if status == "TESTING_BREAKOUT" else "sell"
-                            asset_lev = int(os.getenv("BTC_LEVERAGE", "50")) if "BTC" in sym else int(os.getenv("ALT_LEVERAGE", "25"))
                             sl_p = float(plan.get("stop_loss_price", 0.0))
                             tp_p = float(plan.get("take_profit_price", 0.0))
                             planned_rr = float(plan.get("planned_rr", 2.3))
@@ -703,7 +702,7 @@ class MultiAgentTradingOrchestrator:
                                     logger.info(f"Level breakout proposal {sym} {side_val.upper()} vetoed by Time Machine (low win rate/edge): {tm_res.get('reason')}")
                                     continue
 
-                                decision = self.risk_gatekeeper.evaluate_candidate(b_cand, leverage=asset_lev)
+                                decision = self.risk_gatekeeper.evaluate_candidate(b_cand)
                                 for k, v in b_cand.items():
                                     if k not in decision or decision[k] is None:
                                         decision[k] = v
@@ -1153,8 +1152,7 @@ class MultiAgentTradingOrchestrator:
         reject_reasons = []
         for c in candidates:
             sym = c.get("symbol", "")
-            asset_leverage = int(os.getenv("BTC_LEVERAGE", "50")) if "BTC" in sym else int(os.getenv("ALT_LEVERAGE", "25"))
-            decision = self.risk_gatekeeper.evaluate_candidate(c, leverage=asset_leverage)
+            decision = self.risk_gatekeeper.evaluate_candidate(c)
             status = decision.get("gate_decision")
             if status == "APPROVED":
                 conv_mult = decision.get('conviction_multiplier', 1.0)
@@ -1681,8 +1679,6 @@ class MultiAgentTradingOrchestrator:
             candles_15m = {}
         candles_1h = {}
 
-        asset_lev = int(os.getenv("BTC_LEVERAGE", "50")) if "BTC" in symbol else int(os.getenv("ALT_LEVERAGE", "25"))
-
         if not candidate:
             analysis = self.regime_analyst.analyze_symbol(symbol, resolution="15")
             if isinstance(analysis, dict) and "error" not in analysis:
@@ -1756,7 +1752,7 @@ class MultiAgentTradingOrchestrator:
                 atr = float((analysis.get("macro_15m") or {}).get("atr_14") or analysis.get("atr_14") or (cur_mark * 0.006))
                 vwap = float(analysis.get("vwap") or cur_mark)
                 from src.technical_analysis import round_price
-                sl_dist = max(atr * 1.5, cur_mark * 0.0085)
+                sl_dist = min(atr * 1.1, cur_mark * 0.0085) if atr > 0 else (cur_mark * 0.0075)
                 sl = round_price(cur_mark - sl_dist) if side == "buy" else round_price(cur_mark + sl_dist)
                 tp = round_price(cur_mark + (sl_dist * 2.5)) if side == "buy" else round_price(cur_mark - (sl_dist * 2.5))
                 rr = 2.5
@@ -1868,7 +1864,7 @@ class MultiAgentTradingOrchestrator:
             return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
 
         candidate["is_scale_in"] = is_scale_in
-        decision = self.risk_gatekeeper.evaluate_candidate(candidate, leverage=asset_lev)
+        decision = self.risk_gatekeeper.evaluate_candidate(candidate)
         for k, v in candidate.items():
             if k not in decision or decision[k] is None:
                 decision[k] = v

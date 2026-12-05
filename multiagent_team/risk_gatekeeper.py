@@ -134,7 +134,7 @@ class RiskGatekeeperAgent:
     def evaluate_candidate(
         self,
         setup: Dict[str, Any],
-        leverage: int = 25,
+        leverage: Optional[int] = None,
         risk_pct_override: Optional[float] = None
     ) -> Dict[str, Any]:
         """
@@ -426,8 +426,8 @@ class RiskGatekeeperAgent:
 
         contracts = aligned_contracts
 
-        # 6. Instrument-Specific Liquidation Buffer Calculation
-        # Enforce leverage strictly between 25x and 50x (respecting exchange product & test ceilings)
+        # 6. Instrument-Specific Dynamic Leverage & Liquidation Buffer Calculation
+        # Dynamically compute optimal leverage per trade within [10x, 50x] (respecting product & safety ceilings)
         prod_max_lev = 50
         if self.client and hasattr(self.client, "get_max_leverage"):
             try:
@@ -439,8 +439,15 @@ class RiskGatekeeperAgent:
             except Exception:
                 prod_max_lev = 50
         max_lev_ceiling = min(50, config.max_allowed_leverage, self.risk_manager.max_allowed_leverage, prod_max_lev)
-        min_lev_floor = 25 if max_lev_ceiling >= 25 else max_lev_ceiling
-        leverage = max(min_lev_floor, min(leverage, max_lev_ceiling))
+        min_lev_floor = 10 if max_lev_ceiling >= 10 else max_lev_ceiling
+        notional_total = contracts * per_contract_notional
+        target_margin = max(usable_capital * 0.55, 1e-6)
+        if leverage is None or int(leverage) <= 0:
+            # Dynamic leverage per trade: deploy ~55% capital margin for the 2% risk-capped notional
+            dynamic_lev = int(round(notional_total / target_margin))
+            leverage = max(min_lev_floor, min(dynamic_lev, max_lev_ceiling))
+        else:
+            leverage = max(min_lev_floor, min(int(leverage), max_lev_ceiling))
         
         # Query authoritative maintenance margin rate (MMR) from product info
         mmr = float(pinfo.get("maintenance_margin_rate") or 0.01) if pinfo else 0.01

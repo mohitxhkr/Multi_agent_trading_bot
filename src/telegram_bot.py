@@ -559,6 +559,8 @@ class TelegramConfirmationBot:
                 f"{warn_lines}\n"
             )
 
+        ob_detail = (confluence or {}).get("order_block_detail", "")
+        ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
         proposal_text = (
             f"{title}\n"
             f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u> ({score_badge})</b>{boost_tag}\n"
@@ -584,6 +586,7 @@ class TelegramConfirmationBot:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💼 <b>Order Size:</b> <code>{contracts} contracts</code> ({leverage}x Isolated | Margin: ~${margin:,.2f})\n"
             f"{backtest_line}"
+            f"{ob_line}"
             f"🛡️ <b>Protection:</b> Risk Slashed at +0.80R · Green Profit Locked at +1.10R\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Tap below to approve or decline (Expires in {timeout_seconds // 60}m):</i>"

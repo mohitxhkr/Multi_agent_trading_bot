@@ -1286,6 +1286,160 @@ def detect_fair_value_gaps(
     }
 
 
+def detect_order_blocks(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    opens: Optional[List[float]] = None,
+    lookback: int = 60,
+    min_displacement_pct: float = 0.25,
+) -> Dict[str, Any]:
+    """
+    Detect institutional Smart Money Concepts (SMC) Order Blocks (OB).
+    - Bullish Order Block: Last bearish candle (close < open) immediately preceding
+      an impulsive bullish displacement (>= min_displacement_pct% above OB high)
+      that has not yet been invalidated by a close below OB low.
+    - Bearish Order Block: Last bullish candle (close > open) immediately preceding
+      an impulsive bearish displacement (>= min_displacement_pct% below OB low)
+      that has not yet been invalidated by a close above OB high.
+    """
+    n = len(closes)
+    empty_res: Dict[str, Any] = {
+        "active_bullish_obs": [],
+        "active_bearish_obs": [],
+        "active_bullish_count": 0,
+        "active_bearish_count": 0,
+        "nearest_bullish_ob": None,
+        "nearest_bearish_ob": None,
+        "bullish_ob_distance_pct": None,
+        "bearish_ob_distance_pct": None,
+        "retest_active": False,
+        "retest_type": "NONE",
+        "active_retest_ob": None,
+        "wick_rejection": False,
+        "bias": "NEUTRAL",
+        "narrative": "Insufficient candles for Order Block detection."
+    }
+    if n < 8:
+        return empty_res
+
+    o_series = opens if (opens and len(opens) == n) else [closes[max(0, i - 1)] for i in range(n)]
+    start_idx = max(1, n - lookback)
+    current_price = closes[-1]
+
+    active_bullish: List[Dict[str, Any]] = []
+    active_bearish: List[Dict[str, Any]] = []
+
+    for i in range(start_idx, n - 2):
+        o_i, h_i, l_i, c_i = o_series[i], highs[i], lows[i], closes[i]
+        # Bullish OB candidate: bearish candle followed by strong upward displacement
+        if c_i < o_i and h_i > l_i:
+            disp_high = max(highs[i + 1 : min(n, i + 4)])
+            disp_pct = ((disp_high - h_i) / h_i * 100.0) if h_i > 0 else 0.0
+            if disp_pct >= min_displacement_pct and closes[i + 1] > h_i:
+                mitigated = any(closes[k] < l_i for k in range(i + 2, n))
+                if not mitigated:
+                    active_bullish.append({
+                        "type": "BULLISH_OB",
+                        "index": i,
+                        "high": round(h_i, 4),
+                        "low": round(l_i, 4),
+                        "mid": round((h_i + l_i) / 2.0, 4),
+                        "displacement_pct": round(disp_pct, 3),
+                        "mitigated": False,
+                    })
+
+        # Bearish OB candidate: bullish candle followed by strong downward displacement
+        if c_i > o_i and h_i > l_i:
+            disp_low = min(lows[i + 1 : min(n, i + 4)])
+            disp_pct = ((l_i - disp_low) / l_i * 100.0) if l_i > 0 else 0.0
+            if disp_pct >= min_displacement_pct and closes[i + 1] < l_i:
+                mitigated = any(closes[k] > h_i for k in range(i + 2, n))
+                if not mitigated:
+                    active_bearish.append({
+                        "type": "BEARISH_OB",
+                        "index": i,
+                        "high": round(h_i, 4),
+                        "low": round(l_i, 4),
+                        "mid": round((h_i + l_i) / 2.0, 4),
+                        "displacement_pct": round(disp_pct, 3),
+                        "mitigated": False,
+                    })
+
+    # Nearest active OBs relative to current_price
+    bull_below = [ob for ob in active_bullish if ob["low"] <= current_price]
+    nearest_bull_ob = max(bull_below, key=lambda x: x["high"]) if bull_below else (active_bullish[-1] if active_bullish else None)
+    bear_above = [ob for ob in active_bearish if ob["high"] >= current_price]
+    nearest_bear_ob = min(bear_above, key=lambda x: x["low"]) if bear_above else (active_bearish[-1] if active_bearish else None)
+
+    bull_dist_pct = round(max(0.0, (current_price - nearest_bull_ob["high"]) / current_price * 100.0), 3) if (nearest_bull_ob and current_price > 0) else None
+    bear_dist_pct = round(max(0.0, (nearest_bear_ob["low"] - current_price) / current_price * 100.0), 3) if (nearest_bear_ob and current_price > 0) else None
+
+    # Check live retest on last 2 bars
+    retest_active = False
+    retest_type = "NONE"
+    active_retest_ob = None
+    wick_rejection = False
+
+    last_h, last_l, last_o, last_c = highs[-1], lows[-1], o_series[-1], closes[-1]
+    prev_h, prev_l = highs[-2], lows[-2]
+    bar_rng = max(last_h - last_l, 1e-6)
+
+    for ob in reversed(active_bullish):
+        if (last_l <= ob["high"] and last_c >= ob["low"]) or (prev_l <= ob["high"] and last_c >= ob["low"]):
+            retest_active = True
+            retest_type = "BULLISH_OB_RETEST"
+            active_retest_ob = ob
+            lower_wick = min(last_o, last_c) - last_l
+            if (lower_wick / bar_rng) >= 0.25 or last_c > ob["mid"]:
+                wick_rejection = True
+            break
+
+    if not retest_active:
+        for ob in reversed(active_bearish):
+            if (last_h >= ob["low"] and last_c <= ob["high"]) or (prev_h >= ob["low"] and last_c <= ob["high"]):
+                retest_active = True
+                retest_type = "BEARISH_OB_RETEST"
+                active_retest_ob = ob
+                upper_wick = last_h - max(last_o, last_c)
+                if (upper_wick / bar_rng) >= 0.25 or last_c < ob["mid"]:
+                    wick_rejection = True
+                break
+
+    if retest_active and retest_type == "BULLISH_OB_RETEST" and active_retest_ob:
+        bias = "BULLISH"
+        narrative = f"Bullish Order Block Retest [${active_retest_ob['low']:,.2f} - ${active_retest_ob['high']:,.2f}] (Disp: +{active_retest_ob['displacement_pct']:.2f}%)."
+    elif retest_active and retest_type == "BEARISH_OB_RETEST" and active_retest_ob:
+        bias = "BEARISH"
+        narrative = f"Bearish Order Block Retest [${active_retest_ob['low']:,.2f} - ${active_retest_ob['high']:,.2f}] (Disp: -{active_retest_ob['displacement_pct']:.2f}%)."
+    elif nearest_bull_ob and bull_dist_pct is not None and bull_dist_pct <= 0.50:
+        bias = "MILD_BULLISH"
+        narrative = f"Approaching Bullish OB [${nearest_bull_ob['low']:,.2f} - ${nearest_bull_ob['high']:,.2f}] ({bull_dist_pct:.2f}% away)."
+    elif nearest_bear_ob and bear_dist_pct is not None and bear_dist_pct <= 0.50:
+        bias = "MILD_BEARISH"
+        narrative = f"Approaching Bearish OB [${nearest_bear_ob['low']:,.2f} - ${nearest_bear_ob['high']:,.2f}] ({bear_dist_pct:.2f}% away)."
+    else:
+        bias = "NEUTRAL"
+        narrative = f"Active Bullish OBs: {len(active_bullish)} | Active Bearish OBs: {len(active_bearish)}."
+
+    return {
+        "active_bullish_obs": active_bullish[-5:],
+        "active_bearish_obs": active_bearish[-5:],
+        "active_bullish_count": len(active_bullish),
+        "active_bearish_count": len(active_bearish),
+        "nearest_bullish_ob": nearest_bull_ob,
+        "nearest_bearish_ob": nearest_bear_ob,
+        "bullish_ob_distance_pct": bull_dist_pct,
+        "bearish_ob_distance_pct": bear_dist_pct,
+        "retest_active": retest_active,
+        "retest_type": retest_type,
+        "active_retest_ob": active_retest_ob,
+        "wick_rejection": wick_rejection,
+        "bias": bias,
+        "narrative": narrative,
+    }
+
+
 def calculate_volume_profile(
     highs: List[float],
     lows: List[float],
@@ -1906,6 +2060,9 @@ def analyze_market_structure(
     # Smart Money Concepts (SMC) Fair Value Gap (FVG) Engine
     fvg_data = detect_fair_value_gaps(highs, lows, closes, opens=opens)
 
+    # Smart Money Concepts (SMC) Institutional Order Block (OB) Engine
+    ob_data = detect_order_blocks(highs, lows, closes, opens=opens)
+
     # Institutional Volume Profile (VP) Engine
     volume_profile = calculate_volume_profile(highs, lows, closes, volumes)
 
@@ -1923,6 +2080,16 @@ def analyze_market_structure(
     elif "BEARISH" in regime and fvg_data.get("retest_type") == "BEARISH_FVG_RETEST":
         conf_score += 10
         if fvg_data.get("wick_rejection"):
+            conf_score += 5
+
+    # Institutional Order Block (OB) Retest & Wick Rejection Alignment
+    if "BULLISH" in regime and ob_data.get("retest_type") == "BULLISH_OB_RETEST":
+        conf_score += 10
+        if ob_data.get("wick_rejection"):
+            conf_score += 5
+    elif "BEARISH" in regime and ob_data.get("retest_type") == "BEARISH_OB_RETEST":
+        conf_score += 10
+        if ob_data.get("wick_rejection"):
             conf_score += 5
 
     # Order Flow Alignment (CVD Divergence, OBI Imbalance, Volume Profile Stance)
@@ -1979,6 +2146,7 @@ def analyze_market_structure(
         "resistance": round(sr["resistance"], 2),
         "liquidity": liquidity_data,
         "fvg": fvg_data,
+        "order_blocks": ob_data,
         "volume_profile": volume_profile,
         "cvd": cvd_data,
         "order_book_imbalance": obi_data,

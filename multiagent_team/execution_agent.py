@@ -101,10 +101,10 @@ class ExecutionAgent:
             except Exception:
                 product_max_lev = 50
         effective_max = min(50, product_max_lev) if product_max_lev > 0 else 50
-        effective_min = 25 if effective_max >= 25 else effective_max
+        effective_min = 10 if effective_max >= 10 else effective_max
         clamped_lev = max(effective_min, min(leverage, effective_max))
         if clamped_lev != leverage:
-            logger.info(f"ExecutionAgent: Clamping requested leverage {leverage}x to {clamped_lev}x (25x-50x band) for {symbol}.")
+            logger.info(f"ExecutionAgent: Clamping requested leverage {leverage}x to {clamped_lev}x (10x-50x dynamic band) for {symbol}.")
             leverage = clamped_lev
 
         if contracts <= 0:

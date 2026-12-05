@@ -182,6 +182,29 @@ def generate_candlestick_chart(
             zorder=6
         )
 
+    # Plot Active Institutional Order Block (OB) Zones if provided
+    ob_info = kl.get("order_blocks") or {}
+    bull_ob = ob_info.get("nearest_bullish_ob")
+    bear_ob = ob_info.get("nearest_bearish_ob")
+    if isinstance(bull_ob, dict) and float(bull_ob.get("high") or 0) > float(bull_ob.get("low") or 0) > 0:
+        ob_l, ob_h = float(bull_ob["low"]), float(bull_ob["high"])
+        ax_price.axhspan(ob_l, ob_h, color="#00BFA5", alpha=0.12, zorder=2)
+        ax_price.text(
+            1.0, ob_l, f" 🧱 BULLISH OB [${ob_l:,.2f}-${ob_h:,.2f}] ",
+            color="#00BFA5", fontsize=7.5, fontweight="bold", va="bottom",
+            bbox=dict(boxstyle="square,pad=0.15", facecolor=PANEL_COLOR, edgecolor="#00BFA5", alpha=0.85),
+            zorder=5
+        )
+    if isinstance(bear_ob, dict) and float(bear_ob.get("high") or 0) > float(bear_ob.get("low") or 0) > 0:
+        ob_l, ob_h = float(bear_ob["low"]), float(bear_ob["high"])
+        ax_price.axhspan(ob_l, ob_h, color="#FF6D00", alpha=0.12, zorder=2)
+        ax_price.text(
+            1.0, ob_h, f" 🧱 BEARISH OB [${ob_l:,.2f}-${ob_h:,.2f}] ",
+            color="#FF6D00", fontsize=7.5, fontweight="bold", va="top",
+            bbox=dict(boxstyle="square,pad=0.15", facecolor=PANEL_COLOR, edgecolor="#FF6D00", alpha=0.85),
+            zorder=5
+        )
+
     # Determine Directional Bias Badge (LONG / UP vs SHORT / DOWN)
     prox_status = kl.get("proximity_status", "")
     if "BREAKOUT" in str(status_label).upper() or prox_status == "TESTING_BREAKOUT":

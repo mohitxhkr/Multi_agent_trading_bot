@@ -323,7 +323,7 @@ class TimeMachineAgent:
         min_win_rate_pct: float = 65.0,
         min_expected_value_r: float = 0.20,
         lookback_candles: Optional[int] = None,
-        lookback_days: int = 120,
+        lookback_days: int = 180,
         max_simulation_bars: int = 96,
         min_sample_size: Optional[int] = None,
         min_oos_sample_size: Optional[int] = None
@@ -331,7 +331,7 @@ class TimeMachineAgent:
         self.client = client
         self.min_win_rate_pct = max(65.0, float(min_win_rate_pct or 65.0))
         self.min_expected_value_r = min_expected_value_r
-        self.lookback_days = max(90, min(180, int(lookback_days or 120)))
+        self.lookback_days = max(90, min(180, int(lookback_days or 180)))
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
         self._history_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.max_simulation_bars = max_simulation_bars

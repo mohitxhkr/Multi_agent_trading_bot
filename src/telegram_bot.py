@@ -1025,26 +1025,33 @@ class TelegramConfirmationBot:
             logger.error("Failed to post proposal message to Telegram!")
             return False
 
-        # Broadcast read-only proposal + candlestick projection chart to bot subscribers (no execution buttons, no account details)
+        # Broadcast read-only proposal + candlestick projection chart directly to bot subscribers (no execution buttons, no account details)
         if hasattr(self, "subscriber_manager") and self.subscriber_manager:
-            try:
-                sub_text = self.format_subscriber_trade_proposal_card(trade_spec)
-                admin_ids = {str(target_chat or "").strip(), str(self.chat_id or "").strip()}
-                for sub in self.subscriber_manager.get_active_subscribers():
-                    sub_cid = str(sub.get("chat_id", "")).strip()
-                    if not sub_cid or sub_cid in admin_ids:
-                        continue
-                    if chart_path and os.path.exists(str(chart_path)):
+            def _broadcast_to_subscribers():
+                try:
+                    sub_text = self.format_subscriber_trade_proposal_card(trade_spec)
+                    admin_ids = {str(target_chat or "").strip(), str(self.chat_id or "").strip()}
+                    subs = self.subscriber_manager.get_active_subscribers()
+                    sent_cnt = 0
+                    for sub in subs:
+                        sub_cid = str(sub.get("chat_id", "")).strip()
+                        if not sub_cid or sub_cid in admin_ids:
+                            continue
+                        if chart_path and os.path.exists(str(chart_path)):
+                            try:
+                                self.send_photo(chart_path, caption=chart_cap, chat_id=sub_cid)
+                            except Exception as pe:
+                                logger.warning(f"Subscriber chart send failed for {sub_cid}: {pe}")
                         try:
-                            self.send_photo(chart_path, caption=chart_cap, chat_id=sub_cid)
-                        except Exception:
-                            pass
-                    try:
-                        self.send_message(sub_text, reply_markup=None, chat_id=sub_cid)
-                    except Exception:
-                        pass
-            except Exception as sub_err:
-                logger.warning(f"Subscriber proposal broadcast error: {sub_err}")
+                            if self.send_message(sub_text, reply_markup=None, chat_id=sub_cid):
+                                sent_cnt += 1
+                        except Exception as me:
+                            logger.warning(f"Subscriber proposal send failed for {sub_cid}: {me}")
+                    logger.info(f"Subscriber read-only trade proposal broadcast delivered to {sent_cnt} subscriber(s).")
+                except Exception as sub_err:
+                    logger.warning(f"Subscriber proposal broadcast error: {sub_err}")
+
+            threading.Thread(target=_broadcast_to_subscribers, daemon=True).start()
 
         def _edit(mid: int, t: str, rm: Optional[Dict[str, Any]] = None) -> bool:
             if target_chat and target_chat != self.chat_id:

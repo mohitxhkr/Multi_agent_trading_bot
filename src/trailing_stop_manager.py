@@ -819,9 +819,33 @@ class TrailingStopManager:
                         except Exception as tpe:
                             logger.warning(f"Error editing TP order: {tpe}")
 
-                    # Notify Telegram
+                    # Notify Admin + Broadcast SL Trailing Level to Subscribers (Volatility Buffer & Normal Market)
                     if stage_narrative:
                         self.telegram.send_message(stage_narrative)
+                        sub_mgr = getattr(self.telegram, "subscriber_manager", None)
+                        if sub_mgr and hasattr(sub_mgr, "get_active_subscribers"):
+                            try:
+                                mode_lbl = "🌪️ Volatility Buffer Mode" if is_volatile else "🛡️ Normal Market Mode"
+                                active_tp = new_tp if new_tp else float(pos_state.get("current_tp") or 0.0)
+                                tp_str = f"<code>${active_tp:,.2f}</code>" if active_tp > 0 else "<i>Open Runner</i>"
+                                sub_trail_msg = (
+                                    f"📢 <b>[TRAILING SL UPDATE — MOVE YOUR STOP LOSS]</b>\n"
+                                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"• <b>Asset:</b> <code>{symbol}</code> ({side.upper()})\n"
+                                    f"• <b>Market Mode:</b> {mode_lbl}\n"
+                                    f"• <b>Current Profit:</b> <b>+{current_r:.2f}R</b> (Mark: <code>${mark_price:,.2f}</code>)\n"
+                                    f"• <b>New Trailing SL:</b> <code>${new_sl:,.2f}</code>\n"
+                                    f"• <b>Target TP:</b> {tp_str}\n"
+                                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"💡 <i>Move your Stop Loss manually to <code>${new_sl:,.2f}</code> to protect profit.</i>"
+                                )
+                                admin_cid = str(getattr(self.telegram, "chat_id", "") or "").strip()
+                                for sub in sub_mgr.get_active_subscribers():
+                                    scid = str(sub.get("chat_id", "")).strip()
+                                    if scid and scid != admin_cid:
+                                        self.telegram.send_message(sub_trail_msg, chat_id=scid)
+                            except Exception as se:
+                                logger.warning(f"Failed to broadcast trailing SL update to subscribers: {se}")
 
                     updates_made.append({
                         "symbol": symbol,

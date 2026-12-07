@@ -7,6 +7,7 @@ Provides an HTTP /health endpoint so free services stay awake 24/7.
 
 import sys
 import os
+import gc
 import time
 import threading
 import logging
@@ -24,9 +25,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from src.delta_client import DeltaExchangeClient
-from src.telegram_notifier import TelegramNotifier
-from multiagent_team.orchestrator import MultiAgentTradingOrchestrator
+# Lazy-loaded at runtime so HTTP /health binds $PORT immediately; kept at module scope for mockability
+DeltaExchangeClient = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -65,7 +65,13 @@ def _fetch_exchange_diagnostics(client=None) -> dict:
     pos_error = None
 
     try:
-        api_client = client or DeltaExchangeClient()
+        if client is not None:
+            api_client = client
+        elif DeltaExchangeClient is not None:
+            api_client = DeltaExchangeClient()
+        else:
+            from src.delta_client import DeltaExchangeClient as _DeltaClient
+            api_client = _DeltaClient()
         conn = api_client.test_connection()
         conn_auth = conn.get("authenticated", False)
         conn_msg = conn.get("message", "")
@@ -143,6 +149,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "0")
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError):
@@ -242,8 +249,14 @@ def _check_scheduled_broadcasts(orchestrator):
 
 def run_scanner_loop():
     """Background scanner thread that runs the 24/7 multi-agent trading loop."""
-    global _active_orchestrator
-    time.sleep(3)  # Wait for server to bind port
+    global _active_orchestrator, DeltaExchangeClient
+    time.sleep(1)  # Allow HTTP server to bind port immediately first
+    if DeltaExchangeClient is None:
+        from src.delta_client import DeltaExchangeClient as _DeltaClient
+        DeltaExchangeClient = _DeltaClient
+    from src.telegram_notifier import TelegramNotifier
+    from multiagent_team.orchestrator import MultiAgentTradingOrchestrator
+
     client = DeltaExchangeClient()
     telegram = TelegramNotifier()
     orchestrator = MultiAgentTradingOrchestrator(client=client, interactive=False)
@@ -292,6 +305,8 @@ def run_scanner_loop():
             scanner_status["exchange_diag"] = _fetch_exchange_diagnostics(client)
         except Exception as e:
             logger.error(f"Scanner exception: {e}", exc_info=True)
+        finally:
+            gc.collect()
 
         # Monitor trailing stops (10s) & scheduled news/levels broadcasts (30s)
         elapsed = 0

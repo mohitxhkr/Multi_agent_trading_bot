@@ -31,6 +31,7 @@ class TelegramSubscriberManager:
 
     def __init__(self, subscribers_file: Optional[str] = None):
         self.file_path = subscribers_file or SUBSCRIBERS_FILE
+        self._use_env_subscribers = subscribers_file is None
         self._ensure_file()
 
     def _ensure_file(self) -> None:
@@ -141,15 +142,16 @@ class TelegramSubscriberManager:
                 seen_cids.add(cid)
             results.append(s)
 
-        # Also include any subscriber/channel chat IDs configured via environment variables
-        extra_raw = ",".join(
-            filter(None, [os.getenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", ""), os.getenv("TELEGRAM_CHANNEL_ID", "")])
-        )
-        for raw_id in extra_raw.split(","):
-            ecid = raw_id.strip()
-            if ecid and ecid not in seen_cids:
-                seen_cids.add(ecid)
-                results.append({"chat_id": ecid, "role": "guest", "active": True, "news_enabled": True, "levels_enabled": True})
+        # Also include any subscriber/channel chat IDs configured via environment variables (production/default instance only)
+        if getattr(self, "_use_env_subscribers", True):
+            extra_raw = ",".join(
+                filter(None, [os.getenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", ""), os.getenv("TELEGRAM_CHANNEL_ID", "")])
+            )
+            for raw_id in extra_raw.split(","):
+                ecid = raw_id.strip()
+                if ecid and ecid not in seen_cids:
+                    seen_cids.add(ecid)
+                    results.append({"chat_id": ecid, "role": "guest", "active": True, "news_enabled": True, "levels_enabled": True})
         return results
 
     def mark_subscriber_blocked(self, chat_id: Any) -> bool:

@@ -40,7 +40,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "BTCUSD": {
         "symbol": "BTCUSD",
         "max_spread_pct": 0.05,       # Institutional liquidity on BTC
-        "target_rr_ratio": 1.8,
+        "target_rr_ratio": 2.0,
         "min_confluence_score": 80,   # High-conviction primary alpha floor
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -52,7 +52,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "ETHUSD": {
         "symbol": "ETHUSD",
         "max_spread_pct": 0.07,
-        "target_rr_ratio": 1.8,
+        "target_rr_ratio": 2.0,
         "min_confluence_score": 80,   # High-conviction primary alpha floor
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -64,7 +64,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "XAUUSD": {
         "symbol": "XAUUSD",
         "max_spread_pct": 0.10,       # Gold market microstructure
-        "target_rr_ratio": 1.8,
+        "target_rr_ratio": 2.0,
         "min_confluence_score": 84,   # Stricter filter on Gold to avoid chop
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -680,26 +680,26 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "LOOSE_STOP_VETO", {"atr_multiple": atr_multiple, "max_allowed": max_atr_mult})
             return None
 
-        # Take Profit and Achievable R:R Calibration (1.8:1–2.0:1 achievable targets that actually get hit)
+        # Take Profit and Achievable R:R Calibration (Strict minimum 1:2 R:R)
         atr_pct_15m = (atr_15m / entry) if entry > 0 else 0.005
         is_slow_grind = atr_pct_15m < 0.0045
-        base_target_rr = 1.8 if is_slow_grind else min(cfg["target_rr_ratio"], 2.0)
-        target_rr = base_target_rr
+        base_target_rr = 2.0
+        target_rr = max(base_target_rr, min(cfg["target_rr_ratio"], 2.0))
         planned_rr = abs(tp - entry) / stop_distance if stop_distance > 0 else 0.0
 
         if planned_rr < target_rr or tp <= 0:
             tp = round(entry + (target_rr * stop_distance), 4) if side == "buy" else round(entry - (target_rr * stop_distance), 4)
             planned_rr = abs(tp - entry) / stop_distance
 
-        # Cap overly distant TPs (<= min(2.40 * ATR, 1.50% of entry)) while preserving >= 1.70:1 R:R
-        max_tp_dist = max(1.70 * stop_distance, min(2.40 * atr_15m, entry * 0.0150) if (atr_15m > 0 and entry > 0) else (entry * 0.0150))
+        # Cap overly distant TPs while strictly preserving >= 2.0:1 R:R
+        max_tp_dist = max(2.00 * stop_distance, min(2.40 * atr_15m, entry * 0.0150) if (atr_15m > 0 and entry > 0) else (entry * 0.0150))
         if entry > 0 and max_tp_dist > 0 and abs(tp - entry) > max_tp_dist:
             tp = round(entry + max_tp_dist, 4) if side == "buy" else round(entry - max_tp_dist, 4)
             planned_rr = abs(tp - entry) / stop_distance
 
-        # Hard Veto G: Minimum R:R ratio (1.65:1 floor for achievable targets)
-        if planned_rr < 1.65:
-            reason = f"Planned R:R ({planned_rr:.2f}:1) is below 1.65:1 minimum threshold."
+        # Hard Veto G: Minimum R:R ratio (1.95:1 floor for 1:2 target trades)
+        if planned_rr < 1.95:
+            reason = f"Planned R:R ({planned_rr:.2f}:1) is below 2.0:1 minimum threshold."
             self._record_rejection(symbol, reason, "INSUFFICIENT_RR_VETO", {"planned_rr": planned_rr})
             return None
 

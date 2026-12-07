@@ -78,7 +78,7 @@ class MultiAgentTradingOrchestrator:
             max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "3")),
             max_daily_drawdown_pct=float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.03")),
             max_allowed_leverage=int(os.getenv("MAX_ALLOWED_LEVERAGE", "50")),
-            min_reward_to_risk=min(1.65, target_rr_ratio)
+            min_reward_to_risk=max(2.0, target_rr_ratio)
         )
         
         # 11 Specialized Agents

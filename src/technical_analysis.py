@@ -1440,6 +1440,164 @@ def detect_order_blocks(
     }
 
 
+def detect_area_of_interest(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    sr_info: Optional[Dict[str, Any]] = None,
+    vwap_val: float = 0.0,
+    volume_profile: Optional[Dict[str, Any]] = None,
+    ob_data: Optional[Dict[str, Any]] = None,
+    fvg_data: Optional[Dict[str, Any]] = None,
+    cluster_pct: float = 0.0035,
+) -> Dict[str, Any]:
+    """
+    Detect Institutional Area of Interest (AOI) confluence zones where multiple
+    liquidity/structure anchors (Swing S/R, VWAP, VP POC/VAH/VAL, Order Blocks, FVGs)
+    cluster within cluster_pct of each other.
+    """
+    empty_res: Dict[str, Any] = {
+        "demand_aois": [],
+        "supply_aois": [],
+        "nearest_demand_aoi": None,
+        "nearest_supply_aoi": None,
+        "demand_distance_pct": None,
+        "supply_distance_pct": None,
+        "retest_active": False,
+        "retest_type": "NONE",
+        "active_retest_aoi": None,
+        "bias": "NEUTRAL",
+        "narrative": "No active Area of Interest confluence detected."
+    }
+    if not closes or len(closes) < 5:
+        return empty_res
+
+    current_price = float(closes[-1])
+    if current_price <= 0:
+        return empty_res
+
+    anchors: List[Tuple[float, str]] = []
+    sr = sr_info or {}
+    if float(sr.get("support") or 0) > 0:
+        anchors.append((float(sr["support"]), "Swing Support"))
+    if float(sr.get("resistance") or 0) > 0:
+        anchors.append((float(sr["resistance"]), "Swing Resistance"))
+    if vwap_val and float(vwap_val) > 0:
+        anchors.append((float(vwap_val), "VWAP"))
+
+    vp = volume_profile or {}
+    for k, lbl in (("poc", "VP POC"), ("val", "VP VAL"), ("vah", "VP VAH")):
+        v = float(vp.get(k) or 0)
+        if v > 0:
+            anchors.append((v, lbl))
+
+    ob = ob_data or {}
+    if isinstance(ob.get("nearest_bullish_ob"), dict):
+        anchors.append((float(ob["nearest_bullish_ob"].get("mid") or ob["nearest_bullish_ob"].get("high") or 0), "Bullish OB"))
+    if isinstance(ob.get("nearest_bearish_ob"), dict):
+        anchors.append((float(ob["nearest_bearish_ob"].get("mid") or ob["nearest_bearish_ob"].get("low") or 0), "Bearish OB"))
+
+    fvg = fvg_data or {}
+    if isinstance(fvg.get("nearest_bullish_fvg"), dict):
+        anchors.append((float(fvg["nearest_bullish_fvg"].get("ce") or fvg["nearest_bullish_fvg"].get("gap_top") or 0), "Bullish FVG"))
+    if isinstance(fvg.get("nearest_bearish_fvg"), dict):
+        anchors.append((float(fvg["nearest_bearish_fvg"].get("ce") or fvg["nearest_bearish_fvg"].get("gap_bottom") or 0), "Bearish FVG"))
+
+    anchors = [(p, lbl) for p, lbl in anchors if p > 0]
+    anchors.sort(key=lambda x: x[0])
+
+    # Cluster nearby price anchors into AOI zones
+    clusters: List[Dict[str, Any]] = []
+    for price_p, label in anchors:
+        placed = False
+        for cl in clusters:
+            if abs(price_p - cl["mid"]) / cl["mid"] <= cluster_pct:
+                cl["prices"].append(price_p)
+                if label not in cl["sources"]:
+                    cl["sources"].append(label)
+                cl["low"] = min(cl["prices"]) * (1.0 - 0.0010)
+                cl["high"] = max(cl["prices"]) * (1.0 + 0.0010)
+                cl["mid"] = sum(cl["prices"]) / len(cl["prices"])
+                cl["strength"] = len(cl["sources"])
+                placed = True
+                break
+        if not placed:
+            clusters.append({
+                "prices": [price_p],
+                "sources": [label],
+                "low": price_p * (1.0 - 0.0012),
+                "high": price_p * (1.0 + 0.0012),
+                "mid": price_p,
+                "strength": 1,
+            })
+
+    demand_aois = []
+    supply_aois = []
+    for cl in clusters:
+        zone = {
+            "low": round(cl["low"], 4),
+            "high": round(cl["high"], 4),
+            "mid": round(cl["mid"], 4),
+            "strength": cl["strength"],
+            "sources": cl["sources"],
+        }
+        if cl["mid"] <= current_price * 1.0015:
+            demand_aois.append(zone)
+        if cl["mid"] >= current_price * 0.9985:
+            supply_aois.append(zone)
+
+    demand_aois.sort(key=lambda z: (-z["strength"], abs(current_price - z["mid"])))
+    supply_aois.sort(key=lambda z: (-z["strength"], abs(z["mid"] - current_price)))
+
+    nearest_demand = min(demand_aois, key=lambda z: abs(current_price - z["mid"])) if demand_aois else None
+    nearest_supply = min(supply_aois, key=lambda z: abs(z["mid"] - current_price)) if supply_aois else None
+
+    demand_dist_pct = round(max(0.0, (current_price - nearest_demand["high"]) / current_price * 100.0), 3) if nearest_demand else None
+    supply_dist_pct = round(max(0.0, (nearest_supply["low"] - current_price) / current_price * 100.0), 3) if nearest_supply else None
+
+    last_l, last_h = float(lows[-1]), float(highs[-1])
+    retest_active = False
+    retest_type = "NONE"
+    active_retest_aoi = None
+
+    if nearest_demand and (last_l <= nearest_demand["high"] and current_price >= nearest_demand["low"]):
+        retest_active = True
+        retest_type = "BULLISH_AOI_RETEST"
+        active_retest_aoi = nearest_demand
+    elif nearest_supply and (last_h >= nearest_supply["low"] and current_price <= nearest_supply["high"]):
+        retest_active = True
+        retest_type = "BEARISH_AOI_RETEST"
+        active_retest_aoi = nearest_supply
+
+    if retest_active and active_retest_aoi:
+        src_str = " + ".join(active_retest_aoi["sources"][:3])
+        bias = "BULLISH" if retest_type == "BULLISH_AOI_RETEST" else "BEARISH"
+        narrative = f"{'Demand' if bias == 'BULLISH' else 'Supply'} AOI [${active_retest_aoi['low']:,.2f} - ${active_retest_aoi['high']:,.2f}] ({src_str})"
+    elif nearest_demand and demand_dist_pct is not None and demand_dist_pct <= 0.40:
+        bias = "MILD_BULLISH"
+        narrative = f"Near Demand AOI [${nearest_demand['low']:,.2f} - ${nearest_demand['high']:,.2f}] ({', '.join(nearest_demand['sources'][:2])})"
+    elif nearest_supply and supply_dist_pct is not None and supply_dist_pct <= 0.40:
+        bias = "MILD_BEARISH"
+        narrative = f"Near Supply AOI [${nearest_supply['low']:,.2f} - ${nearest_supply['high']:,.2f}] ({', '.join(nearest_supply['sources'][:2])})"
+    else:
+        bias = "NEUTRAL"
+        narrative = f"Demand AOIs: {len(demand_aois)} | Supply AOIs: {len(supply_aois)}"
+
+    return {
+        "demand_aois": demand_aois[:4],
+        "supply_aois": supply_aois[:4],
+        "nearest_demand_aoi": nearest_demand,
+        "nearest_supply_aoi": nearest_supply,
+        "demand_distance_pct": demand_dist_pct,
+        "supply_distance_pct": supply_dist_pct,
+        "retest_active": retest_active,
+        "retest_type": retest_type,
+        "active_retest_aoi": active_retest_aoi,
+        "bias": bias,
+        "narrative": narrative,
+    }
+
+
 def calculate_volume_profile(
     highs: List[float],
     lows: List[float],
@@ -2066,6 +2224,18 @@ def analyze_market_structure(
     # Institutional Volume Profile (VP) Engine
     volume_profile = calculate_volume_profile(highs, lows, closes, volumes)
 
+    # Institutional Area of Interest (AOI) Confluence Engine
+    aoi_data = detect_area_of_interest(
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        sr_info=sr,
+        vwap_val=vwap_val,
+        volume_profile=volume_profile,
+        ob_data=ob_data,
+        fvg_data=fvg_data,
+    )
+
     # Cumulative Volume Delta (CVD) Engine
     cvd_data = calculate_cumulative_volume_delta(opens, highs, lows, closes, volumes)
 
@@ -2091,6 +2261,12 @@ def analyze_market_structure(
         conf_score += 10
         if ob_data.get("wick_rejection"):
             conf_score += 5
+
+    # Area of Interest (AOI) Confluence Alignment
+    if "BULLISH" in regime and aoi_data.get("retest_type") == "BULLISH_AOI_RETEST":
+        conf_score += 8
+    elif "BEARISH" in regime and aoi_data.get("retest_type") == "BEARISH_AOI_RETEST":
+        conf_score += 8
 
     # Order Flow Alignment (CVD Divergence, OBI Imbalance, Volume Profile Stance)
     if "BULLISH" in regime:
@@ -2147,6 +2323,7 @@ def analyze_market_structure(
         "liquidity": liquidity_data,
         "fvg": fvg_data,
         "order_blocks": ob_data,
+        "area_of_interest": aoi_data,
         "volume_profile": volume_profile,
         "cvd": cvd_data,
         "order_book_imbalance": obi_data,

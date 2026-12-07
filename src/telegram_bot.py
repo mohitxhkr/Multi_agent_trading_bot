@@ -561,6 +561,8 @@ class TelegramConfirmationBot:
 
         ob_detail = (confluence or {}).get("order_block_detail", "")
         ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
+        aoi_detail = (confluence or {}).get("area_of_interest_detail", "")
+        aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
         proposal_text = (
             f"{title}\n"
             f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u> ({score_badge})</b>{boost_tag}\n"
@@ -586,12 +588,88 @@ class TelegramConfirmationBot:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💼 <b>Order Size:</b> <code>{contracts} contracts</code> ({leverage}x Isolated | Margin: ~${margin:,.2f})\n"
             f"{backtest_line}"
+            f"{aoi_line}"
             f"{ob_line}"
             f"🛡️ <b>Protection:</b> Risk Slashed at +0.80R · Green Profit Locked at +1.10R\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Tap below to approve or decline (Expires in {timeout_seconds // 60}m):</i>"
         )
         return proposal_text
+
+    def format_subscriber_trade_proposal_card(self, trade_spec: Dict[str, Any]) -> str:
+        """
+        Format a read-only public trade signal proposal for bot subscribers.
+        Strictly omits private account details (balance, margin, contracts, leverage,
+        dollar risk, active position/scale-in info) and provides NO execution authority.
+        """
+        symbol = trade_spec.get("symbol", "N/A")
+        side = str(trade_spec.get("side", "")).upper()
+        emoji_dir = "🟢 LONG" if side == "BUY" else "🔴 SHORT"
+        entry = float(trade_spec.get("entry_price") or trade_spec.get("entry") or 0.0)
+        sl = float(trade_spec.get("stop_loss_price") or trade_spec.get("stop_loss") or 0.0)
+        tp = float(trade_spec.get("take_profit_price") or trade_spec.get("take_profit") or 0.0)
+        rr = float(trade_spec.get("reward_to_risk_ratio") or trade_spec.get("planned_rr_ratio") or 0.0)
+        if rr <= 0 and entry > 0 and sl > 0 and tp > 0 and abs(entry - sl) > 0:
+            rr = round(abs(tp - entry) / abs(entry - sl), 2)
+        if rr <= 0:
+            rr = 1.8
+        strategy = trade_spec.get("strategy") or trade_spec.get("strategy_name") or "High-Probability Edge"
+        clean_strat = str(strategy).replace("_", " ").title()
+        score = trade_spec.get("score", 85)
+        confluence = trade_spec.get("confluence") or {}
+
+        def fmt_p(p: float) -> str:
+            if p < 0.1:
+                return f"${p:,.6f}"
+            elif p < 1.0:
+                return f"${p:,.5f}"
+            elif p < 10.0:
+                return f"${p:,.4f}"
+            else:
+                return f"${p:,.2f}"
+
+        tm = trade_spec.get("time_machine") or trade_spec.get("backtest") or {}
+        if not isinstance(tm, dict):
+            tm = {}
+        wins = int(tm.get("wins", 0) or 0)
+        losses = int(tm.get("losses", 0) or 0)
+        sample_size = int(tm.get("sample_size") or (wins + losses) or tm.get("total_matches", 0) or 0)
+        win_rate = tm.get("win_rate_pct") if tm.get("win_rate_pct") is not None else tm.get("win_rate")
+        ev_r = tm.get("expected_value_r")
+        if win_rate is not None and float(win_rate) > 0:
+            parts = [f"<b>{float(win_rate):.0f}% Win Rate</b>"]
+            if sample_size > 0:
+                parts.append(f"({wins}W/{losses}L · {sample_size} setups)" if (wins > 0 or losses > 0) else f"({sample_size} setups)")
+            parts.append(f"<b>1:{rr:.1f} R:R</b>")
+            if ev_r is not None:
+                parts.append(f"EV: <b>{float(ev_r):+.2f}R</b>")
+            backtest_line = f"📊 <b>Backtest Result:</b> {' · '.join(parts)}\n"
+        else:
+            backtest_line = f"📊 <b>Backtest Result:</b> Multi-Timeframe SMC Confluence Aligned · <b>1:{rr:.1f} R:R</b>\n"
+
+        ob_detail = confluence.get("order_block_detail", "")
+        aoi_detail = confluence.get("area_of_interest_detail", "")
+        aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
+        ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
+
+        return (
+            f"📢 <b>[TRADE SIGNAL PROPOSAL]</b>\n"
+            f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u></b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
+            f"• <b>Setup:</b> <i>{clean_strat}</i>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📍 <b>Entry:</b> <code>{fmt_p(entry)}</code>\n"
+            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>\n"
+            f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"
+            f"⚖️ <b>Risk : Reward:</b> <b>1 : {rr:.1f}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{aoi_line}"
+            f"{ob_line}"
+            f"{backtest_line}"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📡 <i>Read-only trade proposal · Signal broadcast only.</i>"
+        )
 
     def send_sample_proposal(self, chat_id: Optional[str] = None) -> Optional[int]:
         """Send an interactive demonstration trade proposal card to Telegram."""
@@ -916,6 +994,8 @@ class TelegramConfirmationBot:
                                 "take_profit_price": tp_p if not is_buy else 0.0,
                                 "stop_loss_price": sl_p if not is_buy else 0.0,
                             },
+                            "order_blocks": trade_spec.get("order_block_profile") or {},
+                            "area_of_interest": trade_spec.get("area_of_interest_profile") or {},
                         }
                         chart_path = generate_candlestick_chart(c_dict, sym_c, key_levels=chart_kl, timeframe_label="15m")
                         trade_spec["chart_path"] = chart_path
@@ -944,6 +1024,27 @@ class TelegramConfirmationBot:
         if not msg_id:
             logger.error("Failed to post proposal message to Telegram!")
             return False
+
+        # Broadcast read-only proposal + candlestick projection chart to bot subscribers (no execution buttons, no account details)
+        if hasattr(self, "subscriber_manager") and self.subscriber_manager:
+            try:
+                sub_text = self.format_subscriber_trade_proposal_card(trade_spec)
+                admin_ids = {str(target_chat or "").strip(), str(self.chat_id or "").strip()}
+                for sub in self.subscriber_manager.get_active_subscribers():
+                    sub_cid = str(sub.get("chat_id", "")).strip()
+                    if not sub_cid or sub_cid in admin_ids:
+                        continue
+                    if chart_path and os.path.exists(str(chart_path)):
+                        try:
+                            self.send_photo(chart_path, caption=chart_cap, chat_id=sub_cid)
+                        except Exception:
+                            pass
+                    try:
+                        self.send_message(sub_text, reply_markup=None, chat_id=sub_cid)
+                    except Exception:
+                        pass
+            except Exception as sub_err:
+                logger.warning(f"Subscriber proposal broadcast error: {sub_err}")
 
         def _edit(mid: int, t: str, rm: Optional[Dict[str, Any]] = None) -> bool:
             if target_chat and target_chat != self.chat_id:

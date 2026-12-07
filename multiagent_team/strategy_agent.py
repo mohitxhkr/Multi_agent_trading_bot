@@ -40,7 +40,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "BTCUSD": {
         "symbol": "BTCUSD",
         "max_spread_pct": 0.05,       # Institutional liquidity on BTC
-        "target_rr_ratio": 2.5,
+        "target_rr_ratio": 1.8,
         "min_confluence_score": 80,   # High-conviction primary alpha floor
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -52,7 +52,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "ETHUSD": {
         "symbol": "ETHUSD",
         "max_spread_pct": 0.07,
-        "target_rr_ratio": 2.5,
+        "target_rr_ratio": 1.8,
         "min_confluence_score": 80,   # High-conviction primary alpha floor
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -64,7 +64,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "XAUUSD": {
         "symbol": "XAUUSD",
         "max_spread_pct": 0.10,       # Gold market microstructure
-        "target_rr_ratio": 2.5,
+        "target_rr_ratio": 1.8,
         "min_confluence_score": 84,   # Stricter filter on Gold to avoid chop
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -76,7 +76,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "SOLUSD": {
         "symbol": "SOLUSD",
         "max_spread_pct": 0.12,       # Higher altcoin volatility & spread
-        "target_rr_ratio": 2.8,
+        "target_rr_ratio": 2.0,
         "min_confluence_score": 85,   # Only A+ altcoin setups
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -88,7 +88,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "XRPUSD": {
         "symbol": "XRPUSD",
         "max_spread_pct": 0.15,
-        "target_rr_ratio": 2.8,
+        "target_rr_ratio": 2.0,
         "min_confluence_score": 85,
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -100,7 +100,7 @@ ASSET_CONFIGS: Dict[str, Dict[str, Any]] = {
     "DEFAULT": {
         "symbol": "DEFAULT",
         "max_spread_pct": 0.15,
-        "target_rr_ratio": 2.8,
+        "target_rr_ratio": 2.0,
         "min_confluence_score": 85,
         "atr_stop_min_mult": 0.30,
         "atr_stop_max_mult": 1.80,
@@ -657,8 +657,8 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "INVALID_SL_VETO")
             return None
 
-        # Tight SL Cap: keep SL distance low (<= min(1.50 * ATR, 0.90% of entry)) for maximum risk efficiency
-        max_sl_dist = min(1.50 * atr_15m, entry * 0.0090) if (atr_15m > 0 and entry > 0) else (entry * 0.0090)
+        # Tight SL Cap: keep SL low (<= min(1.30 * ATR, 0.90% of entry)) for maximum risk efficiency
+        max_sl_dist = min(1.30 * atr_15m, entry * 0.0090) if (atr_15m > 0 and entry > 0) else (entry * 0.0090)
         if entry > 0 and max_sl_dist > 0 and abs(entry - sl) > max_sl_dist:
             sl = round(entry - max_sl_dist, 4) if side == "buy" else round(entry + max_sl_dist, 4)
 
@@ -680,10 +680,10 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "LOOSE_STOP_VETO", {"atr_multiple": atr_multiple, "max_allowed": max_atr_mult})
             return None
 
-        # Take Profit and Asymmetric R:R Calibration (Allow 2.0:1 on slow low-volatility grinds, 2.5:1+ otherwise)
+        # Take Profit and Achievable R:R Calibration (1.8:1–2.0:1 achievable targets that actually get hit)
         atr_pct_15m = (atr_15m / entry) if entry > 0 else 0.005
         is_slow_grind = atr_pct_15m < 0.0045
-        base_target_rr = 2.0 if is_slow_grind else max(cfg["target_rr_ratio"], float(self.target_rr_ratio or 2.0))
+        base_target_rr = 1.8 if is_slow_grind else min(cfg["target_rr_ratio"], 2.0)
         target_rr = base_target_rr
         planned_rr = abs(tp - entry) / stop_distance if stop_distance > 0 else 0.0
 
@@ -691,9 +691,15 @@ class StrategyAgent:
             tp = round(entry + (target_rr * stop_distance), 4) if side == "buy" else round(entry - (target_rr * stop_distance), 4)
             planned_rr = abs(tp - entry) / stop_distance
 
-        # Hard Veto G: Minimum R:R ratio (1.95:1 floor for 1:2 target trades)
-        if planned_rr < 1.95:
-            reason = f"Planned R:R ({planned_rr:.2f}:1) is below 2.0:1 minimum threshold."
+        # Cap overly distant TPs (<= min(2.40 * ATR, 1.50% of entry)) while preserving >= 1.70:1 R:R
+        max_tp_dist = max(1.70 * stop_distance, min(2.40 * atr_15m, entry * 0.0150) if (atr_15m > 0 and entry > 0) else (entry * 0.0150))
+        if entry > 0 and max_tp_dist > 0 and abs(tp - entry) > max_tp_dist:
+            tp = round(entry + max_tp_dist, 4) if side == "buy" else round(entry - max_tp_dist, 4)
+            planned_rr = abs(tp - entry) / stop_distance
+
+        # Hard Veto G: Minimum R:R ratio (1.65:1 floor for achievable targets)
+        if planned_rr < 1.65:
+            reason = f"Planned R:R ({planned_rr:.2f}:1) is below 1.65:1 minimum threshold."
             self._record_rejection(symbol, reason, "INSUFFICIENT_RR_VETO", {"planned_rr": planned_rr})
             return None
 
@@ -870,6 +876,35 @@ class StrategyAgent:
             if nearest_bull_ob and bull_ob_dist is not None and bull_ob_dist <= 0.35:
                 ob_boost -= 6
 
+        # Category D3: Area of Interest (AOI) Confluence Zone Retest
+        aoi_1h = analysis.get("area_of_interest") or {}
+        aoi_15m = (macro_15m.get("area_of_interest") if macro_15m else {}) or {}
+        aoi_data = aoi_15m if (aoi_15m and aoi_15m.get("retest_active")) else aoi_1h
+        aoi_retest_type = aoi_data.get("retest_type", "NONE")
+        nearest_dem_aoi = aoi_data.get("nearest_demand_aoi")
+        nearest_sup_aoi = aoi_data.get("nearest_supply_aoi")
+        dem_aoi_dist = aoi_data.get("demand_distance_pct")
+        sup_aoi_dist = aoi_data.get("supply_distance_pct")
+        aoi_boost = 0
+        if side == "buy":
+            if aoi_retest_type == "BULLISH_AOI_RETEST":
+                aoi_boost += 8
+                if "DEMAND AOI" not in thesis:
+                    thesis = f"📍 [DEMAND AOI RETEST] {thesis}"
+            elif dem_aoi_dist is not None and dem_aoi_dist <= 0.35:
+                aoi_boost += 4
+            if sup_aoi_dist is not None and sup_aoi_dist <= 0.25:
+                aoi_boost -= 5
+        else:
+            if aoi_retest_type == "BEARISH_AOI_RETEST":
+                aoi_boost += 8
+                if "SUPPLY AOI" not in thesis:
+                    thesis = f"📍 [SUPPLY AOI RETEST] {thesis}"
+            elif sup_aoi_dist is not None and sup_aoi_dist <= 0.35:
+                aoi_boost += 4
+            if dem_aoi_dist is not None and dem_aoi_dist <= 0.25:
+                aoi_boost -= 5
+
         # Category E: 5M Entry Trigger, ATR Stop & VWAP Momentum
         atr_boost = 0
         if 0.70 <= atr_multiple <= 1.50:
@@ -1032,12 +1067,12 @@ class StrategyAgent:
             total_normalized_score = (
                 base_score + (10 if is_primary else 0) +
                 atr_boost + vwap_boost + macd_boost +
-                liq_boost + fvg_boost + ob_boost + order_flow_boost + pat_adj
+                liq_boost + fvg_boost + ob_boost + aoi_boost + order_flow_boost + pat_adj
             )
         else:
             total_normalized_score = (
                 score_1h + score_15m +
-                liq_boost + fvg_boost + ob_boost +
+                liq_boost + fvg_boost + ob_boost + aoi_boost +
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
@@ -1189,9 +1224,11 @@ class StrategyAgent:
                 "atr_detail": f"15m ATR: ${atr_15m:,.2f} | SL Multiple: {atr_multiple:.2f}x ATR",
                 "fvg_detail": f"Retest: {retest_type} (CE: {'YES' if ce_tested else 'NO'} | Wick: {'YES' if wick_rejection else 'NO'})",
                 "order_block_detail": f"OB: {ob_retest_type} (Wick: {'YES' if ob_wick_rej else 'NO'} | BullOBs: {ob_data.get('active_bullish_count', 0)} | BearOBs: {ob_data.get('active_bearish_count', 0)})",
+                "area_of_interest_detail": aoi_data.get("narrative") or f"AOI: {aoi_retest_type}",
                 "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})"
             },
-            "order_block_profile": ob_data
+            "order_block_profile": ob_data,
+            "area_of_interest_profile": aoi_data
         }
 
     def find_best_candidates(self, scan_results: Dict[str, Any]) -> List[Dict[str, Any]]:

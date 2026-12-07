@@ -199,6 +199,8 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
                 "expected_value_r": 0.65,
                 "profit_factor": 2.4,
             },
+        ), patch("multiagent_team.strategy_agent.StrategyAgent.evaluate_setup", wraps=orch.strategy_agent.evaluate_setup), patch(
+            "src.technical_analysis.detect_news_or_abnormal_volatility", return_value=(False, "")
         ):
             res = orch.propose_on_demand_trade(symbol="BTCUSD")
 

@@ -78,7 +78,7 @@ class MultiAgentTradingOrchestrator:
             max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "3")),
             max_daily_drawdown_pct=float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.03")),
             max_allowed_leverage=int(os.getenv("MAX_ALLOWED_LEVERAGE", "50")),
-            min_reward_to_risk=target_rr_ratio
+            min_reward_to_risk=min(1.65, target_rr_ratio)
         )
         
         # 11 Specialized Agents
@@ -1297,7 +1297,9 @@ class MultiAgentTradingOrchestrator:
                         "bearish_breakdown_plan": {
                             "take_profit_price": tp_p if not is_buy else 0.0,
                             "stop_loss_price": sl_p if not is_buy else 0.0
-                        }
+                        },
+                        "order_blocks": trade.get("order_block_profile") or {},
+                        "area_of_interest": trade.get("area_of_interest_profile") or {},
                     }
                     trade["chart_path"] = generate_candlestick_chart(c_dict, trade["symbol"], key_levels=chart_kl, timeframe_label="15m")
             except Exception as ce:
@@ -1987,7 +1989,9 @@ class MultiAgentTradingOrchestrator:
                     "bearish_breakdown_plan": {
                         "take_profit_price": tp_p if not is_buy else 0.0,
                         "stop_loss_price": sl_p if not is_buy else 0.0
-                    }
+                    },
+                    "order_blocks": decision.get("order_block_profile") or {},
+                    "area_of_interest": decision.get("area_of_interest_profile") or {},
                 }
                 chart_path = generate_candlestick_chart(candles_15m, decision["symbol"], key_levels=chart_kl, timeframe_label="15m")
                 decision["chart_path"] = chart_path

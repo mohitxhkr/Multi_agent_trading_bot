@@ -205,6 +205,17 @@ def generate_candlestick_chart(
             zorder=5
         )
 
+    # Plot Institutional Area of Interest (AOI) Zones if provided
+    aoi_info = kl.get("area_of_interest") or {}
+    dem_aoi = aoi_info.get("nearest_demand_aoi")
+    sup_aoi = aoi_info.get("nearest_supply_aoi")
+    if isinstance(dem_aoi, dict) and float(dem_aoi.get("high") or 0) > float(dem_aoi.get("low") or 0) > 0:
+        al, ah = float(dem_aoi["low"]), float(dem_aoi["high"])
+        ax_price.axhspan(al, ah, color="#29B6F6", alpha=0.09, zorder=1)
+    if isinstance(sup_aoi, dict) and float(sup_aoi.get("high") or 0) > float(sup_aoi.get("low") or 0) > 0:
+        al, ah = float(sup_aoi["low"]), float(sup_aoi["high"])
+        ax_price.axhspan(al, ah, color="#AB47BC", alpha=0.09, zorder=1)
+
     # Determine Directional Bias Badge (LONG / UP vs SHORT / DOWN)
     prox_status = kl.get("proximity_status", "")
     if "BREAKOUT" in str(status_label).upper() or prox_status == "TESTING_BREAKOUT":

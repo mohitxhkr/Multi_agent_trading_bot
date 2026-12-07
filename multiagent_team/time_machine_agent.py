@@ -320,17 +320,20 @@ class TimeMachineAgent:
     def __init__(
         self,
         client: Optional[DeltaExchangeClient] = None,
-        min_win_rate_pct: float = 60.0,
+        min_win_rate_pct: float = 65.0,
         min_expected_value_r: float = 0.20,
-        lookback_candles: int = 400,
+        lookback_candles: Optional[int] = None,
+        lookback_days: int = 120,
         max_simulation_bars: int = 96,
         min_sample_size: Optional[int] = None,
         min_oos_sample_size: Optional[int] = None
     ):
         self.client = client
-        self.min_win_rate_pct = min_win_rate_pct
+        self.min_win_rate_pct = max(65.0, float(min_win_rate_pct or 65.0))
         self.min_expected_value_r = min_expected_value_r
-        self.lookback_candles = lookback_candles
+        self.lookback_days = max(90, min(180, int(lookback_days or 120)))
+        self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
+        self._history_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.max_simulation_bars = max_simulation_bars
         default_min_samples = int(os.getenv("TIME_MACHINE_MIN_SAMPLES", "2"))
         self.min_sample_size = min_sample_size if min_sample_size is not None else default_min_samples
@@ -599,6 +602,65 @@ class TimeMachineAgent:
 
         return False
 
+    def _fetch_chunked_candles(self, symbol: str, resolution: str, total_days: int) -> Dict[str, Any]:
+        """Fetch 90-180 days of historical candles in chunks (respecting Delta's 4000-candle/call limit) with 30m cache."""
+        if not self.client:
+            return {}
+        cache_key = f"{symbol}:{resolution}:{total_days}"
+        now = int(time.time())
+        cached = self._history_cache.get(cache_key)
+        if cached and (now - cached[0]) < 1800 and len(cached[1].get("c", [])) >= 60:
+            return cached[1]
+
+        chunk_days = 35 if str(resolution) == "15" else 140
+        end_t = now
+        start_t = now - (total_days * 86400)
+        by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
+
+        cur_end = end_t
+        while cur_end > start_t:
+            cur_start = max(start_t, cur_end - (chunk_days * 86400))
+            res = self.client.get_candles(symbol, resolution=resolution, from_time=cur_start, to_time=cur_end)
+            batch = res.get("result", {}) if res and res.get("success") else {}
+            if not batch or not batch.get("c"):
+                break
+            ts_list = batch.get("t", [])
+            o_list = batch.get("o", [])
+            h_list = batch.get("h", [])
+            l_list = batch.get("l", [])
+            c_list = batch.get("c", [])
+            v_list = batch.get("v", [])
+            if not ts_list or len(ts_list) != len(c_list):
+                # Mock or minimal client returned candles without matching timestamps
+                self._history_cache[cache_key] = (now, batch)
+                return batch
+            for idx, ts in enumerate(ts_list):
+                ts_i = int(ts)
+                by_ts[ts_i] = (
+                    float(o_list[idx]),
+                    float(h_list[idx]),
+                    float(l_list[idx]),
+                    float(c_list[idx]),
+                    float(v_list[idx]) if idx < len(v_list) else 0.0,
+                )
+            if cur_start <= start_t or len(c_list) < 50:
+                break
+            cur_end = cur_start - 1
+
+        if not by_ts:
+            return {}
+        sorted_ts = sorted(by_ts.keys())
+        merged = {
+            "t": sorted_ts,
+            "o": [by_ts[t][0] for t in sorted_ts],
+            "h": [by_ts[t][1] for t in sorted_ts],
+            "l": [by_ts[t][2] for t in sorted_ts],
+            "c": [by_ts[t][3] for t in sorted_ts],
+            "v": [by_ts[t][4] for t in sorted_ts],
+        }
+        self._history_cache[cache_key] = (now, merged)
+        return merged
+
     def simulate_setup(
         self,
         setup: Dict[str, Any],
@@ -677,14 +739,11 @@ class TimeMachineAgent:
 
         contract_specs = self.get_contract_specs(symbol)
 
-        # Ingest / fetch historical candles if absent or has fewer than lookback_candles
+        # Ingest / fetch 90-180 days of historical candles if absent or shorter than lookback_candles
         if not candles_15m or len(candles_15m.get("c", [])) < self.lookback_candles:
             if self.client:
                 try:
-                    now = int(time.time())
-                    from_t = now - (900 * self.lookback_candles)
-                    res = self.client.get_candles(symbol, resolution="15", from_time=from_t, to_time=now)
-                    fetched_15m = res.get("result", {}) if res and res.get("success") else {}
+                    fetched_15m = self._fetch_chunked_candles(symbol, resolution="15", total_days=self.lookback_days)
                     if fetched_15m and len(fetched_15m.get("c", [])) >= len((candles_15m or {}).get("c", [])):
                         candles_15m = fetched_15m
                 except Exception as e:
@@ -718,16 +777,16 @@ class TimeMachineAgent:
         timestamps = clean_15m.get("t", [])
         total_bars = len(closes)
 
-        # Ingest and chronologically align 1H candle context
-        if not candles_1h and self.client:
+        # Ingest and chronologically align 90-180 days of 1H candle context
+        if (not candles_1h or len(candles_1h.get("c", [])) < (self.lookback_days * 24 // 2)) and self.client:
             try:
-                now = int(time.time())
-                from_t_1h = now - (3600 * (self.lookback_candles // 4 + 50))
-                res_1h = self.client.get_candles(symbol, resolution="60", from_time=from_t_1h, to_time=now)
-                candles_1h = res_1h.get("result", {}) if res_1h and res_1h.get("success") else {}
+                fetched_1h = self._fetch_chunked_candles(symbol, resolution="60", total_days=self.lookback_days)
+                if fetched_1h and len(fetched_1h.get("c", [])) >= len((candles_1h or {}).get("c", [])):
+                    candles_1h = fetched_1h
             except Exception as e:
                 logger.debug(f"TimeMachine: 1H candles fetch failed for {symbol}: {e}")
-                candles_1h = None
+                if not candles_1h:
+                    candles_1h = None
 
         htf_context = align_htf_1h_to_15m(clean_15m, candles_1h)
         h1_closes = htf_context["h1_closes"]
@@ -1202,7 +1261,7 @@ class TimeMachineAgent:
         # 3. Profit Factor: Net PF >= 1.50x OR (win rate >= required_wr and decisive PF >= 1.50x)
         # 4. Out-of-Sample: Positive OOS Net Expectancy & WR >= 45% (or Wilson Lower >= 25.0%)
         # 5. Risk Safeguard: Max consecutive losses <= 4
-        required_wr = 45.0 if planned_rr >= 1.95 else self.min_win_rate_pct
+        required_wr = max(65.0, float(self.min_win_rate_pct or 65.0))
         edge_passed = (win_rate >= required_wr)
         ev_passed = (
             (net_ev_r >= self.min_expected_value_r)
@@ -1212,8 +1271,8 @@ class TimeMachineAgent:
         pf_passed = (profit_factor >= 1.50) or (decisive_profit_factor >= 1.50) or (
             win_rate >= required_wr and decisive_profit_factor >= 1.30
         )
-        min_oos_wr = 45.0 if planned_rr >= 2.2 else 50.0
-        min_wilson = 25.0 if planned_rr >= 2.2 else 28.0
+        min_oos_wr = 60.0
+        min_wilson = 28.0
         oos_passed = (
             (oos_ev_r >= 0.0 and (oos_win_rate is None or oos_win_rate >= min_oos_wr))
             if (oos_valid and oos_ev_r is not None)

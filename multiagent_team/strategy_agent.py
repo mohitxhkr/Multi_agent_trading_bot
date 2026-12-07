@@ -449,6 +449,30 @@ class StrategyAgent:
             or (liq_15m_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and liq_15m_ctx.get("mss_confirmed"))
         )
 
+        v_15m = [float(x) for x in candles_15m.get("v", [])]
+        # Fast Sure-Shot Counter-Trend Reversal Detector (strong displacement + volume surge + structural/OB/MACD flip)
+        fast_bull_rev = False
+        fast_bear_rev = False
+        if len(c_15m) >= 5 and len(o_15m) >= 5 and len(h_15m) >= 5 and len(l_15m) >= 5:
+            _o, _h, _l, _c = o_15m[-1], h_15m[-1], l_15m[-1], c_15m[-1]
+            _rng = max(_h - _l, 1e-6)
+            _body = abs(_c - _o)
+            _body_ratio = _body / _rng
+            _min_disp = max(1.10 * atr_15m, current_price * 0.0040)
+            _avg_vol = (sum(v_15m[-10:-1]) / len(v_15m[-10:-1])) if len(v_15m) >= 10 else 0.0
+            _vol_ok = (_avg_vol <= 0) or (len(v_15m) >= 1 and v_15m[-1] >= 1.20 * _avg_vol)
+            _macd_15m = (macro_15m.get("macd") or {}) if macro_15m else {}
+            _m15_bull = _macd_15m.get("crossover") == "BULLISH_CROSS" or _macd_15m.get("bias") == "BULLISH"
+            _m15_bear = _macd_15m.get("crossover") == "BEARISH_CROSS" or _macd_15m.get("bias") == "BEARISH"
+            _ob_15m_r = (macro_15m.get("order_blocks") or {}) if macro_15m else {}
+            _bull_conf = smc_15m["choch_detected"] or _m15_bull or _ob_15m_r.get("retest_type") == "BULLISH_OB_RETEST"
+            _bear_conf = smc_15m["choch_detected"] or _m15_bear or _ob_15m_r.get("retest_type") == "BEARISH_OB_RETEST"
+            if _c > _o and _body >= _min_disp and _body_ratio >= 0.55 and _vol_ok and _bull_conf:
+                fast_bull_rev = True
+            elif _c < _o and _body >= _min_disp and _body_ratio >= 0.55 and _vol_ok and _bear_conf:
+                fast_bear_rev = True
+
+        is_fast_reversal = False
         side = hp_setup.get("side")
         if not side:
             if ssl_sweep_mss:
@@ -471,15 +495,35 @@ class StrategyAgent:
                 elif h1_dir == "BEARISH":
                     side = "sell"
                 else:
-                    self._record_rejection(symbol, "Unclear directional regime (1H & 15M Neutral without trigger).", "REGIME_VETO")
-                    return None
+                    # Slow-Grind Drift Fallback (captures steady low-volatility downside/upside grinds)
+                    _ema9 = float(macro_15m.get("ema_9") or analysis.get("ema_9") or 0.0)
+                    _ema21 = float(macro_15m.get("ema_21") or analysis.get("ema_21") or 0.0)
+                    _vwap = float(analysis.get("vwap") or 0.0)
+                    _macd15 = (macro_15m.get("macd") or {}) if macro_15m else {}
+                    if _ema9 > 0 and _ema21 > 0:
+                        if _ema9 < _ema21 and (_vwap <= 0 or current_price <= _vwap) and _macd15.get("bias") != "BULLISH" and "BULLISH" not in macro_4h_reg:
+                            side = "sell"
+                        elif _ema9 > _ema21 and (_vwap <= 0 or current_price >= _vwap) and _macd15.get("bias") != "BEARISH" and "BEARISH" not in macro_4h_reg:
+                            side = "buy"
+                    if not side and fast_bull_rev:
+                        side = "buy"
+                        is_fast_reversal = True
+                    elif not side and fast_bear_rev:
+                        side = "sell"
+                        is_fast_reversal = True
+                    if not side:
+                        self._record_rejection(symbol, "Unclear directional regime (1H & 15M Neutral without trigger).", "REGIME_VETO")
+                        return None
 
-        # Verified Liquidity Sweep Reversals intentionally trade AGAINST the prior trend
+        # Verified Liquidity Sweep Reversals & Sure-Shot Fast Reversals may trade against prior trend if trap-free
         is_sweep_reversal = (
             ("SWEEP" in hp_strat_upper or "TRAP" in hp_strat_upper or "REVERSAL" in hp_strat_upper)
             or (side == "buy" and ssl_sweep_mss)
             or (side == "sell" and bsl_sweep_mss)
         )
+        if not is_fast_reversal:
+            is_fast_reversal = (side == "buy" and fast_bull_rev) or (side == "sell" and fast_bear_rev)
+        is_reversal_trade = is_sweep_reversal or is_fast_reversal
 
         # Hard Veto C2: Strict Trend Alignment (Exempt verified Liquidity Sweep Reversals that trade against the prior trend)
         bull_conflict = (
@@ -502,33 +546,43 @@ class StrategyAgent:
             or ("BULLISH" in macro_4h_reg and h1_dir != "BEARISH" and "BEARISH" not in dir_bias)
             or ("BULLISH" in macro_daily_reg and "BEARISH" not in macro_4h_reg and h1_dir != "BEARISH")
         )
-        if not is_sweep_reversal:
+        if not is_reversal_trade:
             if side == "buy" and bull_conflict:
-                reason = (
-                    f"Counter-trend LONG vetoed against market trend "
-                    f"(1H={h1_dir}, 4H={macro_4h_reg or 'N/A'}, Daily={macro_daily_reg or 'N/A'}, Regime={reg_label or 'N/A'})."
-                )
-                self._record_rejection(symbol, reason, "COUNTER_TREND_VETO")
-                return None
-            if side == "sell" and bear_conflict:
-                reason = (
-                    f"Counter-trend SHORT vetoed against market trend "
-                    f"(1H={h1_dir}, 4H={macro_4h_reg or 'N/A'}, Daily={macro_daily_reg or 'N/A'}, Regime={reg_label or 'N/A'})."
-                )
-                self._record_rejection(symbol, reason, "COUNTER_TREND_VETO")
-                return None
+                if fast_bull_rev:
+                    is_fast_reversal = True
+                    is_reversal_trade = True
+                else:
+                    reason = (
+                        f"Counter-trend LONG vetoed against market trend "
+                        f"(1H={h1_dir}, 4H={macro_4h_reg or 'N/A'}, Daily={macro_daily_reg or 'N/A'}, Regime={reg_label or 'N/A'})."
+                    )
+                    self._record_rejection(symbol, reason, "COUNTER_TREND_VETO")
+                    return None
+            if side == "sell" and bear_conflict and not is_reversal_trade:
+                if fast_bear_rev:
+                    is_fast_reversal = True
+                    is_reversal_trade = True
+                else:
+                    reason = (
+                        f"Counter-trend SHORT vetoed against market trend "
+                        f"(1H={h1_dir}, 4H={macro_4h_reg or 'N/A'}, Daily={macro_daily_reg or 'N/A'}, Regime={reg_label or 'N/A'})."
+                    )
+                    self._record_rejection(symbol, reason, "COUNTER_TREND_VETO")
+                    return None
 
-            # Hard Veto C3: Avoid directionless chop when 1H & 4H have no trend bias
+            # Hard Veto C3: Avoid directionless chop unless slow-drift EMA/SMC alignment exists
             if (
-                reg_label in ("RANGE_BOUND", "RANGING_CHOP", "CHOPPY_NOISE", "VOLATILITY_COMPRESSION")
+                not is_reversal_trade
+                and reg_label in ("RANGE_BOUND", "RANGING_CHOP", "CHOPPY_NOISE", "VOLATILITY_COMPRESSION")
                 and h1_dir == "NEUTRAL"
+                and smc_15m["trend"] == "NEUTRAL"
                 and "BULLISH" not in macro_4h_reg
                 and "BEARISH" not in macro_4h_reg
             ):
                 reason = f"Choppy/rangebound regime ({reg_label}) with no 1H/4H directional trend."
                 self._record_rejection(symbol, reason, "CHOP_REGIME_VETO")
                 return None
-        else:
+        if is_reversal_trade:
             # Reversal Trap Verification: ensure the sweep reversal itself is NOT a fake bounce/drop trap
             sweep_extreme = float(liq_ctx.get("sweep_wick_extreme") or liq_15m_ctx.get("sweep_wick_extreme") or 0.0)
             if sweep_extreme > 0:
@@ -626,8 +680,11 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "LOOSE_STOP_VETO", {"atr_multiple": atr_multiple, "max_allowed": max_atr_mult})
             return None
 
-        # Take Profit and Asymmetric R:R Calibration (Default 1:2 R:R initial target)
-        target_rr = max(cfg["target_rr_ratio"], float(self.target_rr_ratio or 2.0))
+        # Take Profit and Asymmetric R:R Calibration (Allow 2.0:1 on slow low-volatility grinds, 2.5:1+ otherwise)
+        atr_pct_15m = (atr_15m / entry) if entry > 0 else 0.005
+        is_slow_grind = atr_pct_15m < 0.0045
+        base_target_rr = 2.0 if is_slow_grind else max(cfg["target_rr_ratio"], float(self.target_rr_ratio or 2.0))
+        target_rr = base_target_rr
         planned_rr = abs(tp - entry) / stop_distance if stop_distance > 0 else 0.0
 
         if planned_rr < target_rr or tp <= 0:
@@ -640,10 +697,10 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "INSUFFICIENT_RR_VETO", {"planned_rr": planned_rr})
             return None
 
-        # Hard Veto G2: Fee-Clearing Minimum Target Move (>= 0.90% so round-trip fees don't erode profits)
+        # Hard Veto G2: Fee-Clearing Minimum Target Move (>= 0.45% so small slow-grind scalps clear round-trip fees)
         tp_move_pct = abs(tp - entry) / entry if entry > 0 else 0.0
-        if tp_move_pct < 0.0090:
-            reason = f"Take-profit distance ({tp_move_pct * 100:.2f}%) is below 0.90% fee-clearing floor."
+        if tp_move_pct < 0.0045:
+            reason = f"Take-profit distance ({tp_move_pct * 100:.2f}%) is below 0.45% fee-clearing floor."
             self._record_rejection(symbol, reason, "INSUFFICIENT_TP_FOR_FEES_VETO", {"tp_move_pct": round(tp_move_pct * 100, 3)})
             return None
 
@@ -990,8 +1047,14 @@ class StrategyAgent:
         elif pat_adj < 0 and "PENALIZED" not in thesis:
             thesis = f"⚠️ [PENALIZED PATTERN {pat_adj}pts] {thesis}"
 
-        # Hard Veto H: Minimum Confluence Score Floor (tighten during recovery/loss streaks)
+        # Hard Veto H: Minimum Confluence Score Floor
+        # - Counter-trend reversals require sure-shot >= 82/100 + trap-free check
+        # - Trend-aligned slow-grind small trades allow 5-pt lower floor on primary assets
         min_score = cfg["min_confluence_score"]
+        if is_reversal_trade and ((side == "buy" and bull_conflict) or (side == "sell" and bear_conflict)):
+            min_score = max(min_score, 82)
+        elif not is_reversal_trade and is_slow_grind:
+            min_score = max(74 if is_primary else 78, min_score - 5)
         try:
             from multiagent_team.exposure_coach import POSTURE_STATE_FILE
             # pyrefly: ignore[unknown-name]

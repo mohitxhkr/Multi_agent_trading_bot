@@ -310,7 +310,8 @@ class MultiAgentTradingOrchestrator:
         elif (current_hour == 18 and current_minute >= 30) or (19 <= current_hour <= 23):
             session_key = "evening"
 
-        if not force and not session_key:
+        if not force:
+            # Stop routine scheduled Pre-Trade Radar spam; only send on explicit manual request (/levels or /trigger-levels)
             return False
 
         dispatch_slot = f"{today_date_str}_{session_key or 'manual'}"
@@ -572,8 +573,8 @@ class MultiAgentTradingOrchestrator:
 
             alert_key = f"{sym}_{status}"
             last_alert_time = posted_alerts.get(alert_key, 0)
-            # 45-minute cooldown (2700s) to prevent spam
-            if now_ts - last_alert_time < 2700:
+            # 4-hour cooldown (14400s) to prevent Pre-Trade Radar spam
+            if now_ts - last_alert_time < 14400:
                 continue
 
             price = float(d.get("mark_price") or d.get("current_price") or 0.0)
@@ -589,6 +590,16 @@ class MultiAgentTradingOrchestrator:
                 dist_pct = kla.get("distance_to_breakdown_pct", 0.0)
                 dir_emoji = "🔴 BEARISH BREAKDOWN"
                 dir_tag = "SUPPORT FLOOR"
+
+            # Only alert when price is genuinely on the verge of breaking out/down (<= 0.35% away) and trend-aligned
+            if abs(float(dist_pct or 0.0)) > 0.35:
+                continue
+            side_val_pre = "buy" if status == "TESTING_BREAKOUT" else "sell"
+            sym_ctx_pre = d if isinstance(d, dict) else {}
+            if self._is_counter_trend_direction(side_val_pre, sym_ctx_pre):
+                continue
+            if self._check_exposure_posture_gate(posture_data, symbol=sym, side=side_val_pre):
+                continue
 
             of = kla.get("order_flow", {})
             cvd_t = of.get("cvd_trend", "NEUTRAL")

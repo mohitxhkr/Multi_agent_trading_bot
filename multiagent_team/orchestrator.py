@@ -310,8 +310,7 @@ class MultiAgentTradingOrchestrator:
         elif (current_hour == 18 and current_minute >= 30) or (19 <= current_hour <= 23):
             session_key = "evening"
 
-        if not force:
-            # Stop routine scheduled Pre-Trade Radar spam; only send on explicit manual request (/levels or /trigger-levels)
+        if not force and not session_key:
             return False
 
         dispatch_slot = f"{today_date_str}_{session_key or 'manual'}"

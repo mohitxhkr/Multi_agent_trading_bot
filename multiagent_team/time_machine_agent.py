@@ -321,7 +321,7 @@ class TimeMachineAgent:
         self,
         client: Optional[DeltaExchangeClient] = None,
         min_win_rate_pct: Optional[float] = None,
-        min_expected_value_r: float = 0.15,
+        min_expected_value_r: float = 0.08,
         lookback_candles: Optional[int] = None,
         lookback_days: int = 180,
         max_simulation_bars: int = 96,
@@ -330,7 +330,7 @@ class TimeMachineAgent:
     ):
         self.client = client
         self._explicit_min_win_rate = min_win_rate_pct is not None
-        self.min_win_rate_pct = float(min_win_rate_pct) if min_win_rate_pct is not None else 55.0
+        self.min_win_rate_pct = float(min_win_rate_pct) if min_win_rate_pct is not None else 38.0
         self.min_expected_value_r = min_expected_value_r
         self.lookback_days = max(90, min(180, int(lookback_days or 180)))
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
@@ -1298,18 +1298,18 @@ class TimeMachineAgent:
         if self._explicit_min_win_rate:
             required_wr = float(self.min_win_rate_pct)
         else:
-            required_wr = 55.0 if planned_rr >= 1.95 else 60.0
+            required_wr = 38.0 if planned_rr >= 1.95 else 55.0
         edge_passed = (win_rate >= required_wr)
         ev_passed = (
             (net_ev_r >= self.min_expected_value_r)
-            or (decisive_ev_r >= self.min_expected_value_r and gross_ev_r >= 0.12)
-            or (win_rate >= required_wr and decisive_ev_r >= 0.15 and gross_ev_r >= 0.12)
+            or (decisive_ev_r >= self.min_expected_value_r and gross_ev_r >= 0.08)
+            or (win_rate >= required_wr and decisive_ev_r >= 0.10 and gross_ev_r >= 0.08)
         )
-        pf_passed = (profit_factor >= 1.25) or (decisive_profit_factor >= 1.25) or (
-            win_rate >= required_wr and decisive_profit_factor >= 1.20
+        pf_passed = (profit_factor >= 1.15) or (decisive_profit_factor >= 1.15) or (
+            win_rate >= required_wr and decisive_profit_factor >= 1.12
         )
-        min_oos_wr = 50.0 if not self._explicit_min_win_rate else 50.0
-        min_wilson = 25.0
+        min_oos_wr = 35.0 if planned_rr >= 1.95 and not self._explicit_min_win_rate else 50.0
+        min_wilson = 22.0
         oos_passed = (
             (oos_ev_r >= 0.0 and (oos_win_rate is None or oos_win_rate >= min_oos_wr))
             if (oos_valid and oos_ev_r is not None)
@@ -1319,7 +1319,7 @@ class TimeMachineAgent:
             )
         )
         # Over 180-day (17,280-bar) windows, allow realistic streak tolerance scaled to sample size
-        max_allowed_streak = 4 if total_bars <= 600 else 8
+        max_allowed_streak = 4 if total_bars <= 600 else 10
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
         passed = edge_passed and ev_passed and pf_passed and oos_passed and streak_passed

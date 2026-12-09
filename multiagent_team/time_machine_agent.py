@@ -330,7 +330,7 @@ class TimeMachineAgent:
     ):
         self.client = client
         self._explicit_min_win_rate = min_win_rate_pct is not None
-        self.min_win_rate_pct = float(min_win_rate_pct) if min_win_rate_pct is not None else 45.0
+        self.min_win_rate_pct = float(min_win_rate_pct) if min_win_rate_pct is not None else 55.0
         self.min_expected_value_r = min_expected_value_r
         self.lookback_days = max(90, min(180, int(lookback_days or 180)))
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
@@ -469,6 +469,24 @@ class TimeMachineAgent:
         fp_delta = 0.55 * wick_f + 0.45 * body_f
         fp_bullish = (c_vol >= 1.10 * v_sma and lw_ratio >= 0.35) or (fp_delta >= 0.15 and c_vol >= 0.90 * v_sma)
         fp_bearish = (c_vol >= 1.10 * v_sma and uw_ratio >= 0.35) or (fp_delta <= -0.15 and c_vol >= 0.90 * v_sma)
+
+        # Sideways / Range-Bound Chop Filter (Kaufman 14-bar Efficiency Ratio + EMA21/EMA50 spread)
+        er_win = 14
+        is_sideways_chop = False
+        if i >= er_win:
+            net_move = abs(closes[i] - closes[i - er_win])
+            path_sum = sum(abs(closes[k] - closes[k - 1]) for k in range(i - er_win + 1, i + 1))
+            eff_ratio = (net_move / path_sum) if path_sum > 0 else 0.0
+            ema_sep = abs(c_ema21 - c_ema50) / max(c_ema50, 1e-6)
+            is_sideways_chop = (eff_ratio < 0.20 and ema_sep < 0.003)
+
+        is_sweep_strat = any(k in strat_lower for k in ("ssl", "bsl", "sweep", "trap", "reversal"))
+        if is_sideways_chop:
+            if not is_sweep_strat:
+                return False
+            # In sideways markets, only allow sweeps at clear boundary extremes with strong absorption
+            if c_vol < 1.25 * v_sma or max(uw_ratio, lw_ratio) < 0.42:
+                return False
 
         # Optional 5M confirmation alignment if 5M candles are provided
         if candles_5m and "c" in candles_5m and len(candles_5m["c"]) > 0:
@@ -838,8 +856,18 @@ class TimeMachineAgent:
         i = 30
         end_idx = total_bars - sim_bars - 1
         ambiguous_cases = 0
+        sideways_bars_count = 0
+        scanned_bars_count = 0
 
         while i < end_idx:
+            scanned_bars_count += 1
+            if i >= 14:
+                _net_m = abs(closes[i] - closes[i - 14])
+                _path_s = sum(abs(closes[k] - closes[k - 1]) for k in range(i - 13, i + 1))
+                _er = (_net_m / _path_s) if _path_s > 0 else 0.0
+                _esep = abs(ema21_series[i] - ema50_series[i]) / max(ema50_series[i], 1e-6)
+                if _er < 0.20 and _esep < 0.003:
+                    sideways_bars_count += 1
             is_match = self._matches_historical_strategy(
                 strategy_name=strategy_name,
                 side=side,
@@ -1270,7 +1298,7 @@ class TimeMachineAgent:
         if self._explicit_min_win_rate:
             required_wr = float(self.min_win_rate_pct)
         else:
-            required_wr = 45.0 if planned_rr >= 1.95 else 60.0
+            required_wr = 55.0 if planned_rr >= 1.95 else 60.0
         edge_passed = (win_rate >= required_wr)
         ev_passed = (
             (net_ev_r >= self.min_expected_value_r)
@@ -1280,7 +1308,7 @@ class TimeMachineAgent:
         pf_passed = (profit_factor >= 1.25) or (decisive_profit_factor >= 1.25) or (
             win_rate >= required_wr and decisive_profit_factor >= 1.20
         )
-        min_oos_wr = 40.0 if planned_rr >= 1.95 and not self._explicit_min_win_rate else 50.0
+        min_oos_wr = 50.0 if not self._explicit_min_win_rate else 50.0
         min_wilson = 25.0
         oos_passed = (
             (oos_ev_r >= 0.0 and (oos_win_rate is None or oos_win_rate >= min_oos_wr))
@@ -1309,12 +1337,14 @@ class TimeMachineAgent:
         if not streak_passed:
             reasons.append(f"Max consecutive losses ({max_consecutive_losses}) exceeded safety threshold")
 
+        sideways_market_pct = round((sideways_bars_count / max(1, scanned_bars_count)) * 100.0, 1)
         reason_str = (
             f"Time Machine APPROVED: {win_rate}% Win Rate ({wins}W / {losses}L / {breakevens}BE / {timeouts}TO, "
-            f"Wilson 95% Lower: {wilson_lower}%), Net EV: +{net_ev_r}R (Decisive: +{decisive_ev_r}R), "
+            f"Sideways Chop Filtered: {sideways_market_pct}%, Wilson 95% Lower: {wilson_lower}%), "
+            f"Net EV: +{net_ev_r}R (Decisive: +{decisive_ev_r}R), "
             f"Profit Factor: {profit_factor}x, OOS Net EV: {oos_ev_r if oos_ev_r is not None else 'N/A'}R."
             if passed else
-            f"Time Machine REJECTED: {'; '.join(reasons)}."
+            f"Time Machine REJECTED: {'; '.join(reasons)} (Sideways Chop: {sideways_market_pct}%)."
         )
 
         return {
@@ -1322,6 +1352,7 @@ class TimeMachineAgent:
             "verdict": verdict,
             "sample_size": decisive_trades,
             "total_matches": total_matches,
+            "sideways_market_pct": sideways_market_pct,
             "wins": wins,
             "losses": losses,
             "breakevens": breakevens,

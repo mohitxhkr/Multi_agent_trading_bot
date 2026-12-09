@@ -565,6 +565,8 @@ class TelegramConfirmationBot:
         aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
         box_detail = (confluence or {}).get("box_theory_detail", "")
         box_line = f"📦 <b>Box Theory:</b> <i>{box_detail}</i>\n" if box_detail else ""
+        fp_detail = (confluence or {}).get("footprint_detail", "")
+        fp_line = f"👣 <b>Footprint:</b> <i>{fp_detail}</i>\n" if fp_detail else ""
         proposal_text = (
             f"{title}\n"
             f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u> ({score_badge})</b>{boost_tag}\n"
@@ -593,6 +595,7 @@ class TelegramConfirmationBot:
             f"{aoi_line}"
             f"{ob_line}"
             f"{box_line}"
+            f"{fp_line}"
             f"🛡️ <b>Protection:</b> Risk Slashed at +0.80R · Green Profit Locked at +1.10R\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Tap below to approve or decline (Expires in {timeout_seconds // 60}m):</i>"
@@ -656,6 +659,8 @@ class TelegramConfirmationBot:
         aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
         ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
         box_line = f"📦 <b>Box Theory:</b> <i>{box_detail}</i>\n" if box_detail else ""
+        fp_detail = confluence.get("footprint_detail", "")
+        fp_line = f"👣 <b>Footprint:</b> <i>{fp_detail}</i>\n" if fp_detail else ""
 
         return (
             f"📢 <b>[TRADE SIGNAL PROPOSAL]</b>\n"
@@ -672,6 +677,7 @@ class TelegramConfirmationBot:
             f"{aoi_line}"
             f"{ob_line}"
             f"{box_line}"
+            f"{fp_line}"
             f"{backtest_line}"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📡 <i>Read-only trade proposal · Signal broadcast only.</i>"

@@ -320,8 +320,8 @@ class TimeMachineAgent:
     def __init__(
         self,
         client: Optional[DeltaExchangeClient] = None,
-        min_win_rate_pct: float = 65.0,
-        min_expected_value_r: float = 0.20,
+        min_win_rate_pct: Optional[float] = None,
+        min_expected_value_r: float = 0.15,
         lookback_candles: Optional[int] = None,
         lookback_days: int = 180,
         max_simulation_bars: int = 96,
@@ -329,7 +329,8 @@ class TimeMachineAgent:
         min_oos_sample_size: Optional[int] = None
     ):
         self.client = client
-        self.min_win_rate_pct = max(65.0, float(min_win_rate_pct or 65.0))
+        self._explicit_min_win_rate = min_win_rate_pct is not None
+        self.min_win_rate_pct = float(min_win_rate_pct) if min_win_rate_pct is not None else 45.0
         self.min_expected_value_r = min_expected_value_r
         self.lookback_days = max(90, min(180, int(lookback_days or 180)))
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
@@ -459,6 +460,16 @@ class TimeMachineAgent:
         recent_low = min(lows[max(0, i - 10):i])
         recent_high = max(highs[max(0, i - 10):i])
 
+        # Fast O(1) Candlestick Footprint Delta & Absorption Check
+        bar_rng = max(c_high - c_low, 1e-6)
+        uw_ratio = (c_high - max(c_open, c_price)) / bar_rng
+        lw_ratio = (min(c_open, c_price) - c_low) / bar_rng
+        wick_f = (2.0 * (c_price - c_low) - (c_high - c_low)) / bar_rng
+        body_f = (c_price - c_open) / bar_rng
+        fp_delta = 0.55 * wick_f + 0.45 * body_f
+        fp_bullish = (c_vol >= 1.10 * v_sma and lw_ratio >= 0.35) or (fp_delta >= 0.15 and c_vol >= 0.90 * v_sma)
+        fp_bearish = (c_vol >= 1.10 * v_sma and uw_ratio >= 0.35) or (fp_delta <= -0.15 and c_vol >= 0.90 * v_sma)
+
         # Optional 5M confirmation alignment if 5M candles are provided
         if candles_5m and "c" in candles_5m and len(candles_5m["c"]) > 0:
             c5 = candles_5m["c"]
@@ -471,11 +482,11 @@ class TimeMachineAgent:
                     return False
 
         if side == "buy":
-            # 1. Sweep setup (Institutional_SSL_Sweep / Reversal) - Verified by SMC Sweep & MSS Body Close
+            # 1. Sweep setup (Institutional_SSL_Sweep / Reversal) - Verified by SMC Sweep, Footprint & MSS Body Close
             if "ssl" in strat_lower or "sweep" in strat_lower or "trap" in strat_lower or "reversal" in strat_lower:
-                sweep_ok = (sweep_type == "BULLISH_SSL_SWEEP" and mss_confirmed) or (c_low < recent_low and c_price > recent_low)
+                sweep_ok = (sweep_type == "BULLISH_SSL_SWEEP" and mss_confirmed) or (c_low < recent_low and c_price > recent_low and lw_ratio >= 0.38)
                 mss_bull = c_price > c_open and c_rsi >= 38
-                return sweep_ok and mss_bull and (h1_bullish or c_rsi < 35 or not h1_bearish)
+                return sweep_ok and mss_bull and fp_bullish and (h1_bullish or c_rsi < 35 or not h1_bearish)
 
             # 2. Pullback setup (Intraday_EMA_Pullback_Scalp_Long)
             if "pullback" in strat_lower or "ema" in strat_lower:
@@ -500,7 +511,7 @@ class TimeMachineAgent:
                     return False
                 breakout = (c_high > recent_high or bos_detected) and c_price > c_ema21
                 rsi_ok = 40.0 <= c_rsi <= 80.0
-                return breakout and rsi_ok and h1_bullish
+                return breakout and rsi_ok and h1_bullish and fp_bullish
 
             # 4. Momentum Impulse (High_Volume_Momentum_Impulse)
             if "momentum" in strat_lower or "impulse" in strat_lower:
@@ -521,7 +532,7 @@ class TimeMachineAgent:
                     fvg_low = highs[i - 2]
                     fvg_high = lows[i]
                     active_fvg_retest = (fvg_high > fvg_low) and (c_low <= fvg_high and c_price > fvg_low)
-                return active_fvg_retest and c_price >= c_vwap * 0.995
+                return active_fvg_retest and c_price >= c_vwap * 0.995 and h1_bullish and fp_bullish
 
             # Default / Generic High Confluence Buy: Full SMC Confluence Model
             swept_low = (sweep_type == "BULLISH_SSL_SWEEP") or (c_low < recent_low and c_price > recent_low)
@@ -536,11 +547,11 @@ class TimeMachineAgent:
             return (swept_low or is_oversold_bounce or is_breakout or is_ema_bounce or is_momentum_impulse) and (trend_aligned or is_macd_confirmed) and is_vwap_aligned
 
         elif side == "sell":
-            # 1. Sweep setup (Institutional_BSL_Sweep / Reversal) - Verified by SMC Sweep & MSS Body Close
+            # 1. Sweep setup (Institutional_BSL_Sweep / Reversal) - Verified by SMC Sweep, Footprint & MSS Body Close
             if "bsl" in strat_lower or "sweep" in strat_lower or "trap" in strat_lower or "reversal" in strat_lower:
-                sweep_ok = (sweep_type == "BEARISH_BSL_SWEEP" and mss_confirmed) or (c_high > recent_high and c_price < recent_high)
+                sweep_ok = (sweep_type == "BEARISH_BSL_SWEEP" and mss_confirmed) or (c_high > recent_high and c_price < recent_high and uw_ratio >= 0.38)
                 mss_bear = c_price < c_open and c_rsi <= 62
-                return sweep_ok and mss_bear and (h1_bearish or c_rsi > 65 or not h1_bullish)
+                return sweep_ok and mss_bear and fp_bearish and (h1_bearish or c_rsi > 65 or not h1_bullish)
 
             # 2. Pullback setup (Intraday_EMA_Pullback_Scalp_Short)
             if "pullback" in strat_lower or "ema" in strat_lower:
@@ -565,7 +576,7 @@ class TimeMachineAgent:
                     return False
                 breakdown = (c_low < recent_low or bos_detected) and c_price < c_ema21
                 rsi_ok = 20.0 <= c_rsi <= 55.0
-                return breakdown and rsi_ok and h1_bearish
+                return breakdown and rsi_ok and h1_bearish and fp_bearish
 
             # 4. Momentum Impulse (High_Volume_Momentum_Impulse)
             if "momentum" in strat_lower or "impulse" in strat_lower:
@@ -586,7 +597,7 @@ class TimeMachineAgent:
                     fvg_high = lows[i - 2]
                     fvg_low = highs[i]
                     active_fvg_retest = (fvg_high > fvg_low) and (c_high >= fvg_low and c_price < fvg_high)
-                return active_fvg_retest and c_price <= c_vwap * 1.005
+                return active_fvg_retest and c_price <= c_vwap * 1.005 and h1_bearish and fp_bearish
 
             # Default / Generic High Confluence Sell: Full SMC Confluence Model
             swept_high = (sweep_type == "BEARISH_BSL_SWEEP") or (c_high > recent_high and c_price < recent_high)
@@ -863,9 +874,9 @@ class TimeMachineAgent:
                 ambiguity = False
 
                 unit_risk = abs(sim_entry - initial_sl)
-                m1_threshold = sim_entry + (1.10 * unit_risk) if side == "buy" else sim_entry - (1.10 * unit_risk)
-                m2_threshold = sim_entry + (1.60 * unit_risk) if side == "buy" else sim_entry - (1.60 * unit_risk)
-                m3_threshold = sim_entry + (2.10 * unit_risk) if side == "buy" else sim_entry - (2.10 * unit_risk)
+                m1_threshold = sim_entry + (1.35 * unit_risk) if side == "buy" else sim_entry - (1.35 * unit_risk)
+                m2_threshold = sim_entry + (1.80 * unit_risk) if side == "buy" else sim_entry - (1.80 * unit_risk)
+                m3_threshold = sim_entry + (2.20 * unit_risk) if side == "buy" else sim_entry - (2.20 * unit_risk)
 
                 for step in range(1, sim_bars + 1):
                     bar_idx = i + 1 + step
@@ -1253,26 +1264,24 @@ class TimeMachineAgent:
         # STATISTICAL DECISION GATE (Calibrated to Asymmetric R:R & Quant Edge)
         # =========================================================================
         # 1. Edge: Empirical Win Rate >= required_wr.
-        #    Breakeven WR = 1 / (1 + planned_rr). For 2.5:1 R:R, breakeven is 28.6%.
-        #    At planned R:R >= 2.2:1, a minimum WR of 45.0% yields +0.575R expectancy.
-        #    For sub-2.2:1 trades, standard floor (default 60.0%) applies.
-        # 2. Net Expectancy: Realized net EV >= min_expected_value_r (default 0.20R) OR
-        #    high win rate (>= required_wr) with decisive EV >= 0.30R and gross EV >= 0.20R
-        # 3. Profit Factor: Net PF >= 1.50x OR (win rate >= required_wr and decisive PF >= 1.50x)
-        # 4. Out-of-Sample: Positive OOS Net Expectancy & WR >= 45% (or Wilson Lower >= 25.0%)
-        # 5. Risk Safeguard: Max consecutive losses <= 4
-        required_wr = max(65.0, float(self.min_win_rate_pct or 65.0))
+        #    Breakeven WR = 1 / (1 + planned_rr). For 2.0:1 R:R, breakeven is 33.3%.
+        #    At planned R:R >= 1.95:1, a minimum WR of 45.0% yields +0.35R expectancy.
+        #    For sub-1.95:1 trades, higher WR floor (60.0%) applies.
+        if self._explicit_min_win_rate:
+            required_wr = float(self.min_win_rate_pct)
+        else:
+            required_wr = 45.0 if planned_rr >= 1.95 else 60.0
         edge_passed = (win_rate >= required_wr)
         ev_passed = (
             (net_ev_r >= self.min_expected_value_r)
-            or (decisive_ev_r >= self.min_expected_value_r and gross_ev_r >= 0.15)
-            or (win_rate >= required_wr and decisive_ev_r >= 0.20 and gross_ev_r >= 0.15)
+            or (decisive_ev_r >= self.min_expected_value_r and gross_ev_r >= 0.12)
+            or (win_rate >= required_wr and decisive_ev_r >= 0.15 and gross_ev_r >= 0.12)
         )
-        pf_passed = (profit_factor >= 1.50) or (decisive_profit_factor >= 1.50) or (
-            win_rate >= required_wr and decisive_profit_factor >= 1.30
+        pf_passed = (profit_factor >= 1.25) or (decisive_profit_factor >= 1.25) or (
+            win_rate >= required_wr and decisive_profit_factor >= 1.20
         )
-        min_oos_wr = 60.0
-        min_wilson = 28.0
+        min_oos_wr = 40.0 if planned_rr >= 1.95 and not self._explicit_min_win_rate else 50.0
+        min_wilson = 25.0
         oos_passed = (
             (oos_ev_r >= 0.0 and (oos_win_rate is None or oos_win_rate >= min_oos_wr))
             if (oos_valid and oos_ev_r is not None)
@@ -1281,7 +1290,9 @@ class TimeMachineAgent:
                 or (win_rate >= required_wr and (net_ev_r >= self.min_expected_value_r or decisive_ev_r >= self.min_expected_value_r))
             )
         )
-        streak_passed = max_consecutive_losses <= 4
+        # Over 180-day (17,280-bar) windows, allow realistic streak tolerance scaled to sample size
+        max_allowed_streak = 4 if total_bars <= 600 else 8
+        streak_passed = max_consecutive_losses <= max_allowed_streak
 
         passed = edge_passed and ev_passed and pf_passed and oos_passed and streak_passed
         verdict = "APPROVED" if passed else "REJECTED"

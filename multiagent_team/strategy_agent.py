@@ -596,7 +596,12 @@ class StrategyAgent:
                 return None
         if is_reversal_trade:
             # Reversal Trap Verification: ensure the sweep reversal itself is NOT a fake bounce/drop trap
-            sweep_extreme = float(liq_ctx.get("sweep_wick_extreme") or liq_15m_ctx.get("sweep_wick_extreme") or 0.0)
+            expected_sweep = "BULLISH_SSL_SWEEP" if side == "buy" else "BEARISH_BSL_SWEEP"
+            sweep_extreme = 0.0
+            if liq_15m_ctx.get("sweep_type") == expected_sweep and liq_15m_ctx.get("sweep_wick_extreme"):
+                sweep_extreme = float(liq_15m_ctx.get("sweep_wick_extreme") or 0.0)
+            elif liq_ctx.get("sweep_type") == expected_sweep and liq_ctx.get("sweep_wick_extreme"):
+                sweep_extreme = float(liq_ctx.get("sweep_wick_extreme") or 0.0)
             if sweep_extreme > 0:
                 if (side == "buy" and current_price < sweep_extreme) or (side == "sell" and current_price > sweep_extreme):
                     reason = f"Reversal Trap detected on {symbol}: price (${current_price:.2f}) violated sweep extreme (${sweep_extreme:.2f})."
@@ -947,6 +952,33 @@ class StrategyAgent:
                 elif box_state == "BOX_BOTTOM_BOUNCE":
                     box_boost -= 5
 
+        # Category D5: Candlestick Footprint & Order-Flow Anatomy Confluence
+        fp_1h = analysis.get("candlestick_footprints") or {}
+        fp_15m = (macro_15m.get("candlestick_footprints") if macro_15m else {}) or {}
+        fp_data = fp_15m if (fp_15m and fp_15m.get("signal", "NEUTRAL") != "NEUTRAL") else (fp_15m or fp_1h)
+        fp_signal = fp_data.get("signal", "NEUTRAL")
+        fp_bias = fp_data.get("bias", "NEUTRAL")
+        fp_delta_3b = float(fp_data.get("delta_3bar_pct") or 0.0)
+        fp_boost = 0
+        if side == "buy":
+            if fp_signal in ("BULLISH_ABSORPTION", "BULLISH_TRAPPED_SELLERS"):
+                fp_boost += 10
+                if "FOOTPRINT" not in thesis:
+                    thesis = f"👣 [FOOTPRINT {fp_signal}] {thesis}"
+            elif fp_signal == "BULLISH_IMBALANCE" or (fp_bias == "BULLISH" and fp_delta_3b >= 15.0):
+                fp_boost += 6
+            elif fp_signal in ("BEARISH_ABSORPTION", "BEARISH_TRAPPED_BUYERS"):
+                fp_boost -= 8
+        else:
+            if fp_signal in ("BEARISH_ABSORPTION", "BEARISH_TRAPPED_BUYERS"):
+                fp_boost += 10
+                if "FOOTPRINT" not in thesis:
+                    thesis = f"👣 [FOOTPRINT {fp_signal}] {thesis}"
+            elif fp_signal == "BEARISH_IMBALANCE" or (fp_bias == "BEARISH" and fp_delta_3b <= -15.0):
+                fp_boost += 6
+            elif fp_signal in ("BULLISH_ABSORPTION", "BULLISH_TRAPPED_SELLERS"):
+                fp_boost -= 8
+
         # Category E: 5M Entry Trigger, ATR Stop & VWAP Momentum
         atr_boost = 0
         if 0.70 <= atr_multiple <= 1.50:
@@ -1109,12 +1141,12 @@ class StrategyAgent:
             total_normalized_score = (
                 base_score + (10 if is_primary else 0) +
                 atr_boost + vwap_boost + macd_boost +
-                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + order_flow_boost + pat_adj
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost + order_flow_boost + pat_adj
             )
         else:
             total_normalized_score = (
                 score_1h + score_15m +
-                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost +
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost +
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
@@ -1268,11 +1300,13 @@ class StrategyAgent:
                 "order_block_detail": f"OB: {ob_retest_type} (Wick: {'YES' if ob_wick_rej else 'NO'} | BullOBs: {ob_data.get('active_bullish_count', 0)} | BearOBs: {ob_data.get('active_bearish_count', 0)})",
                 "area_of_interest_detail": aoi_data.get("narrative") or f"AOI: {aoi_retest_type}",
                 "box_theory_detail": box_data.get("narrative") or f"Box: {box_state}",
+                "footprint_detail": fp_data.get("narrative") or f"Footprint: {fp_signal} ({fp_bias})",
                 "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})"
             },
             "order_block_profile": ob_data,
             "area_of_interest_profile": aoi_data,
-            "box_theory_profile": box_data
+            "box_theory_profile": box_data,
+            "candlestick_footprints_profile": fp_data
         }
 
     def find_best_candidates(self, scan_results: Dict[str, Any]) -> List[Dict[str, Any]]:

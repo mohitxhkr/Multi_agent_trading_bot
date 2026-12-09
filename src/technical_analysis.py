@@ -2010,6 +2010,154 @@ def calculate_cumulative_volume_delta(
     }
 
 
+def analyze_candlestick_footprints(
+    opens: List[float],
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    volumes: List[float],
+    lookback: int = 20
+) -> Dict[str, Any]:
+    """
+    Candlestick Footprint & Order-Flow Anatomy Engine (OHLCV Microstructure):
+    Decomposes each candle into estimated aggressive buyer vs seller volume,
+    delta imbalance, passive absorption wicks, and trapped-trader reversals:
+      - Bar Delta & Delta %: estimated (buy_vol - sell_vol) / total_vol
+      - 3-Bar Cumulative Delta %: short-term aggressor pressure
+      - Signals:
+          * BULLISH_ABSORPTION: high volume + long lower wick + upper-half close
+          * BEARISH_ABSORPTION: high volume + long upper wick + lower-half close
+          * BULLISH_IMBALANCE: strong bullish body + high positive delta + volume surge
+          * BEARISH_IMBALANCE: strong bearish body + high negative delta + volume surge
+          * BULLISH_TRAPPED_SELLERS / BEARISH_TRAPPED_BUYERS: reversal engulfing prior high-vol bar
+    """
+    n = len(closes)
+    if n < 5 or not volumes or sum(volumes[-min(n, lookback):]) <= 0:
+        return {
+            "signal": "NEUTRAL",
+            "bias": "NEUTRAL",
+            "delta_pct": 0.0,
+            "delta_3bar_pct": 0.0,
+            "vol_ratio": 1.0,
+            "absorption_detected": False,
+            "imbalance_detected": False,
+            "trapped_traders": "NONE",
+            "buy_vol_pct": 50.0,
+            "sell_vol_pct": 50.0,
+            "narrative": "Footprint: NEUTRAL (Insufficient volume data)"
+        }
+
+    win = min(lookback, n)
+    avg_vol = sum(volumes[-win:]) / float(win)
+    avg_vol = avg_vol if avg_vol > 0 else 1.0
+
+    bar_deltas: List[float] = []
+    bar_vols: List[float] = []
+    start_idx = max(0, n - 5)
+    for idx in range(start_idx, n):
+        h = highs[idx]
+        l = lows[idx]
+        c = closes[idx]
+        o = opens[idx] if opens and len(opens) > idx else c
+        v = volumes[idx]
+        rng = max(h - l, 1e-6)
+        wick_factor = (2.0 * (c - l) - (h - l)) / rng
+        body_factor = (c - o) / rng
+        d_ratio = max(-1.0, min(1.0, 0.55 * wick_factor + 0.45 * body_factor))
+        bar_deltas.append(d_ratio * v)
+        bar_vols.append(v)
+
+    last_h = highs[-1]
+    last_l = lows[-1]
+    last_c = closes[-1]
+    last_o = opens[-1] if opens and len(opens) >= n else last_c
+    last_v = volumes[-1]
+    last_rng = max(last_h - last_l, 1e-6)
+
+    upper_wick = last_h - max(last_o, last_c)
+    lower_wick = min(last_o, last_c) - last_l
+    body = abs(last_c - last_o)
+    close_pos = (last_c - last_l) / last_rng
+    vol_ratio = last_v / avg_vol
+
+    last_delta = bar_deltas[-1]
+    delta_pct = (last_delta / last_v * 100.0) if last_v > 0 else 0.0
+    vol_3bar = sum(bar_vols[-3:])
+    delta_3bar_pct = (sum(bar_deltas[-3:]) / vol_3bar * 100.0) if vol_3bar > 0 else 0.0
+
+    buy_vol_pct = max(0.0, min(100.0, 50.0 + 0.5 * delta_pct))
+    sell_vol_pct = 100.0 - buy_vol_pct
+
+    signal = "NEUTRAL"
+    bias = "NEUTRAL"
+    absorption_detected = False
+    imbalance_detected = False
+    trapped_traders = "NONE"
+
+    # 1. Passive Absorption Detection (high volume + prominent rejection wick)
+    if vol_ratio >= 1.20 and (lower_wick / last_rng) >= 0.38 and close_pos >= 0.45:
+        signal = "BULLISH_ABSORPTION"
+        bias = "BULLISH"
+        absorption_detected = True
+    elif vol_ratio >= 1.20 and (upper_wick / last_rng) >= 0.38 and close_pos <= 0.55:
+        signal = "BEARISH_ABSORPTION"
+        bias = "BEARISH"
+        absorption_detected = True
+    # 2. Aggressive Initiative Imbalance (strong directional body + volume + delta)
+    elif vol_ratio >= 1.15 and (body / last_rng) >= 0.48 and delta_pct >= 25.0 and last_c > last_o:
+        signal = "BULLISH_IMBALANCE"
+        bias = "BULLISH"
+        imbalance_detected = True
+    elif vol_ratio >= 1.15 and (body / last_rng) >= 0.48 and delta_pct <= -25.0 and last_c < last_o:
+        signal = "BEARISH_IMBALANCE"
+        bias = "BEARISH"
+        imbalance_detected = True
+
+    # 3. Trapped Traders Detection (previous high-volume candle immediately reversed)
+    if len(bar_deltas) >= 2 and n >= 2:
+        prev_v = volumes[-2]
+        prev_c = closes[-2]
+        prev_o = opens[-2] if opens and len(opens) >= n else prev_c
+        if prev_v >= 1.20 * avg_vol:
+            if prev_c < prev_o and last_c > prev_o and delta_pct >= 15.0:
+                trapped_traders = "TRAPPED_SELLERS"
+                if signal == "NEUTRAL":
+                    signal = "BULLISH_TRAPPED_SELLERS"
+                    bias = "BULLISH"
+            elif prev_c > prev_o and last_c < prev_o and delta_pct <= -15.0:
+                trapped_traders = "TRAPPED_BUYERS"
+                if signal == "NEUTRAL":
+                    signal = "BEARISH_TRAPPED_BUYERS"
+                    bias = "BEARISH"
+
+    if bias == "NEUTRAL":
+        if delta_3bar_pct >= 15.0:
+            bias = "BULLISH"
+        elif delta_3bar_pct <= -15.0:
+            bias = "BEARISH"
+
+    narrative = (
+        f"Footprint: {signal} (Delta {delta_pct:+.0f}% | 3B {delta_3bar_pct:+.0f}% | "
+        f"Vol {vol_ratio:.1f}x | Buy/Sell {buy_vol_pct:.0f}%/{sell_vol_pct:.0f}%)"
+    )
+    if trapped_traders != "NONE":
+        narrative += f" [{trapped_traders}]"
+
+    return {
+        "signal": signal,
+        "bias": bias,
+        "delta_pct": round(delta_pct, 1),
+        "delta_3bar_pct": round(delta_3bar_pct, 1),
+        "vol_ratio": round(vol_ratio, 2),
+        "absorption_detected": absorption_detected,
+        "imbalance_detected": imbalance_detected,
+        "trapped_traders": trapped_traders,
+        "buy_vol_pct": round(buy_vol_pct, 1),
+        "sell_vol_pct": round(sell_vol_pct, 1),
+        "narrative": narrative
+    }
+
+
 def calculate_order_book_imbalance(
     orderbook: Optional[Dict[str, Any]],
     depth: int = 10
@@ -2377,6 +2525,9 @@ def analyze_market_structure(
     # Cumulative Volume Delta (CVD) Engine
     cvd_data = calculate_cumulative_volume_delta(opens, highs, lows, closes, volumes)
 
+    # Candlestick Footprint & Order-Flow Anatomy Engine
+    footprint_data = analyze_candlestick_footprints(opens, highs, lows, closes, volumes)
+
     # Level-2 Order Book Imbalance (OBI) Engine
     obi_data = calculate_order_book_imbalance(orderbook)
 
@@ -2471,6 +2622,7 @@ def analyze_market_structure(
         "box_theory": box_data,
         "volume_profile": volume_profile,
         "cvd": cvd_data,
+        "candlestick_footprints": footprint_data,
         "order_book_imbalance": obi_data,
         "patterns": patterns_info,
         "candlestick_pattern": patterns_info["candlestick_pattern"],

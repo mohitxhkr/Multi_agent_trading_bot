@@ -378,9 +378,12 @@ class NewsSentimentAgent:
 
         # 4. Market Impact Rating
         is_tier1_macro = catalyst_cat == "MACRO_FED" and any(
-            m in combined_text for m in ["fomc", "nfp", "nonfarm", "cpi", "pce", "ppi", "fed rate", "rate cut", "rate hike", "rate decision", "powell"]
+            m in combined_text for m in ["fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "fed rate", "rate cut", "rate hike", "rate decision", "interest rate", "powell", "jobs report"]
         )
-        if is_tier1_macro:
+        is_upcoming_macro = is_tier1_macro and any(
+            u in combined_text for u in ["tomorrow", "today", "ahead of", "await", "upcoming", "will decide", "preview", "expected", "this week", "braces for", "watch", "focus", "countdown", "before"]
+        )
+        if is_tier1_macro or is_upcoming_macro:
             impact = "HIGH"
         elif catalyst_cat in ("SECURITY_EXPLOIT", "REGULATORY", "MACRO_FED") and abs(normalized_score) >= 0.40:
             impact = "HIGH"
@@ -391,7 +394,7 @@ class NewsSentimentAgent:
         else:
             impact = "LOW"
 
-        # 5. Critical Market-Mover Determination (Strictly for Telegram Alerts)
+        # 5. Critical Market-Mover Determination (Alerts BEFORE & DURING big macro/crypto moves)
         is_noise = any(np in combined_text for np in CLICKBAIT_NOISE_PHRASES)
         is_critical = False
         if not is_noise and impact == "HIGH":
@@ -399,7 +402,7 @@ class NewsSentimentAgent:
             has_etf_catalyst = "etf" in combined_text and any(w in combined_text for w in ["approv", "reject", "inflow", "filing"])
             has_security_breach = any(w in combined_text for w in ["hack", "exploit", "stolen", "drained", "insolvent", "bankruptcy"])
 
-            if is_tier1_macro and (abs(normalized_score) >= 0.25 or has_phrase):
+            if is_upcoming_macro or (is_tier1_macro and (abs(normalized_score) >= 0.20 or has_phrase)):
                 is_critical = True
             elif (has_phrase or has_etf_catalyst or has_security_breach) and abs(normalized_score) >= 0.40:
                 is_critical = True
@@ -585,37 +588,62 @@ class NewsSentimentAgent:
             if alerts_sent >= max_alerts_per_cycle:
                 break
 
-            # Format the Telegram Critical Market-Mover Card
-            sentiment_emoji = "🟢 BULLISH" if "BULLISH" in art.sentiment_label else ("🔴 BEARISH" if "BEARISH" in art.sentiment_label else "⚪ NEUTRAL")
-            impact_badge = "🚨 CRITICAL MARKET-MOVER"
+            # Format the Telegram Critical Market-Mover / Upcoming Macro Alert Card
+            import html as _html
+            from datetime import timezone, timedelta
+            ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b · %I:%M %p IST")
+            combined_low = f"{art.title} {art.summary}".lower()
+            if "fomc minutes" in combined_low:
+                ist_window = "11:30 PM – 12:30 AM IST (FOMC Minutes)"
+            elif any(k in combined_low for k in ["fomc", "fed rate", "rate cut", "rate hike", "rate decision", "interest rate", "powell"]):
+                ist_window = "11:30 PM – 01:00 AM IST (Fed / FOMC & Powell)"
+            elif any(k in combined_low for k in ["nfp", "nonfarm", "non-farm", "jobs report", "unemployment"]):
+                ist_window = "06:00 PM – 07:30 PM IST (US NFP / Jobs Release)"
+            elif any(k in combined_low for k in ["cpi", "ppi", "pce", "inflation"]):
+                ist_window = "06:00 PM – 07:30 PM IST (US Inflation Release)"
+            else:
+                ist_window = f"Immediate – Next 2h (Alerted {ist_now})"
+
+            sentiment_emoji = "🟢 BULLISH" if "BULLISH" in art.sentiment_label else ("🔴 BEARISH" if "BEARISH" in art.sentiment_label else "⚪ HIGH-VOLATILITY WATCH")
+            is_pre_event = art.catalyst_category == "MACRO_FED" and abs(art.sentiment_score) < 0.20
+            header_title = "⏰ <b>[UPCOMING MACRO EVENT ALERT — BEFORE PRICE MOVE]</b>" if is_pre_event else "🚨 <b>[CRITICAL MARKET-MOVING CRYPTO ALERT]</b>"
+            impact_badge = "⚡ HIGH-IMPACT MACRO CATALYST" if is_pre_event else "🚨 CRITICAL MARKET-MOVER"
             assets_str = ", ".join(f"#{a}" for a in art.affected_assets)
+            safe_title = _html.escape(art.title)
+            safe_summary = _html.escape(art.summary)
+            safe_source = _html.escape(art.source)
+            safe_link = _html.escape(art.link, quote=True) if art.link else ""
 
             msg = (
-                f"🚨 <b>[CRITICAL MARKET-MOVING CRYPTO ALERT]</b>\n"
+                f"{header_title}\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"⭐ <b>EVENT SEVERITY:</b> <b><u>{impact_badge}</u></b>\n"
-                f"🏷️ <b>CATALYST:</b> <code>{art.catalyst_category}</code> · <b>Source:</b> <i>{art.source}</i>\n"
+                f"🏷️ <b>CATALYST:</b> <code>{art.catalyst_category}</code> · <b>Source:</b> <i>{safe_source}</i>\n"
+                f"🕒 <b>Volatility Window (IST):</b> <code>{ist_window}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📌 <b>Headline:</b> <b>{art.title}</b>\n"
+                f"📌 <b>Headline:</b> <b>{safe_title}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Sentiment Polarity:</b> <b>{sentiment_emoji} ({art.sentiment_score:+.2f})</b>\n"
                 f"🎯 <b>Affected Assets:</b> <code>{assets_str}</code>\n"
-                f"📝 <b>Synopsis:</b> <i>{art.summary}</i>\n"
+                f"📝 <b>Synopsis:</b> <i>{safe_summary}</i>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🤖 <b>AGENT POSTURE IMPACT:</b>\n"
                 f"• <b>Risk Multiplier:</b> <code>{target_report.leverage_risk_multiplier:.2f}x</code>\n"
-                f"• <b>Guidance:</b> <i>{target_report.trading_posture_recommendation.split(':')[0]}</i>\n"
-                f"• <b>Fear &amp; Greed:</b> <code>{target_report.fear_greed_index}/100 ({target_report.fear_greed_classification})</code>\n"
+                f"• <b>Guidance:</b> <i>{_html.escape(target_report.trading_posture_recommendation.split(':')[0])}</i>\n"
+                f"• <b>Fear &amp; Greed:</b> <code>{target_report.fear_greed_index}/100 ({_html.escape(target_report.fear_greed_classification)})</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔗 <a href=\"{art.link}\">Read Full Article Source</a>"
+                f"🔗 <a href=\"{safe_link}\">Read Full Article Source</a>"
             )
 
             try:
-                success = notifier.send_message(msg)
+                if hasattr(notifier, "broadcast_message"):
+                    success = notifier.broadcast_message(msg, parse_mode="HTML", topic="news") > 0
+                else:
+                    success = notifier.send_message(msg)
                 if success:
                     self.posted_news_cache.add(art.id)
                     alerts_sent += 1
-                    logger.info(f"NewsSentimentAgent: Dispatched breaking news alert to Telegram: '{art.title[:50]}'")
+                    logger.info(f"NewsSentimentAgent: Broadcasted macro/breaking news alert to Admin & Subscribers: '{art.title[:50]}'")
             except Exception as e:
                 logger.error(f"NewsSentimentAgent: Failed to dispatch Telegram news alert: {e}")
 

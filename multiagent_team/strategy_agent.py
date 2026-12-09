@@ -441,12 +441,24 @@ class StrategyAgent:
         liq_15m_ctx = macro_15m.get("liquidity") or {}
         hp_strat_upper = str(hp_setup.get("strategy") or hp_setup.get("strategy_name") or "").upper()
         ssl_sweep_mss = (
-            (liq_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and liq_ctx.get("mss_confirmed"))
-            or (liq_15m_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and liq_15m_ctx.get("mss_confirmed"))
+            (liq_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and (
+                liq_ctx.get("mss_confirmed")
+                or (liq_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_ctx.get("volume_confirmed"))
+            ))
+            or (liq_15m_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and (
+                liq_15m_ctx.get("mss_confirmed")
+                or (liq_15m_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_15m_ctx.get("volume_confirmed"))
+            ))
         )
         bsl_sweep_mss = (
-            (liq_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and liq_ctx.get("mss_confirmed"))
-            or (liq_15m_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and liq_15m_ctx.get("mss_confirmed"))
+            (liq_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and (
+                liq_ctx.get("mss_confirmed")
+                or (liq_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_ctx.get("volume_confirmed"))
+            ))
+            or (liq_15m_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and (
+                liq_15m_ctx.get("mss_confirmed")
+                or (liq_15m_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_15m_ctx.get("volume_confirmed"))
+            ))
         )
 
         v_15m = [float(x) for x in candles_15m.get("v", [])]

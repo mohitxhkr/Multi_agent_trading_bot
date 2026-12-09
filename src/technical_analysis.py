@@ -978,6 +978,38 @@ def analyze_liquidity_pools_and_sweeps(
             if sweep_detected:
                 break
 
+    # Fast 1-Bar SL-Hunt / Sweep Wick Detection against immediate 15-bar range high/low
+    if not sweep_detected and len(closes) >= 12:
+        _o_last = opens[-1] if (opens and len(opens) == n) else closes[-2]
+        _h_last, _l_last, _c_last = highs[-1], lows[-1], closes[-1]
+        _v_last = volumes[-1] if (volumes and len(volumes) == n) else 0.0
+        _rng_last = max(_h_last - _l_last, 1e-6)
+        _uw_ratio = (_h_last - max(_o_last, _c_last)) / _rng_last
+        _lw_ratio = (min(_o_last, _c_last) - _l_last) / _rng_last
+        _ref_win = min(15, n - 1)
+        _rec_high = max(highs[-_ref_win - 1 : -1])
+        _rec_low = min(lows[-_ref_win - 1 : -1])
+        _vol_surge = (avg_volume <= 0) or (_v_last >= 1.05 * avg_volume)
+
+        if _h_last > _rec_high and _c_last < _rec_high and _uw_ratio >= 0.45 and _vol_surge:
+            sweep_detected = True
+            sweep_type = "BEARISH_BSL_SWEEP"
+            swept_level = round(_rec_high, 2)
+            sweep_wick_extreme = round(_h_last, 2)
+            target_liquidity = nearest_ssl
+            bias = "DOWNSIDE"
+            volume_confirmed = True
+            narrative = f"Fast SL-Hunt Upper Wick above ${_rec_high:,.2f} ({_uw_ratio * 100:.0f}% rejection wick)."
+        elif _l_last < _rec_low and _c_last > _rec_low and _lw_ratio >= 0.45 and _vol_surge:
+            sweep_detected = True
+            sweep_type = "BULLISH_SSL_SWEEP"
+            swept_level = round(_rec_low, 2)
+            sweep_wick_extreme = round(_l_last, 2)
+            target_liquidity = nearest_bsl
+            bias = "UPSIDE"
+            volume_confirmed = True
+            narrative = f"Fast SL-Hunt Lower Wick below ${_rec_low:,.2f} ({_lw_ratio * 100:.0f}% rejection wick)."
+
     if not sweep_detected:
         narrative = f"Price balancing between BSL (${nearest_bsl:.2f}) and SSL (${nearest_ssl:.2f})."
         bias = "EQUILIBRIUM"

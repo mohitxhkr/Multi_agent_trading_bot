@@ -81,6 +81,11 @@ BULLISH_KEYWORDS = {
     "blackrock": 0.7, "fidelity": 0.6, "microstrategy": 0.7, "saylor": 0.6,
     "strategic reserve": 1.0, "treasury reserve": 0.9, "sovereign adoption": 0.95,
     "rate cut": 0.85, "fed pivots": 0.8, "dovish": 0.75, "easing": 0.7,
+    "cpi cools": 0.85, "cpi lower": 0.85, "inflation cools": 0.85, "inflation slows": 0.80,
+    "disinflation": 0.75, "pce cools": 0.80, "ppi cools": 0.75, "nfp miss": 0.70,
+    "weak jobs": 0.65, "unemployment rises": 0.65, "fed pause": 0.70, "dovish powell": 0.80,
+    "rate cut odds": 0.75, "yields fall": 0.65, "dxy drops": 0.65, "dollar weakens": 0.60,
+    "soft landing": 0.65, "liquidity injection": 0.80,
     # Price Momentum & Breakouts (+0.5 to +0.8)
     "all-time high": 0.9, "ath": 0.85, "surge": 0.7, "surges": 0.7, "breakout": 0.75,
     "rally": 0.65, "rallies": 0.65, "soar": 0.75, "soars": 0.75, "skyrockets": 0.8,
@@ -102,6 +107,11 @@ BEARISH_KEYWORDS = {
     "subpoena": -0.75, "investigation": -0.7, "criminal charges": -0.95, "sanction": -0.85,
     "sanctions": -0.85, "ban": -0.9, "banned": -0.9, "crackdown": -0.8,
     "rate hike": -0.8, "hawkish": -0.75, "tightening": -0.7, "cpi hot": -0.75,
+    "cpi hotter": -0.85, "hot inflation": -0.80, "inflation rises": -0.75, "sticky inflation": -0.75,
+    "pce hot": -0.80, "ppi hot": -0.75, "nfp beat": -0.65, "strong jobs": -0.60,
+    "payrolls beat": -0.65, "fed hawkish": -0.80, "powell hawkish": -0.80,
+    "higher for longer": -0.75, "no rate cut": -0.75, "yields surge": -0.70,
+    "dxy surges": -0.70, "dollar strengthens": -0.60,
     # Price Collapse & Capitulation (-0.5 to -0.8)
     "crash": -0.85, "crashes": -0.85, "plunge": -0.75, "plunges": -0.75,
     "dump": -0.7, "dumps": -0.7, "drop": -0.5, "drops": -0.5,
@@ -126,9 +136,12 @@ CRITICAL_MARKET_MOVER_PHRASES = [
     "etf approved", "etf approval", "etf rejected", "sec approved", "sec approves", "sec rejects",
     "spot etf", "sec lawsuit", "sec charges", "criminal charges", "indictment", "indicted",
     "subpoena", "ban", "banned", "crackdown", "sanction", "sanctions", "sanctioned",
-    # Tier-1 Macroeconomic Central Bank Events
+    # Tier-1 Macroeconomic Central Bank & Inflation/Jobs Events
     "rate cut", "rate hike", "fed cut", "fed hike", "interest rate cut", "interest rate hike",
-    "fomc", "cpi inflation spike", "cpi inflation drops",
+    "fed rate decision", "interest rate decision", "federal reserve", "jerome powell", "powell",
+    "fomc", "fomc minutes", "fomc meeting", "nfp", "nonfarm payroll", "non-farm payroll",
+    "jobs report", "unemployment rate", "cpi", "consumer price index", "cpi inflation spike",
+    "cpi inflation drops", "pce", "ppi", "treasury yield",
     # Severe Protocol Exploits & Exchange Insolvency
     "hack", "hacked", "exploit", "exploited", "stolen", "drained", "drain",
     "insolvent", "insolvency", "bankruptcy", "bankrupt", "chapter 11",
@@ -162,7 +175,9 @@ class NewsSentimentAgent:
         "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
         "CoinTelegraph": "https://cointelegraph.com/rss",
         "Decrypt": "https://decrypt.co/feed",
-        "Google News Crypto": "https://news.google.com/rss/search?q=crypto+OR+bitcoin+when:24h&hl=en-US&gl=US&ceid=US:en"
+        "Google News Crypto": "https://news.google.com/rss/search?q=crypto+OR+bitcoin+when:24h&hl=en-US&gl=US&ceid=US:en",
+        "Macro & Fed (CPI/NFP/FOMC)": "https://news.google.com/rss/search?q=(CPI+OR+NFP+OR+FOMC+OR+%22Fed+rate%22+OR+%22Federal+Reserve%22+OR+%22nonfarm+payrolls%22+OR+PCE+OR+Powell)+when:24h&hl=en-US&gl=US&ceid=US:en",
+        "Crypto & Gold Macro Catalysts": "https://news.google.com/rss/search?q=(bitcoin+OR+crypto+OR+gold)+(CPI+OR+FOMC+OR+NFP+OR+%22rate+cut%22+OR+%22rate+hike%22+OR+ETF)+when:24h&hl=en-US&gl=US&ceid=US:en"
     }
 
     FEAR_GREED_API = "https://api.alternative.me/fng/?limit=1"
@@ -350,7 +365,7 @@ class NewsSentimentAgent:
         # 3. Catalyst Classification
         if any(w in combined_text for w in ["sec", "cftc", "lawsuit", "subpoena", "court", "ruling", "regulation", "bill", "ban"]):
             catalyst_cat = "REGULATORY"
-        elif any(w in combined_text for w in ["fed", "powell", "inflation", "rate cut", "interest rate", "cpi", "macro", "treasury"]):
+        elif any(w in combined_text for w in ["fed", "powell", "fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "inflation", "rate cut", "rate hike", "interest rate", "rate decision", "jobs report", "unemployment", "macro", "treasury", "yield"]):
             catalyst_cat = "MACRO_FED"
         elif any(w in combined_text for w in ["hack", "exploit", "stolen", "drain", "insolvent", "fraud", "bankruptcy", "scam"]):
             catalyst_cat = "SECURITY_EXPLOIT"
@@ -362,7 +377,12 @@ class NewsSentimentAgent:
             catalyst_cat = "GENERAL_CRYPTO"
 
         # 4. Market Impact Rating
-        if catalyst_cat in ("SECURITY_EXPLOIT", "REGULATORY", "MACRO_FED") and abs(normalized_score) >= 0.40:
+        is_tier1_macro = catalyst_cat == "MACRO_FED" and any(
+            m in combined_text for m in ["fomc", "nfp", "nonfarm", "cpi", "pce", "ppi", "fed rate", "rate cut", "rate hike", "rate decision", "powell"]
+        )
+        if is_tier1_macro:
+            impact = "HIGH"
+        elif catalyst_cat in ("SECURITY_EXPLOIT", "REGULATORY", "MACRO_FED") and abs(normalized_score) >= 0.40:
             impact = "HIGH"
         elif "etf" in combined_text or abs(normalized_score) >= 0.60:
             impact = "HIGH"
@@ -379,7 +399,9 @@ class NewsSentimentAgent:
             has_etf_catalyst = "etf" in combined_text and any(w in combined_text for w in ["approv", "reject", "inflow", "filing"])
             has_security_breach = any(w in combined_text for w in ["hack", "exploit", "stolen", "drained", "insolvent", "bankruptcy"])
 
-            if (has_phrase or has_etf_catalyst or has_security_breach) and abs(normalized_score) >= 0.40:
+            if is_tier1_macro and (abs(normalized_score) >= 0.25 or has_phrase):
+                is_critical = True
+            elif (has_phrase or has_etf_catalyst or has_security_breach) and abs(normalized_score) >= 0.40:
                 is_critical = True
             elif catalyst_cat in ("SECURITY_EXPLOIT", "REGULATORY", "MACRO_FED") and abs(normalized_score) >= 0.65:
                 is_critical = True

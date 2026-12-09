@@ -1598,6 +1598,109 @@ def detect_area_of_interest(
     }
 
 
+def detect_price_box(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    opens: Optional[List[float]] = None,
+    volumes: Optional[List[float]] = None,
+    lookback: int = 36,
+) -> Dict[str, Any]:
+    """
+    Detect Darvas / Consolidation Box Theory price structure and breakout/breakdown state.
+    Evaluates the prior consolidation window (excluding the latest trigger bar) to identify
+    box_high, box_low, box_mid, touch_count, and current breakout/bounce/rejection state.
+    """
+    empty_box: Dict[str, Any] = {
+        "box_detected": False,
+        "box_high": 0.0,
+        "box_low": 0.0,
+        "box_mid": 0.0,
+        "box_range_pct": 0.0,
+        "touch_count": 0,
+        "box_state": "NONE",
+        "bias": "NEUTRAL",
+        "narrative": "No active consolidation box detected.",
+    }
+    n = len(closes)
+    if n < 15:
+        return empty_box
+
+    window = min(lookback, n - 2)
+    # Inspect bars [-window-1 : -1] as the reference consolidation box
+    ref_h = highs[-window - 1 : -1]
+    ref_l = lows[-window - 1 : -1]
+    ref_c = closes[-window - 1 : -1]
+    if not ref_h or not ref_l:
+        return empty_box
+
+    # Use 85th/15th percentile-trimmed or swing-cluster box bounds to ignore single outlier wicks
+    sorted_h = sorted(ref_h)
+    sorted_l = sorted(ref_l)
+    trim = max(0, len(ref_h) // 12)
+    box_high = float(sorted_h[-1 - trim])
+    box_low = float(sorted_l[trim])
+    if box_high <= box_low or box_low <= 0:
+        return empty_box
+
+    box_mid = (box_high + box_low) / 2.0
+    box_range = box_high - box_low
+    box_range_pct = (box_range / box_mid) * 100.0
+
+    # Valid consolidation box: 0.25% to 2.80% width
+    if not (0.25 <= box_range_pct <= 2.80):
+        return empty_box
+
+    tol = box_range * 0.15
+    top_touches = sum(1 for h_v in ref_h if abs(h_v - box_high) <= tol)
+    bot_touches = sum(1 for l_v in ref_l if abs(l_v - box_low) <= tol)
+    touch_count = top_touches + bot_touches
+    if touch_count < 3:
+        return empty_box
+
+    cur_c = float(closes[-1])
+    cur_h = float(highs[-1])
+    cur_l = float(lows[-1])
+    cur_o = float(opens[-1]) if (opens and len(opens) == n) else float(closes[-2])
+    vol_ok = True
+    if volumes and len(volumes) >= 12:
+        avg_v = sum(volumes[-11:-1]) / 10.0
+        vol_ok = (avg_v <= 0) or (volumes[-1] >= 1.05 * avg_v)
+
+    box_state = "CONSOLIDATING_IN_BOX"
+    bias = "NEUTRAL"
+    if cur_c > box_high and (vol_ok or (cur_c > cur_o)):
+        box_state = "BULLISH_BOX_BREAKOUT"
+        bias = "BULLISH"
+        narrative = f"Bullish Box Breakout above ${box_high:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f}, {touch_count} touches)."
+    elif cur_c < box_low and (vol_ok or (cur_c < cur_o)):
+        box_state = "BEARISH_BOX_BREAKDOWN"
+        bias = "BEARISH"
+        narrative = f"Bearish Box Breakdown below ${box_low:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f}, {touch_count} touches)."
+    elif cur_l <= (box_low + tol) and cur_c > box_low and cur_c > cur_o:
+        box_state = "BOX_BOTTOM_BOUNCE"
+        bias = "MILD_BULLISH"
+        narrative = f"Box Bottom Support Bounce at ${box_low:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f})."
+    elif cur_h >= (box_high - tol) and cur_c < box_high and cur_c < cur_o:
+        box_state = "BOX_TOP_REJECTION"
+        bias = "MILD_BEARISH"
+        narrative = f"Box Top Resistance Rejection at ${box_high:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f})."
+    else:
+        narrative = f"Consolidating inside Box [${box_low:,.2f} - ${box_high:,.2f}] ({box_range_pct:.2f}% width, {touch_count} touches)."
+
+    return {
+        "box_detected": True,
+        "box_high": round(box_high, 4),
+        "box_low": round(box_low, 4),
+        "box_mid": round(box_mid, 4),
+        "box_range_pct": round(box_range_pct, 3),
+        "touch_count": touch_count,
+        "box_state": box_state,
+        "bias": bias,
+        "narrative": narrative,
+    }
+
+
 def calculate_volume_profile(
     highs: List[float],
     lows: List[float],
@@ -2236,6 +2339,9 @@ def analyze_market_structure(
         fvg_data=fvg_data,
     )
 
+    # Consolidation Box Theory Engine
+    box_data = detect_price_box(highs=highs, lows=lows, closes=closes, opens=opens, volumes=volumes)
+
     # Cumulative Volume Delta (CVD) Engine
     cvd_data = calculate_cumulative_volume_delta(opens, highs, lows, closes, volumes)
 
@@ -2266,6 +2372,12 @@ def analyze_market_structure(
     if "BULLISH" in regime and aoi_data.get("retest_type") == "BULLISH_AOI_RETEST":
         conf_score += 8
     elif "BEARISH" in regime and aoi_data.get("retest_type") == "BEARISH_AOI_RETEST":
+        conf_score += 8
+
+    # Box Theory Breakout / Breakdown Alignment
+    if "BULLISH" in regime and box_data.get("box_state") in ("BULLISH_BOX_BREAKOUT", "BOX_BOTTOM_BOUNCE"):
+        conf_score += 8
+    elif "BEARISH" in regime and box_data.get("box_state") in ("BEARISH_BOX_BREAKDOWN", "BOX_TOP_REJECTION"):
         conf_score += 8
 
     # Order Flow Alignment (CVD Divergence, OBI Imbalance, Volume Profile Stance)
@@ -2324,6 +2436,7 @@ def analyze_market_structure(
         "fvg": fvg_data,
         "order_blocks": ob_data,
         "area_of_interest": aoi_data,
+        "box_theory": box_data,
         "volume_profile": volume_profile,
         "cvd": cvd_data,
         "order_book_imbalance": obi_data,

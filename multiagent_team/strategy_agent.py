@@ -905,6 +905,36 @@ class StrategyAgent:
             if dem_aoi_dist is not None and dem_aoi_dist <= 0.25:
                 aoi_boost -= 5
 
+        # Category D4: Consolidation Box Theory Breakout / Bounce / Rejection Confluence
+        box_1h = analysis.get("box_theory") or {}
+        box_15m = (macro_15m.get("box_theory") if macro_15m else {}) or {}
+        box_data = box_15m if (box_15m and box_15m.get("box_detected")) else box_1h
+        box_state = box_data.get("box_state", "NONE")
+        box_boost = 0
+        if box_data.get("box_detected"):
+            if side == "buy":
+                if box_state == "BULLISH_BOX_BREAKOUT":
+                    box_boost += 9
+                    if "BOX BREAKOUT" not in thesis:
+                        thesis = f"📦 [BULLISH BOX BREAKOUT] {thesis}"
+                elif box_state == "BOX_BOTTOM_BOUNCE":
+                    box_boost += 6
+                    if "BOX BOUNCE" not in thesis:
+                        thesis = f"📦 [BOX BOTTOM BOUNCE] {thesis}"
+                elif box_state == "BOX_TOP_REJECTION":
+                    box_boost -= 5
+            else:
+                if box_state == "BEARISH_BOX_BREAKDOWN":
+                    box_boost += 9
+                    if "BOX BREAKDOWN" not in thesis:
+                        thesis = f"📦 [BEARISH BOX BREAKDOWN] {thesis}"
+                elif box_state == "BOX_TOP_REJECTION":
+                    box_boost += 6
+                    if "BOX REJECTION" not in thesis:
+                        thesis = f"📦 [BOX TOP REJECTION] {thesis}"
+                elif box_state == "BOX_BOTTOM_BOUNCE":
+                    box_boost -= 5
+
         # Category E: 5M Entry Trigger, ATR Stop & VWAP Momentum
         atr_boost = 0
         if 0.70 <= atr_multiple <= 1.50:
@@ -1067,12 +1097,12 @@ class StrategyAgent:
             total_normalized_score = (
                 base_score + (10 if is_primary else 0) +
                 atr_boost + vwap_boost + macd_boost +
-                liq_boost + fvg_boost + ob_boost + aoi_boost + order_flow_boost + pat_adj
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + order_flow_boost + pat_adj
             )
         else:
             total_normalized_score = (
                 score_1h + score_15m +
-                liq_boost + fvg_boost + ob_boost + aoi_boost +
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost +
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
@@ -1225,10 +1255,12 @@ class StrategyAgent:
                 "fvg_detail": f"Retest: {retest_type} (CE: {'YES' if ce_tested else 'NO'} | Wick: {'YES' if wick_rejection else 'NO'})",
                 "order_block_detail": f"OB: {ob_retest_type} (Wick: {'YES' if ob_wick_rej else 'NO'} | BullOBs: {ob_data.get('active_bullish_count', 0)} | BearOBs: {ob_data.get('active_bearish_count', 0)})",
                 "area_of_interest_detail": aoi_data.get("narrative") or f"AOI: {aoi_retest_type}",
+                "box_theory_detail": box_data.get("narrative") or f"Box: {box_state}",
                 "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})"
             },
             "order_block_profile": ob_data,
-            "area_of_interest_profile": aoi_data
+            "area_of_interest_profile": aoi_data,
+            "box_theory_profile": box_data
         }
 
     def find_best_candidates(self, scan_results: Dict[str, Any]) -> List[Dict[str, Any]]:

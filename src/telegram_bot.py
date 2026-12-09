@@ -563,6 +563,8 @@ class TelegramConfirmationBot:
         ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
         aoi_detail = (confluence or {}).get("area_of_interest_detail", "")
         aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
+        box_detail = (confluence or {}).get("box_theory_detail", "")
+        box_line = f"📦 <b>Box Theory:</b> <i>{box_detail}</i>\n" if box_detail else ""
         proposal_text = (
             f"{title}\n"
             f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u> ({score_badge})</b>{boost_tag}\n"
@@ -590,6 +592,7 @@ class TelegramConfirmationBot:
             f"{backtest_line}"
             f"{aoi_line}"
             f"{ob_line}"
+            f"{box_line}"
             f"🛡️ <b>Protection:</b> Risk Slashed at +0.80R · Green Profit Locked at +1.10R\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Tap below to approve or decline (Expires in {timeout_seconds // 60}m):</i>"
@@ -649,8 +652,10 @@ class TelegramConfirmationBot:
 
         ob_detail = confluence.get("order_block_detail", "")
         aoi_detail = confluence.get("area_of_interest_detail", "")
+        box_detail = confluence.get("box_theory_detail", "")
         aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
         ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
+        box_line = f"📦 <b>Box Theory:</b> <i>{box_detail}</i>\n" if box_detail else ""
 
         return (
             f"📢 <b>[TRADE SIGNAL PROPOSAL]</b>\n"
@@ -666,6 +671,7 @@ class TelegramConfirmationBot:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"{aoi_line}"
             f"{ob_line}"
+            f"{box_line}"
             f"{backtest_line}"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📡 <i>Read-only trade proposal · Signal broadcast only.</i>"
@@ -996,6 +1002,7 @@ class TelegramConfirmationBot:
                             },
                             "order_blocks": trade_spec.get("order_block_profile") or {},
                             "area_of_interest": trade_spec.get("area_of_interest_profile") or {},
+                            "box_theory": trade_spec.get("box_theory_profile") or {},
                         }
                         chart_path = generate_candlestick_chart(c_dict, sym_c, key_levels=chart_kl, timeframe_label="15m")
                         trade_spec["chart_path"] = chart_path

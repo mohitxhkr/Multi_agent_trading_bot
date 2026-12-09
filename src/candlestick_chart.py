@@ -216,6 +216,14 @@ def generate_candlestick_chart(
         al, ah = float(sup_aoi["low"]), float(sup_aoi["high"])
         ax_price.axhspan(al, ah, color="#AB47BC", alpha=0.09, zorder=1)
 
+    # Plot Consolidation Box Theory Bounds if provided
+    box_info = kl.get("box_theory") or {}
+    if box_info.get("box_detected") and float(box_info.get("box_high") or 0) > float(box_info.get("box_low") or 0) > 0:
+        bh, bl = float(box_info["box_high"]), float(box_info["box_low"])
+        ax_price.axhspan(bl, bh, color="#FFD54F", alpha=0.06, zorder=1)
+        ax_price.axhline(bh, color="#FFD54F", linestyle="-.", linewidth=0.9, alpha=0.55, zorder=3)
+        ax_price.axhline(bl, color="#FFD54F", linestyle="-.", linewidth=0.9, alpha=0.55, zorder=3)
+
     # Determine Directional Bias Badge (LONG / UP vs SHORT / DOWN)
     prox_status = kl.get("proximity_status", "")
     if "BREAKOUT" in str(status_label).upper() or prox_status == "TESTING_BREAKOUT":

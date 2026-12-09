@@ -651,18 +651,22 @@ class StrategyAgent:
         if sl <= 0 or sl == entry:
             if side == "buy":
                 if active_ob_pre and active_ob_pre.get("type") == "BULLISH_OB" and float(active_ob_pre.get("low", 0)) < entry:
-                    sl = float(active_ob_pre["low"]) - (0.08 * atr_15m)
+                    sl = float(active_ob_pre["low"]) - (0.15 * atr_15m)
                 else:
                     raw_support = smc_15m["recent_swing_low"] if smc_15m["recent_swing_low"] > 0 else (entry - 0.70 * atr_15m)
-                    sl = max(raw_support - (0.08 * atr_15m), entry - (0.95 * atr_15m))
+                    sl = max(raw_support - (0.15 * atr_15m), entry - (0.95 * atr_15m))
                     sl = min(sl, entry - (0.35 * atr_15m))
+                if is_reversal_trade and sweep_extreme > 0 and (entry - sweep_extreme) <= (1.60 * atr_15m):
+                    sl = min(sl, sweep_extreme - (0.15 * atr_15m))
             else:
                 if active_ob_pre and active_ob_pre.get("type") == "BEARISH_OB" and float(active_ob_pre.get("high", 0)) > entry:
-                    sl = float(active_ob_pre["high"]) + (0.08 * atr_15m)
+                    sl = float(active_ob_pre["high"]) + (0.15 * atr_15m)
                 else:
                     raw_resistance = smc_15m["recent_swing_high"] if smc_15m["recent_swing_high"] > 0 else (entry + 0.70 * atr_15m)
-                    sl = min(raw_resistance + (0.08 * atr_15m), entry + (0.95 * atr_15m))
+                    sl = min(raw_resistance + (0.15 * atr_15m), entry + (0.95 * atr_15m))
                     sl = max(sl, entry + (0.35 * atr_15m))
+                if is_reversal_trade and sweep_extreme > 0 and (sweep_extreme - entry) <= (1.60 * atr_15m):
+                    sl = max(sl, sweep_extreme + (0.15 * atr_15m))
 
         # Hard Veto E: Stop Loss Orientation (must run before Tight SL Cap so inverted SLs are never silently flipped)
         if side == "buy" and sl >= entry:

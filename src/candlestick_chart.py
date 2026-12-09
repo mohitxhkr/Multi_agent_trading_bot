@@ -224,6 +224,29 @@ def generate_candlestick_chart(
         ax_price.axhline(bh, color="#FFD54F", linestyle="-.", linewidth=0.9, alpha=0.55, zorder=3)
         ax_price.axhline(bl, color="#FFD54F", linestyle="-.", linewidth=0.9, alpha=0.55, zorder=3)
 
+    # Plot Candlestick Footprint Absorption / Imbalance Marker & Badge
+    fp_info = kl.get("candlestick_footprints") or {}
+    fp_sig = str(fp_info.get("signal") or "NEUTRAL")
+    if fp_sig != "NEUTRAL" and bars_count > 0:
+        last_idx = bars_count - 1
+        is_bull_fp = "BULLISH" in fp_sig
+        fp_color = "#00E676" if is_bull_fp else "#FF5252"
+        fp_y = lows[-1] if is_bull_fp else highs[-1]
+        fp_marker = "^" if is_bull_fp else "v"
+        ax_price.scatter(
+            [last_idx], [fp_y], color=fp_color, marker=fp_marker, s=70, zorder=9
+        )
+        fp_delta = float(fp_info.get("delta_pct") or 0.0)
+        fp_vol_r = float(fp_info.get("vol_ratio") or 1.0)
+        ax_price.text(
+            0.015, 0.04,
+            f" FP: {fp_sig} | Delta {fp_delta:+.0f}% | Vol {fp_vol_r:.1f}x ",
+            transform=ax_price.transAxes,
+            color=fp_color, fontsize=7.8, fontweight="bold", ha="left", va="bottom",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor=PANEL_COLOR, edgecolor=fp_color, alpha=0.90),
+            zorder=8
+        )
+
     # Determine Directional Bias Badge (LONG / UP vs SHORT / DOWN)
     prox_status = kl.get("proximity_status", "")
     if "BREAKOUT" in str(status_label).upper() or prox_status == "TESTING_BREAKOUT":

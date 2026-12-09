@@ -1311,6 +1311,7 @@ class MultiAgentTradingOrchestrator:
                         "order_blocks": trade.get("order_block_profile") or {},
                         "area_of_interest": trade.get("area_of_interest_profile") or {},
                         "box_theory": trade.get("box_theory_profile") or {},
+                        "candlestick_footprints": trade.get("candlestick_footprints_profile") or {},
                     }
                     trade["chart_path"] = generate_candlestick_chart(c_dict, trade["symbol"], key_levels=chart_kl, timeframe_label="15m")
             except Exception as ce:
@@ -2004,6 +2005,7 @@ class MultiAgentTradingOrchestrator:
                     "order_blocks": decision.get("order_block_profile") or {},
                     "area_of_interest": decision.get("area_of_interest_profile") or {},
                     "box_theory": decision.get("box_theory_profile") or {},
+                    "candlestick_footprints": decision.get("candlestick_footprints_profile") or {},
                 }
                 chart_path = generate_candlestick_chart(candles_15m, decision["symbol"], key_levels=chart_kl, timeframe_label="15m")
                 decision["chart_path"] = chart_path

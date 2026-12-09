@@ -1009,6 +1009,7 @@ class TelegramConfirmationBot:
                             "order_blocks": trade_spec.get("order_block_profile") or {},
                             "area_of_interest": trade_spec.get("area_of_interest_profile") or {},
                             "box_theory": trade_spec.get("box_theory_profile") or {},
+                            "candlestick_footprints": trade_spec.get("candlestick_footprints_profile") or {},
                         }
                         chart_path = generate_candlestick_chart(c_dict, sym_c, key_levels=chart_kl, timeframe_label="15m")
                         trade_spec["chart_path"] = chart_path

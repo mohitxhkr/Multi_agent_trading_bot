@@ -958,7 +958,9 @@ class StrategyAgent:
         fp_data = fp_15m if (fp_15m and fp_15m.get("signal", "NEUTRAL") != "NEUTRAL") else (fp_15m or fp_1h)
         fp_signal = fp_data.get("signal", "NEUTRAL")
         fp_bias = fp_data.get("bias", "NEUTRAL")
+        fp_delta = float(fp_data.get("delta_pct") or 0.0)
         fp_delta_3b = float(fp_data.get("delta_3bar_pct") or 0.0)
+        fp_vol_ratio = float(fp_data.get("vol_ratio") or 1.0)
         fp_boost = 0
         if side == "buy":
             if fp_signal in ("BULLISH_ABSORPTION", "BULLISH_TRAPPED_SELLERS"):
@@ -969,6 +971,8 @@ class StrategyAgent:
                 fp_boost += 6
             elif fp_signal in ("BEARISH_ABSORPTION", "BEARISH_TRAPPED_BUYERS"):
                 fp_boost -= 8
+            elif fp_delta <= -25.0 and fp_delta_3b <= -15.0:
+                fp_boost -= 6
         else:
             if fp_signal in ("BEARISH_ABSORPTION", "BEARISH_TRAPPED_BUYERS"):
                 fp_boost += 10
@@ -978,6 +982,10 @@ class StrategyAgent:
                 fp_boost += 6
             elif fp_signal in ("BULLISH_ABSORPTION", "BULLISH_TRAPPED_SELLERS"):
                 fp_boost -= 8
+            elif fp_delta >= 25.0 and fp_delta_3b >= 15.0:
+                fp_boost -= 6
+        if not is_reversal_trade and fp_vol_ratio < 0.65:
+            fp_boost -= 5
 
         # Category E: 5M Entry Trigger, ATR Stop & VWAP Momentum
         atr_boost = 0
@@ -1150,6 +1158,7 @@ class StrategyAgent:
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
+        total_normalized_score = max(0, min(100, int(total_normalized_score)))
 
         if pat_adj > 0 and "REINFORCED" not in thesis:
             thesis = f"⚡ [REINFORCED PATTERN +{pat_adj}pts] {thesis}"

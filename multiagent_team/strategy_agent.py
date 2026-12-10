@@ -991,6 +991,21 @@ class StrategyAgent:
         if not is_reversal_trade and fp_vol_ratio < 0.65:
             fp_boost -= 5
 
+        # Category D6: Session Liquidity Killzone Score Boost (London / NY high-liquidity hours, non-blocking)
+        from datetime import datetime, timezone
+        utc_hour = datetime.now(timezone.utc).hour
+        if 7 <= utc_hour < 10:
+            session_name = "LONDON_KILLZONE"
+            session_boost = 4
+        elif 12 <= utc_hour < 16:
+            session_name = "NY_OVERLAP_KILLZONE"
+            session_boost = 4
+        else:
+            session_name = "OFF_PEAK_24_7"
+            session_boost = 0
+        if session_boost > 0 and "KILLZONE" not in thesis:
+            thesis = f"🕒 [{session_name}] {thesis}"
+
         # Category E: 5M Entry Trigger, ATR Stop & VWAP Momentum
         atr_boost = 0
         if 0.70 <= atr_multiple <= 1.50:
@@ -1153,12 +1168,12 @@ class StrategyAgent:
             total_normalized_score = (
                 base_score + (10 if is_primary else 0) +
                 atr_boost + vwap_boost + macd_boost +
-                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost + order_flow_boost + pat_adj
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost + session_boost + order_flow_boost + pat_adj
             )
         else:
             total_normalized_score = (
                 score_1h + score_15m +
-                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost +
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost + session_boost +
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
@@ -1314,6 +1329,7 @@ class StrategyAgent:
                 "area_of_interest_detail": aoi_data.get("narrative") or f"AOI: {aoi_retest_type}",
                 "box_theory_detail": box_data.get("narrative") or f"Box: {box_state}",
                 "footprint_detail": fp_data.get("narrative") or f"Footprint: {fp_signal} ({fp_bias})",
+                "session_detail": f"{session_name} (+{session_boost}pts)" if session_boost > 0 else session_name,
                 "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})"
             },
             "order_block_profile": ob_data,

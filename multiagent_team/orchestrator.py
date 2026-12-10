@@ -1016,9 +1016,16 @@ class MultiAgentTradingOrchestrator:
                 top_art = sentiment_report.top_high_impact_news[0]
                 print(f"   Top Catalyst: [{top_art.catalyst_category}] {top_art.title[:65]}...")
 
-            # Internal multi-agent intelligence only: silent Telegram (no news alert spam)
-            # Sentiment metrics and Fear/Greed are embedded directly into trade proposal cards
-            print("   ⚡ Sentiment & Fear/Greed fed directly to trading agents. Telegram push alerts silenced (zero spam).")
+            # Broadcast ONLY Tier-1 Macro / Critical Market-Mover alerts (FOMC/Fed/CPI/NFP) before/during price moves
+            news_alerts_sent = self.news_sentiment.dispatch_telegram_news_updates(
+                self.telegram,
+                max_alerts_per_cycle=2,
+                report=sentiment_report
+            )
+            if news_alerts_sent > 0:
+                print(f"   🚨 Dispatched {news_alerts_sent} Tier-1 Macro/Critical News alert(s) to Admin & Subscribers.")
+            else:
+                print("   ⚡ Sentiment & Fear/Greed fed directly to trading agents (no new Tier-1 macro alerts this cycle).")
         except Exception as ne:
             logger.warning(f"News sentiment collection skipped: {ne}")
         self.system_monitor.record_agent_duration("Layer1_NewsSentiment", (time.time() - t_news) * 1000)

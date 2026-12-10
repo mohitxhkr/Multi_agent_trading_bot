@@ -323,7 +323,7 @@ class TimeMachineAgent:
         min_win_rate_pct: Optional[float] = None,
         min_expected_value_r: float = 0.08,
         lookback_candles: Optional[int] = None,
-        lookback_days: int = 180,
+        lookback_days: int = 90,
         max_simulation_bars: int = 96,
         min_sample_size: Optional[int] = None,
         min_oos_sample_size: Optional[int] = None
@@ -332,7 +332,7 @@ class TimeMachineAgent:
         self._explicit_min_win_rate = min_win_rate_pct is not None
         self.min_win_rate_pct = float(min_win_rate_pct) if min_win_rate_pct is not None else 38.0
         self.min_expected_value_r = min_expected_value_r
-        self.lookback_days = max(90, min(180, int(lookback_days or 180)))
+        self.lookback_days = max(90, min(180, int(lookback_days or 90)))
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
         self._history_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.max_simulation_bars = max_simulation_bars
@@ -943,13 +943,13 @@ class TimeMachineAgent:
                                     # Sentinel Staged Trailing Updates
                                     if m1_h >= m3_threshold and trailing_stage < 3:
                                         trailing_stage = 3
-                                        sim_sl = max(sim_sl, sim_entry + (1.20 * unit_risk))
+                                        sim_sl = max(sim_sl, sim_entry + (1.30 * unit_risk))
                                     elif m1_h >= m2_threshold and trailing_stage < 2:
                                         trailing_stage = 2
-                                        sim_sl = max(sim_sl, sim_entry + (0.50 * unit_risk))
+                                        sim_sl = max(sim_sl, sim_entry + (0.80 * unit_risk))
                                     elif m1_h >= m1_threshold and trailing_stage < 1:
                                         trailing_stage = 1
-                                        sim_sl = max(sim_sl, sim_entry - (0.20 * unit_risk))
+                                        sim_sl = max(sim_sl, sim_entry + (0.05 * unit_risk))
 
                                     if m1_sl_hit and not m1_tp_hit:
                                         outcome = "WIN" if trailing_stage >= 2 else ("BREAKEVEN" if sim_sl >= sim_entry else "LOSS")
@@ -974,13 +974,13 @@ class TimeMachineAgent:
                                     # Sentinel Staged Trailing Updates
                                     if m1_l <= m3_threshold and trailing_stage < 3:
                                         trailing_stage = 3
-                                        sim_sl = min(sim_sl, sim_entry - (1.20 * unit_risk))
+                                        sim_sl = min(sim_sl, sim_entry - (1.30 * unit_risk))
                                     elif m1_l <= m2_threshold and trailing_stage < 2:
                                         trailing_stage = 2
-                                        sim_sl = min(sim_sl, sim_entry - (0.50 * unit_risk))
+                                        sim_sl = min(sim_sl, sim_entry - (0.80 * unit_risk))
                                     elif m1_l <= m1_threshold and trailing_stage < 1:
                                         trailing_stage = 1
-                                        sim_sl = min(sim_sl, sim_entry + (0.20 * unit_risk))
+                                        sim_sl = min(sim_sl, sim_entry - (0.05 * unit_risk))
 
                                     if m1_sl_hit and not m1_tp_hit:
                                         outcome = "WIN" if trailing_stage >= 2 else ("BREAKEVEN" if sim_sl <= sim_entry else "LOSS")
@@ -1009,13 +1009,13 @@ class TimeMachineAgent:
                         # Check Sentinel trailing milestones (breathing cushion)
                         if b_high >= m3_threshold and trailing_stage < 3:
                             trailing_stage = 3
-                            sim_sl = max(sim_sl, sim_entry + (1.20 * unit_risk))
+                            sim_sl = max(sim_sl, sim_entry + (1.30 * unit_risk))
                         elif b_high >= m2_threshold and trailing_stage < 2:
                             trailing_stage = 2
-                            sim_sl = max(sim_sl, sim_entry + (0.50 * unit_risk))
+                            sim_sl = max(sim_sl, sim_entry + (0.80 * unit_risk))
                         elif b_high >= m1_threshold and trailing_stage < 1:
                             trailing_stage = 1
-                            sim_sl = max(sim_sl, sim_entry - (0.20 * unit_risk))
+                            sim_sl = max(sim_sl, sim_entry + (0.05 * unit_risk))
 
                         sl_touched = b_low <= sim_sl
                         tp_touched = b_high >= sim_tp
@@ -1042,13 +1042,13 @@ class TimeMachineAgent:
                         # Check Sentinel trailing milestones (breathing cushion)
                         if b_low <= m3_threshold and trailing_stage < 3:
                             trailing_stage = 3
-                            sim_sl = min(sim_sl, sim_entry - (1.20 * unit_risk))
+                            sim_sl = min(sim_sl, sim_entry - (1.30 * unit_risk))
                         elif b_low <= m2_threshold and trailing_stage < 2:
                             trailing_stage = 2
-                            sim_sl = min(sim_sl, sim_entry - (0.50 * unit_risk))
+                            sim_sl = min(sim_sl, sim_entry - (0.80 * unit_risk))
                         elif b_low <= m1_threshold and trailing_stage < 1:
                             trailing_stage = 1
-                            sim_sl = min(sim_sl, sim_entry + (0.20 * unit_risk))
+                            sim_sl = min(sim_sl, sim_entry - (0.05 * unit_risk))
 
                         sl_touched = b_high >= sim_sl
                         tp_touched = b_low <= sim_tp
@@ -1318,8 +1318,8 @@ class TimeMachineAgent:
                 or (win_rate >= required_wr and (net_ev_r >= self.min_expected_value_r or decisive_ev_r >= self.min_expected_value_r))
             )
         )
-        # Over 180-day (17,280-bar) windows, allow realistic streak tolerance scaled to sample size
-        max_allowed_streak = 4 if total_bars <= 600 else 10
+        # Over 90-day (8,640-bar) windows, allow realistic streak tolerance scaled to sample size
+        max_allowed_streak = 4 if total_bars <= 600 else 8
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
         passed = edge_passed and ev_passed and pf_passed and oos_passed and streak_passed

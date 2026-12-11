@@ -344,8 +344,8 @@ class TimeMachineAgent:
         # Institutional Friction Assumptions for Delta Exchange
         # Maker: 0.02% (0.0002) | Taker: 0.05% (0.0005)
         self.entry_fee_pct = 0.0005     # Taker entry
-        self.exit_fee_pct = 0.0005      # Taker exit (conservative assumption)
-        self.slippage_pct = 0.0003      # 0.03% slippage per leg for BTC / majors
+        self.exit_fee_pct = 0.0002      # Maker TP / Limit exit
+        self.slippage_pct = 0.0002      # 0.02% slippage per leg for majors
         self.funding_per_8h_pct = 0.0001 # 0.01% funding per 8h funding cycle
         self.base_friction_pct = (self.entry_fee_pct + self.exit_fee_pct) + (self.slippage_pct * 2)
 
@@ -902,9 +902,9 @@ class TimeMachineAgent:
                 ambiguity = False
 
                 unit_risk = abs(sim_entry - initial_sl)
-                m1_threshold = sim_entry + (1.35 * unit_risk) if side == "buy" else sim_entry - (1.35 * unit_risk)
-                m2_threshold = sim_entry + (1.80 * unit_risk) if side == "buy" else sim_entry - (1.80 * unit_risk)
-                m3_threshold = sim_entry + (2.20 * unit_risk) if side == "buy" else sim_entry - (2.20 * unit_risk)
+                m1_threshold = sim_entry + (1.50 * unit_risk) if side == "buy" else sim_entry - (1.50 * unit_risk)
+                m2_threshold = sim_entry + (2.10 * unit_risk) if side == "buy" else sim_entry - (2.10 * unit_risk)
+                m3_threshold = sim_entry + (2.50 * unit_risk) if side == "buy" else sim_entry - (2.50 * unit_risk)
 
                 for step in range(1, sim_bars + 1):
                     bar_idx = i + 1 + step
@@ -1006,17 +1006,6 @@ class TimeMachineAgent:
                         if adverse > max_adverse:
                             max_adverse = adverse
 
-                        # Check Sentinel trailing milestones (breathing cushion)
-                        if b_high >= m3_threshold and trailing_stage < 3:
-                            trailing_stage = 3
-                            sim_sl = max(sim_sl, sim_entry + (1.30 * unit_risk))
-                        elif b_high >= m2_threshold and trailing_stage < 2:
-                            trailing_stage = 2
-                            sim_sl = max(sim_sl, sim_entry + (0.80 * unit_risk))
-                        elif b_high >= m1_threshold and trailing_stage < 1:
-                            trailing_stage = 1
-                            sim_sl = max(sim_sl, sim_entry + (0.05 * unit_risk))
-
                         sl_touched = b_low <= sim_sl
                         tp_touched = b_high >= sim_tp
 
@@ -1034,21 +1023,21 @@ class TimeMachineAgent:
                             exit_price = sim_tp
                             break
 
+                        # Advance Sentinel trailing milestones for subsequent bars
+                        if b_high >= m3_threshold and trailing_stage < 3:
+                            trailing_stage = 3
+                            sim_sl = max(sim_sl, sim_entry + (1.30 * unit_risk))
+                        elif b_high >= m2_threshold and trailing_stage < 2:
+                            trailing_stage = 2
+                            sim_sl = max(sim_sl, sim_entry + (0.80 * unit_risk))
+                        elif b_high >= m1_threshold and trailing_stage < 1:
+                            trailing_stage = 1
+                            sim_sl = max(sim_sl, sim_entry + (0.05 * unit_risk))
+
                     elif side == "sell":
                         adverse = max(0.0, (b_high - sim_entry) / sim_entry)
                         if adverse > max_adverse:
                             max_adverse = adverse
-
-                        # Check Sentinel trailing milestones (breathing cushion)
-                        if b_low <= m3_threshold and trailing_stage < 3:
-                            trailing_stage = 3
-                            sim_sl = min(sim_sl, sim_entry - (1.30 * unit_risk))
-                        elif b_low <= m2_threshold and trailing_stage < 2:
-                            trailing_stage = 2
-                            sim_sl = min(sim_sl, sim_entry - (0.80 * unit_risk))
-                        elif b_low <= m1_threshold and trailing_stage < 1:
-                            trailing_stage = 1
-                            sim_sl = min(sim_sl, sim_entry - (0.05 * unit_risk))
 
                         sl_touched = b_high >= sim_sl
                         tp_touched = b_low <= sim_tp
@@ -1066,6 +1055,17 @@ class TimeMachineAgent:
                             outcome = "WIN"
                             exit_price = sim_tp
                             break
+
+                        # Advance Sentinel trailing milestones for subsequent bars
+                        if b_low <= m3_threshold and trailing_stage < 3:
+                            trailing_stage = 3
+                            sim_sl = min(sim_sl, sim_entry - (1.30 * unit_risk))
+                        elif b_low <= m2_threshold and trailing_stage < 2:
+                            trailing_stage = 2
+                            sim_sl = min(sim_sl, sim_entry - (0.80 * unit_risk))
+                        elif b_low <= m1_threshold and trailing_stage < 1:
+                            trailing_stage = 1
+                            sim_sl = min(sim_sl, sim_entry - (0.05 * unit_risk))
 
                 # If trade timed out after max bars, evaluate realized PnL at final close
                 if outcome == "TIMEOUT":

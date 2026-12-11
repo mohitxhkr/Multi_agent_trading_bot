@@ -364,7 +364,8 @@ class StrategyAgent:
         self,
         analysis: Dict[str, Any],
         candles_5m: Optional[Dict[str, Any]] = None,
-        candles_1m: Optional[Dict[str, Any]] = None
+        candles_1m: Optional[Dict[str, Any]] = None,
+        forced_side: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
         """
         Evaluate a single symbol analysis and generate a trade proposal ONLY if high-probability edge exists.
@@ -485,7 +486,9 @@ class StrategyAgent:
                 fast_bear_rev = True
 
         is_fast_reversal = False
-        side = hp_setup.get("side")
+        side = forced_side or hp_setup.get("side")
+        if forced_side and hp_setup.get("side") and hp_setup.get("side") != forced_side:
+            has_hp = False
         if not side:
             if ssl_sweep_mss:
                 side = "buy"
@@ -606,6 +609,8 @@ class StrategyAgent:
                 if (side == "buy" and current_price < sweep_extreme) or (side == "sell" and current_price > sweep_extreme):
                     reason = f"Reversal Trap detected on {symbol}: price (${current_price:.2f}) violated sweep extreme (${sweep_extreme:.2f})."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
+                    if forced_side is None and ((side == "buy" and (h1_dir == "BEARISH" or "BEARISH" in macro_4h_reg)) or (side == "sell" and (h1_dir == "BULLISH" or "BULLISH" in macro_4h_reg))):
+                        return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side=("sell" if side == "buy" else "buy"))
                     return None
             if len(c_15m) >= 2:
                 _h15, _l15, _o15, _c15 = h_15m[-1], l_15m[-1], o_15m[-1], c_15m[-1]
@@ -615,10 +620,14 @@ class StrategyAgent:
                 if side == "buy" and ((_uw15 / _rng15 >= 0.40 and _uw15 >= 1.8 * _lw15) or (_c15 < _o15 and (_o15 - _c15) / _rng15 >= 0.55)):
                     reason = f"Reversal Trap detected on {symbol}: BUY reversal rejected by upper wick or strong bearish 15m close."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
+                    if forced_side is None and (h1_dir == "BEARISH" or "BEARISH" in macro_4h_reg):
+                        return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side="sell")
                     return None
                 if side == "sell" and ((_lw15 / _rng15 >= 0.40 and _lw15 >= 1.8 * _uw15) or (_c15 > _o15 and (_c15 - _o15) / _rng15 >= 0.55)):
                     reason = f"Reversal Trap detected on {symbol}: SELL reversal absorbed by lower wick or strong bullish 15m close."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
+                    if forced_side is None and (h1_dir == "BULLISH" or "BULLISH" in macro_4h_reg):
+                        return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side="buy")
                     return None
             logger.info(f"StrategyAgent: Allowing {symbol} {side.upper()} Liquidity Sweep Reversal against prior trend.")
 

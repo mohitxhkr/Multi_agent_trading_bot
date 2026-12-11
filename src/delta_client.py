@@ -57,6 +57,9 @@ class DeltaExchangeClient:
             market_url = self.ENV_URLS["india"]
         self.market_data_base_url = (market_url or self.base_url).rstrip("/")
         self.session = requests.Session()
+        proxy_url = (os.getenv("DELTA_PROXY_URL") or "").strip()
+        if proxy_url:
+            self.session.proxies.update({"http": proxy_url, "https": proxy_url})
         self._products_cache: Dict[str, Dict[str, Any]] = {}
         self._product_id_map: Dict[str, int] = {}
         self._cache_timestamp = 0

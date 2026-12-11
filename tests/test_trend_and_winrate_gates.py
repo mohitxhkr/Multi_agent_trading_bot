@@ -178,7 +178,7 @@ class TestTrendAndWinRateGates(unittest.TestCase):
             "spread_pct": 0.02,
             "time_machine": {
                 "passed": True,
-                "win_rate_pct": 42.0,
+                "win_rate_pct": 35.0,
                 "expected_value_r": 0.25,
             },
         }

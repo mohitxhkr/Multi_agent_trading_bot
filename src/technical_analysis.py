@@ -193,10 +193,17 @@ def aggregate_monthly_candles(daily_candles: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def calculate_ema(prices: List[float], period: int) -> List[float]:
-    """Calculate Exponential Moving Average."""
+    """Calculate Exponential Moving Average.
+
+    Returns a list padded with the first valid EMA value for the warm-up region
+    (indices before `period - 1`), so callers never read a misleading 0.0.
+    """
     if len(prices) < period or period <= 0:
-        return [0.0] * len(prices)
-    
+        # Not enough data: pad with the last known price so trend checks
+        # degrade to "no signal" (price == ema) instead of "always bullish".
+        pad = prices[-1] if prices else 0.0
+        return [pad] * len(prices)
+
     ema = [0.0] * len(prices)
     multiplier = 2.0 / (period + 1.0)
     
@@ -2937,10 +2944,20 @@ def analyze_multi_timeframe(
 
     def _is_sweep_reversal_aligned(trade_side: str) -> bool:
         """
-        Liquidity Sweep & Trap Reversals (Priority A) intentionally trade AGAINST the prior trend
-        once stop-hunt liquidity is absorbed and MSS confirms the reversal flow.
+        Liquidity Sweep & Trap Reversals (Priority A) intentionally trade AGAINST the prior
+        short-term trend once stop-hunt liquidity is absorbed and MSS confirms reversal flow.
+        They are still vetoed when they fight BOTH higher timeframes: fading a strong
+        4H+Daily macro trend off a single 15m sweep wick has the worst R:R profile.
         """
-        return trade_side in ("buy", "sell")
+        if trade_side == "buy":
+            if "BEARISH" in h4_reg_upper and "BEARISH" in d1_reg_upper:
+                return False
+            return True
+        if trade_side == "sell":
+            if "BULLISH" in h4_reg_upper and "BULLISH" in d1_reg_upper:
+                return False
+            return True
+        return False
 
     setup_qualified = False
     setup_side = None

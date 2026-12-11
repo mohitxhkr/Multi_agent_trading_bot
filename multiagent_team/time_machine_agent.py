@@ -336,7 +336,7 @@ class TimeMachineAgent:
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
         self._history_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.max_simulation_bars = max_simulation_bars
-        default_min_samples = int(os.getenv("TIME_MACHINE_MIN_SAMPLES", "2"))
+        default_min_samples = int(os.getenv("TIME_MACHINE_MIN_SAMPLES", "20"))
         self.min_sample_size = min_sample_size if min_sample_size is not None else default_min_samples
         default_min_oos = int(os.getenv("TIME_MACHINE_MIN_OOS_SAMPLES", "1"))
         self.min_oos_sample_size = min_oos_sample_size if min_oos_sample_size is not None else default_min_oos
@@ -696,7 +696,8 @@ class TimeMachineAgent:
         candles_15m: Optional[Dict[str, Any]] = None,
         candles_1h: Optional[Dict[str, Any]] = None,
         candles_5m: Optional[Dict[str, Any]] = None,
-        candles_1m: Optional[Dict[str, Any]] = None
+        candles_1m: Optional[Dict[str, Any]] = None,
+        _allow_lookback_extension: bool = True
     ) -> Dict[str, Any]:
         """
         Run multi-timeframe walk-forward simulation with realistic intrabar event ordering,
@@ -1132,7 +1133,56 @@ class TimeMachineAgent:
         decisive_trades = wins + losses
 
         # Minimum sample size verification: FAIL CLOSED
-        min_required_decisive = min(self.min_sample_size, 2) if total_matches >= self.min_sample_size else self.min_sample_size
+        min_required_decisive = max(self.min_sample_size, 20)
+        if (
+            decisive_trades < min_required_decisive
+            and _allow_lookback_extension
+            and self.lookback_days < 180
+            and self.client
+        ):
+            # Adaptive lookback extension: one retry at the 180-day ceiling before
+            # failing closed, so slow-frequency setup types are judged on enough data.
+            extended_days = 180
+            logger.info(
+                "TIME-MACHINE: %s %s yielded only %d decisive trades in %d-day window; "
+                "retrying with %d-day lookback extension.",
+                setup.get("symbol", "?"), setup.get("side", "?"),
+                decisive_trades, self.lookback_days, extended_days,
+            )
+            fetched_15m_ext = self._fetch_chunked_candles(symbol, resolution="15", total_days=extended_days)
+            fetched_1h_ext = self._fetch_chunked_candles(symbol, resolution="60", total_days=extended_days)
+            if fetched_15m_ext and len(fetched_15m_ext.get("c", [])) > total_bars:
+                saved_lookback_days = self.lookback_days
+                saved_lookback_candles = self.lookback_candles
+                try:
+                    self.lookback_days = extended_days
+                    self.lookback_candles = extended_days * 96
+                    extended_result = self.simulate_setup(
+                        setup,
+                        candles_15m=fetched_15m_ext,
+                        candles_1h=fetched_1h_ext if fetched_1h_ext else None,
+                        candles_5m=candles_5m,
+                        candles_1m=candles_1m,
+                        _allow_lookback_extension=False,
+                    )
+                finally:
+                    self.lookback_days = saved_lookback_days
+                    self.lookback_candles = saved_lookback_candles
+                if extended_result.get("passed"):
+                    extended_result["lookback_extended"] = True
+                    return extended_result
+                extended_reason = (
+                    f" {extended_result.get('reason', '')}"
+                    f" [Adaptive extension: {extended_days}-day lookback was attempted and still produced "
+                    f"only {extended_result.get('sample_size', 0)} decisive trades.]"
+                )
+                if extended_result.get("verdict") == "INSUFFICIENT_SAMPLE":
+                    extended_result["reason"] = extended_reason.strip()
+                    extended_result["lookback_extended"] = True
+                    return extended_result
+                # Any other extended-window verdict (e.g. INSUFFICIENT_DATA) is more
+                # informative than the short-window INSUFFICIENT_SAMPLE: surface it.
+                return extended_result
         if decisive_trades < min_required_decisive:
             return {
                 "passed": False,
@@ -1318,8 +1368,8 @@ class TimeMachineAgent:
                 or (win_rate >= required_wr and (net_ev_r >= self.min_expected_value_r or decisive_ev_r >= self.min_expected_value_r))
             )
         )
-        # Over 90-day (8,640-bar) windows, allow realistic streak tolerance scaled to sample size
-        max_allowed_streak = 4 if total_bars <= 600 else 8
+        # Streak tolerance scales with sample size: small samples can't have long streaks
+        max_allowed_streak = 4 if decisive_trades <= 30 else 8
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
         passed = edge_passed and ev_passed and pf_passed and oos_passed and streak_passed

@@ -191,16 +191,20 @@ class RiskGatekeeperAgent:
             tm_wr = float(tm_meta.get("win_rate_pct", 0.0) or 0.0)
             tm_ev = float(tm_meta.get("expected_value_r", 0.0) or 0.0)
             planned_rr = float(setup.get("planned_rr_ratio") or setup.get("planned_risk_reward") or 2.0)
-            min_wr_req = 65.0
+            # Aligned with the Time Machine's own approval gates (required_wr
+            # = 38.0 for RR >= 1.95, min_expected_value_r = 0.08). A 65%/0.30R
+            # floor here vetoed everything the TM approved and starved trading.
+            min_wr_req = 38.0 if planned_rr >= 1.95 else 55.0
+            min_ev_req = 0.10
             if tm_wr < min_wr_req:
                 return {
                     "gate_decision": "REJECTED",
                     "reason": f"Low Win Rate Veto: {tm_wr:.1f}% historical win rate is below the mandatory {min_wr_req:.1f}% minimum."
                 }
-            if tm_ev < 0.30:
+            if tm_ev < min_ev_req:
                 return {
                     "gate_decision": "REJECTED",
-                    "reason": f"Low Expectancy Veto: Net EV {tm_ev:+.2f}R is below the mandatory +0.30R minimum."
+                    "reason": f"Low Expectancy Veto: Net EV {tm_ev:+.2f}R is below the mandatory +{min_ev_req:.2f}R minimum."
                 }
 
         # 1.5. Selective Post-Trade Cooldown Check (Prevents overtrading the same symbol)

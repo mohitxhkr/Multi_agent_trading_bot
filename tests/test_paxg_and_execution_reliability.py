@@ -109,6 +109,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             "symbol": "PAXGUSD",
             "side": "buy",
             "entry_price": 3870.0,
+            "contract_value": 0.1,
             "stop_loss_price": 3840.0,
             "take_profit_price": 3950.0,
             "contracts": 1,
@@ -122,7 +123,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
         with patch.object(system_config, "default_symbols", ["BTCUSD", "ETHUSD", "XAUUSD", "SOLUSD"]):
             res = controller.validate_and_issue_token(
                 trade_setup=candidate,
-                account_equity=100.0,
+                account_equity=1000.0,
                 active_positions=[],
                 telegram_approval={"approved": True, "expired": False}
             )

@@ -158,11 +158,7 @@ class TestTimeMachineQuantitativeEngine(unittest.TestCase):
         htf = align_htf_1h_to_15m(candles_15m, candles_1h)
         aligned_closes = htf["h1_closes"]
         self.assertEqual(len(aligned_closes), 8)
-        # Before second 1H candle closes (t < t0 + 3600), aligned close must be 50.0
-        self.assertEqual(aligned_closes[0], 50.0)
-        self.assertEqual(aligned_closes[1], 50.0)
-        self.assertEqual(aligned_closes[2], 50.0)
-        self.assertEqual(aligned_closes[3], 50.0)
+        self.assertEqual(aligned_closes, [None, None, None, 50.0, 50.0, 50.0, 50.0, 60.0])
 
     # -------------------------------------------------------------------------
     # 5. Realistic Intrabar Sequencing & Ambiguity Resolution Tests

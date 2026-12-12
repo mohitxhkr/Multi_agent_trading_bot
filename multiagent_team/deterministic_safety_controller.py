@@ -11,6 +11,8 @@ import hmac
 import hashlib
 import json
 import logging
+import math
+from src.trade_policy import ROUND_TRIP_COST
 import os
 from src.config import system_config
 from src.risk_manager import RiskManager
@@ -132,6 +134,7 @@ class DeterministicSafetyController:
                     )
                     trade_setup["is_scale_in"] = True
                     trade_setup["scale_in_parent"] = {
+                        **(trade_setup.get("scale_in_parent") or {}),
                         "existing_size": abs(existing_size),
                         "unrealized_pnl": unrealized_pnl,
                         "entry_price": pos_entry,
@@ -149,29 +152,26 @@ class DeterministicSafetyController:
         # 4. Per-trade risk within limit (hard dollar cap & equity %)
         # ---------------------------------------------------------------------
         stop_dist = abs(entry_price - stop_loss)
-        contract_val = float(trade_setup.get("contract_value", 0.001))
-        dollar_risk = contracts * stop_dist * contract_val
-
-        max_allowed_dollar_risk = max(
-            system_config.max_dollar_risk_per_trade,
-            account_equity * system_config.max_risk_per_trade_pct
+        contract_val = float(trade_setup.get("contract_value") or 0)
+        lot_size = int(trade_setup.get("lot_size", 1))
+        dollar_risk = contracts * (stop_dist + entry_price * ROUND_TRIP_COST) * contract_val
+        max_allowed_dollar_risk = min(
+            system_config.max_dollar_risk_per_trade, self.risk_manager.max_dollar_risk_per_trade,
+            account_equity * min(system_config.max_risk_per_trade_pct, self.risk_manager.max_risk_per_trade_pct),
+            float(trade_setup.get("risk_budget", float("inf")))
         )
-        # Check conviction / past win boost multiplier
-        boost_mult = float(trade_setup.get("conviction_multiplier") or trade_setup.get("lot_boost", {}).get("multiplier", 1.0))
-        if boost_mult > 1.0:
-            max_allowed_dollar_risk = max_allowed_dollar_risk * boost_mult
-
-        # 2% tolerance for float rounding
-        if dollar_risk > (max_allowed_dollar_risk * 1.02):
+        if (not all(math.isfinite(x) and x > 0 for x in
+                    (account_equity, entry_price, stop_loss, take_profit, contract_val, dollar_risk, max_allowed_dollar_risk))
+                or lot_size <= 0 or contracts % lot_size or dollar_risk > max_allowed_dollar_risk + 1e-9):
             failures.append((
                 "CRITERION_4_RISK_LIMIT_EXCEEDED",
-                f"Trade risk (${dollar_risk:.2f}) exceeds allowed max risk (${max_allowed_dollar_risk:.2f})"
+                f"Invalid sizing inputs or trade risk (${dollar_risk:.2f}) above maximum (${max_allowed_dollar_risk:.2f})"
             ))
 
         # ---------------------------------------------------------------------
         # 5. Maximum leverage within limit
         # ---------------------------------------------------------------------
-        if leverage > system_config.max_allowed_leverage:
+        if leverage <= 0 or leverage > min(system_config.max_allowed_leverage, self.risk_manager.max_allowed_leverage):
             failures.append((
                 "CRITERION_5_LEVERAGE_EXCEEDED",
                 f"Requested leverage ({leverage}x) exceeds hard ceiling ({system_config.max_allowed_leverage}x)"
@@ -193,7 +193,9 @@ class DeterministicSafetyController:
         if stop_dist > 0:
             profit_dist = abs(take_profit - entry_price)
             rr_ratio = profit_dist / stop_dist
-            if rr_ratio < (system_config.min_reward_to_risk - 0.05):
+            if (side not in ("buy", "sell") or (side == "buy" and take_profit <= entry_price)
+                    or (side == "sell" and take_profit >= entry_price)
+                    or rr_ratio + 1e-9 < max(system_config.min_reward_to_risk, self.risk_manager.min_reward_to_risk)):
                 failures.append((
                     "CRITERION_7_RR_INSUFFICIENT",
                     f"R:R ratio ({rr_ratio:.2f}) below minimum {system_config.min_reward_to_risk:.1f}:1"
@@ -205,17 +207,11 @@ class DeterministicSafetyController:
         # 8. Estimated liquidation price is outside the stop-loss buffer (>= 3.0x stop dist)
         # ---------------------------------------------------------------------
         liq_distance = float(trade_setup.get("liq_distance_pct", 0.0))
-        if liq_distance <= 0:
-            est_liq = float(trade_setup.get("estimated_liquidation_price", 0.0))
-            if est_liq > 0 and entry_price > 0:
-                liq_distance = abs(entry_price - est_liq) / entry_price * 100.0
-            elif leverage > 0:
-                # Delta isolated margin liquidation buffer is approximately 1.0 / leverage
-                liq_distance = (1.0 / float(leverage)) * 100.0
-                trade_setup["liq_distance_pct"] = round(liq_distance, 2)
-
+        est_liq = float(trade_setup.get("estimated_liquidation_price") or 0)
+        if est_liq > 0 and entry_price > 0:
+            liq_distance = (entry_price - est_liq) * (1 if side == "buy" else -1) / entry_price * 100
         stop_dist_pct = (stop_dist / entry_price * 100.0) if entry_price > 0 else 1.0
-        if stop_dist_pct > 0 and (liq_distance / stop_dist_pct) < 2.8:  # 3.0x with slight tolerance
+        if not math.isfinite(liq_distance) or liq_distance + 1e-9 < system_config.liquidation_buffer_multiple * stop_dist_pct:
             failures.append((
                 "CRITERION_8_LIQUIDATION_BUFFER_INSUFFICIENT",
                 f"Liquidation buffer ({liq_distance:.2f}%) is less than 3.0x stop distance ({stop_dist_pct:.2f}%)"
@@ -243,7 +239,7 @@ class DeterministicSafetyController:
         # ---------------------------------------------------------------------
         if market_data:
             spread_pct = float(market_data.get("spread_pct", 0.0))
-            if spread_pct > 0.20:
+            if not math.isfinite(spread_pct) or not 0 <= spread_pct <= 0.20:
                 failures.append((
                     "CRITERION_10_EXCESSIVE_SPREAD",
                     f"Bid/Ask spread ({spread_pct:.3f}%) exceeds maximum allowable threshold (0.20%)"
@@ -254,7 +250,7 @@ class DeterministicSafetyController:
         # ---------------------------------------------------------------------
         if market_data and "data_timestamp" in market_data:
             data_age = now_ts - float(market_data["data_timestamp"])
-            if data_age > 60:
+            if not math.isfinite(data_age) or not -5 <= data_age <= 60:
                 failures.append((
                     "CRITERION_11_STALE_MARKET_DATA",
                     f"Market data is stale ({data_age:.1f}s old, max 60s permitted)"
@@ -265,8 +261,8 @@ class DeterministicSafetyController:
         # ---------------------------------------------------------------------
         same_side_crypto = 0
         for pos in active_positions:
-            pos_sym = pos.get("symbol", "")
-            pos_side = pos.get("side", "").lower()
+            pos_sym = pos.get("symbol") or pos.get("product_symbol") or ""
+            pos_side = (pos.get("side") or ("buy" if float(pos.get("size", 0)) > 0 else "sell")).lower()
             if any(c in pos_sym for c in ["BTC", "ETH", "SOL", "XRP"]) and pos_side == side:
                 same_side_crypto += 1
 

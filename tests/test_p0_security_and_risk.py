@@ -309,6 +309,7 @@ class TestPriorityZeroRiskAndSecurity(unittest.TestCase):
 
         # 100 flat bars with no matching pattern
         flat_candles = {
+            "v": [1.0] * 100,
             "c": [70000.0 + i for i in range(100)],
             "h": [70010.0 + i for i in range(100)],
             "l": [69990.0 + i for i in range(100)],

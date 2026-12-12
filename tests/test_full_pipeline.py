@@ -129,7 +129,8 @@ class TestFullMultiAgentPipeline(unittest.TestCase):
             "o": [p - 10.0 for p in closes_bullish],
             "v": [100.0 for _ in range(120)]
         }
-        mock_client.get_candles.return_value = {"success": True, "result": mock_candles}
+        from tests.candle_fixtures import candle_feed
+        mock_client.get_candles.side_effect = candle_feed(mock_candles)
 
         # Mock ticker
         mock_client.get_ticker.return_value = {

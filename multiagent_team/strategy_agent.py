@@ -17,6 +17,7 @@ import os
 from typing import Dict, Any, List, Optional, Tuple
 import time
 import math
+from src.config import system_config
 import logging
 
 from multiagent_team.adaptive_learning import AdaptiveLearningEngine
@@ -326,6 +327,22 @@ def analyze_1h_market_context(
 # STRATEGY AGENT CORE IMPLEMENTATION
 # =============================================================================
 
+def confirmed_sweep(liquidity, side):
+    expected = "BULLISH_SSL_SWEEP" if side == "buy" else "BEARISH_BSL_SWEEP"
+    return liquidity.get("sweep_type") == expected and bool(
+        liquidity.get("mss_confirmed") or
+        (liquidity.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liquidity.get("volume_confirmed"))
+    )
+
+
+def reversal_trap(side, op, high, low, close):
+    span = max(high - low, 1e-6)
+    upper, lower = high - max(op, close), min(op, close) - low
+    if side == "buy":
+        return (upper / span >= 0.4 and upper >= 1.8 * lower) or (op - close) / span >= 0.55
+    return (lower / span >= 0.4 and lower >= 1.8 * upper) or (close - op) / span >= 0.55
+
+
 class StrategyAgent:
     """
     Agent 4: Strategy Agent (Alpha Generator).
@@ -339,7 +356,7 @@ class StrategyAgent:
         max_allowed_spread_pct: float = 0.15,
         adaptive_learner: Optional[AdaptiveLearningEngine] = None
     ):
-        self.target_rr_ratio = target_rr_ratio
+        self.target_rr_ratio = max(target_rr_ratio, system_config.min_reward_to_risk)
         self.max_allowed_spread_pct = max_allowed_spread_pct
         self.adaptive_learner = adaptive_learner or AdaptiveLearningEngine()
         self.last_rejections: Dict[str, Dict[str, Any]] = {}
@@ -381,6 +398,9 @@ class StrategyAgent:
         hp_setup = analysis.get("high_probability_setup") or {}
         has_hp = bool(hp_setup.get("qualified"))
 
+        if analysis.get("quote_valid") is False:
+            self._record_rejection(symbol, "Missing, stale or invalid exchange quote", "QUOTE_VETO")
+            return None
         current_price = float(analysis.get("current_price") or hp_setup.get("entry_price") or 0.0)
         spread_pct = float(analysis.get("spread_pct") or 0.0)
 
@@ -395,7 +415,7 @@ class StrategyAgent:
 
         # Hard Veto B: Excessive bid-ask spread / illiquid book
         max_spread = cfg["max_spread_pct"]
-        if spread_pct > max_spread:
+        if not math.isfinite(spread_pct) or not 0 <= spread_pct <= min(max_spread, self.max_allowed_spread_pct):
             reason = f"Spread {spread_pct}% exceeds asset maximum allowed {max_spread}%"
             self._record_rejection(symbol, reason, "SPREAD_VETO", {"spread_pct": spread_pct, "max_spread": max_spread})
             return None
@@ -441,26 +461,8 @@ class StrategyAgent:
         liq_ctx = analysis.get("liquidity") or {}
         liq_15m_ctx = macro_15m.get("liquidity") or {}
         hp_strat_upper = str(hp_setup.get("strategy") or hp_setup.get("strategy_name") or "").upper()
-        ssl_sweep_mss = (
-            (liq_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and (
-                liq_ctx.get("mss_confirmed")
-                or (liq_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_ctx.get("volume_confirmed"))
-            ))
-            or (liq_15m_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and (
-                liq_15m_ctx.get("mss_confirmed")
-                or (liq_15m_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_15m_ctx.get("volume_confirmed"))
-            ))
-        )
-        bsl_sweep_mss = (
-            (liq_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and (
-                liq_ctx.get("mss_confirmed")
-                or (liq_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_ctx.get("volume_confirmed"))
-            ))
-            or (liq_15m_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and (
-                liq_15m_ctx.get("mss_confirmed")
-                or (liq_15m_ctx.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liq_15m_ctx.get("volume_confirmed"))
-            ))
-        )
+        ssl_sweep_mss = any(confirmed_sweep(ctx, "buy") for ctx in (liq_ctx, liq_15m_ctx))
+        bsl_sweep_mss = any(confirmed_sweep(ctx, "sell") for ctx in (liq_ctx, liq_15m_ctx))
 
         v_15m = [float(x) for x in candles_15m.get("v", [])]
         # Fast Sure-Shot Counter-Trend Reversal Detector (strong displacement + volume surge + structural/OB/MACD flip)
@@ -489,6 +491,8 @@ class StrategyAgent:
         side = forced_side or hp_setup.get("side")
         if forced_side and hp_setup.get("side") and hp_setup.get("side") != forced_side:
             has_hp = False
+            hp_setup = {}
+            hp_strat_upper = ""
         if not side:
             if ssl_sweep_mss:
                 side = "buy"
@@ -614,16 +618,14 @@ class StrategyAgent:
                     return None
             if len(c_15m) >= 2:
                 _h15, _l15, _o15, _c15 = h_15m[-1], l_15m[-1], o_15m[-1], c_15m[-1]
-                _rng15 = max(_h15 - _l15, 1e-6)
-                _uw15 = _h15 - max(_o15, _c15)
-                _lw15 = min(_o15, _c15) - _l15
-                if side == "buy" and ((_uw15 / _rng15 >= 0.40 and _uw15 >= 1.8 * _lw15) or (_c15 < _o15 and (_o15 - _c15) / _rng15 >= 0.55)):
+                trapped = reversal_trap(side, _o15, _h15, _l15, _c15)
+                if side == "buy" and trapped:
                     reason = f"Reversal Trap detected on {symbol}: BUY reversal rejected by upper wick or strong bearish 15m close."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
                     if forced_side is None and (h1_dir == "BEARISH" or "BEARISH" in macro_4h_reg):
                         return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side="sell")
                     return None
-                if side == "sell" and ((_lw15 / _rng15 >= 0.40 and _lw15 >= 1.8 * _uw15) or (_c15 > _o15 and (_c15 - _o15) / _rng15 >= 0.55)):
+                if side == "sell" and trapped:
                     reason = f"Reversal Trap detected on {symbol}: SELL reversal absorbed by lower wick or strong bullish 15m close."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
                     if forced_side is None and (h1_dir == "BULLISH" or "BULLISH" in macro_4h_reg):
@@ -646,6 +648,13 @@ class StrategyAgent:
             elif price_dev_pct > 0.30:
                 # Calibrate execution entry to current_price for instant actionable fill
                 entry = current_price
+
+        if analysis.get("quote_valid"):
+            executable = float(analysis["ask_price" if side == "buy" else "bid_price"])
+            if abs(executable - entry) * 100 > entry * system_config.max_price_drift_pct:
+                self._record_rejection(symbol, "Quote moved beyond entry tolerance", "ENTRY_DRIFT_VETO")
+                return None
+            entry = executable
 
         # Determine Technical Invalidation Stop Loss
         sl = float(hp_setup.get("stop_loss_price") or 0.0)
@@ -713,30 +722,21 @@ class StrategyAgent:
         # Take Profit and Achievable R:R Calibration (Strict minimum 1:2 R:R)
         atr_pct_15m = (atr_15m / entry) if entry > 0 else 0.005
         is_slow_grind = atr_pct_15m < 0.0045
-        base_target_rr = 2.0
-        target_rr = max(base_target_rr, min(cfg["target_rr_ratio"], 2.0))
-        planned_rr = abs(tp - entry) / stop_distance if stop_distance > 0 else 0.0
-
-        if planned_rr < target_rr or tp <= 0:
-            tp = round(entry + (target_rr * stop_distance), 4) if side == "buy" else round(entry - (target_rr * stop_distance), 4)
-            planned_rr = abs(tp - entry) / stop_distance
-
-        # Cap overly distant TPs while strictly preserving >= 2.0:1 R:R
-        max_tp_dist = max(2.00 * stop_distance, min(2.40 * atr_15m, entry * 0.0150) if (atr_15m > 0 and entry > 0) else (entry * 0.0150))
-        if entry > 0 and max_tp_dist > 0 and abs(tp - entry) > max_tp_dist:
-            tp = round(entry + max_tp_dist, 4) if side == "buy" else round(entry - max_tp_dist, 4)
-            planned_rr = abs(tp - entry) / stop_distance
-
-        # Hard Veto G: Minimum R:R ratio (1.95:1 floor for 1:2 target trades)
-        if planned_rr < 1.95:
-            reason = f"Planned R:R ({planned_rr:.2f}:1) is below 2.0:1 minimum threshold."
-            self._record_rejection(symbol, reason, "INSUFFICIENT_RR_VETO", {"planned_rr": planned_rr})
+        target_rr = max(self.target_rr_ratio, cfg["target_rr_ratio"])
+        sign = 1 if side == "buy" else -1
+        min_tp_dist = target_rr * stop_distance
+        max_tp_dist = max(min_tp_dist, min(2.40 * atr_15m, entry * 0.015))
+        if tp > 0 and sign * (tp - entry) <= 0:
+            self._record_rejection(symbol, f"Target outside viable range for {target_rr:g}R", "INSUFFICIENT_RR_VETO")
             return None
+        distance = min(max_tp_dist, max(min_tp_dist, sign * (tp - entry) if tp > 0 else 0))
+        tp = entry + sign * distance
+        planned_rr = distance / stop_distance
 
         # Hard Veto G2: Fee-Clearing Minimum Target Move (>= 0.45% so small slow-grind scalps clear round-trip fees)
         tp_move_pct = abs(tp - entry) / entry if entry > 0 else 0.0
         if tp_move_pct < 0.0045:
-            reason = f"Take-profit distance ({tp_move_pct * 100:.2f}%) is below 0.45% fee-clearing floor."
+            reason = f"Take-profit distance ({tp_move_pct * 100:.5f}%) is below 0.45% fee-clearing floor."
             self._record_rejection(symbol, reason, "INSUFFICIENT_TP_FOR_FEES_VETO", {"tp_move_pct": round(tp_move_pct * 100, 3)})
             return None
 
@@ -1243,6 +1243,10 @@ class StrategyAgent:
         return {
             "symbol": symbol,
             "strategy_name": f"{raw_strat}_{total_normalized_score}pts",
+            "strategy_id": raw_strat,
+            "pattern_key": pat_check.get("pattern_key"),
+            "regime": analysis.get("regime"),
+            "is_high_volatility": analysis.get("volatility_state") == "HIGH_VOLATILITY",
             "side": side,
             "direction": side,
             "setup_type": structure_type if structure_type != "NORMAL" else ("SWEEP_REVERSAL" if "SWEEP" in sweep_type else "TREND_PULLBACK"),
@@ -1270,8 +1274,8 @@ class StrategyAgent:
             },
             "structure_confirmation": structure_type,
             "invalidation_reason": f"15m close beyond technical level (${sl:,.2f})",
-            "signal_timestamp": now_ts,
-            "data_timestamp": now_ts,
+            "signal_timestamp": analysis.get("signal_timestamp", now_ts),
+            "data_timestamp": analysis.get("data_timestamp", now_ts),
             "signal_expiry": expires_at,
             "no_trade_reason": None,
             "is_primary": is_primary,

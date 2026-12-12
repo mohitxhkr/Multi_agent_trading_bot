@@ -909,11 +909,19 @@ class PortfolioMonitorAgent:
         """
         Record a newly executed trade into the persistent journal memory.
         """
+        if execution_res.get("is_scale_in"):
+            # TrailingStopManager reconciles all the entry fills as one position.
+            from src.journal import log_trade_event
+            parent = (approved_decision.get("scale_in_parent") or {}).get("trade_id")
+            log_trade_event(parent or execution_res["trade_id"], "SCALE_IN", {
+                "symbol": approved_decision["symbol"], "contracts": approved_decision["contracts"],
+                "order_id": execution_res.get("order_id"), "entry_price": execution_res.get("entry_price")})
+            return {"trade_id": parent or execution_res["trade_id"], "status": "SCALE_IN"}
         trade_id = execution_res.get("trade_id", f"trade_{int(time.time())}")
         symbol = approved_decision["symbol"]
         side = approved_decision["side"]
         contracts = approved_decision["contracts"]
-        entry = approved_decision["entry_price"]
+        entry = execution_res.get("entry_price") or approved_decision["entry_price"]
         sl = approved_decision["stop_loss_price"]
         tp = approved_decision["take_profit_price"]
         thesis = approved_decision.get("thesis", "Algorithmic momentum execution")

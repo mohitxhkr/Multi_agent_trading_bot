@@ -128,7 +128,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
         mock_client.get_positions.return_value = {"success": True, "result": []}
         mock_client.get_wallet_balances.return_value = {
             "success": True,
-            "result": [{"asset_symbol": "USD", "balance": 1000.0}]
+            "result": [{"asset_symbol": "USD", "balance": 1000.0, "available_balance": 1000.0}]
         }
         mock_client.get_product_info.return_value = {
             "contract_value": "0.001",
@@ -177,12 +177,13 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
             "success": True,
             "result": {"mark_price": last_px, "bid": last_px - 1.0, "ask": last_px + 1.0, "symbol": "BTCUSD"}
         }
-        mock_client.get_candles.return_value = {
-            "success": True,
-            "result": {"t": t_arr, "o": o_arr, "h": h_arr, "l": l_arr, "c": c_arr, "v": v_arr},
-        }
+        from tests.candle_fixtures import candle_feed
+        mock_client.get_candles.side_effect = candle_feed(
+            {"o": o_arr, "h": h_arr, "l": l_arr, "c": c_arr, "v": v_arr})
 
         orch = MultiAgentTradingOrchestrator(client=mock_client, interactive=False)
+        orch.telegram_bot.bot_token = "test:offline"
+        orch.telegram_bot.chat_id = "123"
         # Mock request_trade_confirmation so it does not block
         orch.telegram_bot.request_trade_confirmation = MagicMock(return_value=False)
 

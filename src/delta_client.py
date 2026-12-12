@@ -374,6 +374,28 @@ class DeltaExchangeClient:
                 params["product_id"] = pid
         return self._request("GET", "/v2/orders/history", params=params, authenticated=True)
 
+    def get_funding_cost(self, symbol: str, start: float, end: float) -> Optional[float]:
+        """Return net funding paid in settlement currency, or None if incomplete."""
+        product = self.get_product_id(symbol)
+        if not product:
+            return None
+        params = {"start_time": int(start * 1e6), "end_time": int(end * 1e6),
+                  "transaction_types": "funding", "page_size": 100}
+        response = self._request("GET", "/v2/wallet/transactions", params=params, authenticated=True)
+        rows = response.get("result")
+        if (not response.get("success") or not isinstance(rows, list)
+                or (response.get("meta") or {}).get("after") or len(rows) >= 100):
+            return None
+        cost = 0.0
+        for row in rows:
+            if row.get("transaction_type") != "funding" or not row.get("product_id"):
+                return None
+            if str(row["product_id"]) == str(product):
+                if row.get("asset_symbol") not in ("USD", "USDT"):
+                    return None
+                cost -= float(row["amount"])
+        return cost
+
     def get_fills(self, symbol: Optional[str] = None, page_size: int = 20) -> Dict[str, Any]:
         """Get recent trade fills, filtered by symbol if specified."""
         params = {"page_size": page_size}

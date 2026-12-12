@@ -8,6 +8,9 @@ import time
 import json
 import os
 import logging
+import threading
+from datetime import datetime, timezone, timedelta
+from copy import deepcopy
 from typing import Dict, Any, List, Optional
 from collections import defaultdict
 
@@ -33,6 +36,41 @@ class SystemMonitor:
         self.cycles_completed = 0
         self.telegram_deliveries = {"success": 0, "failure": 0}
         self.recent_events: List[Dict[str, Any]] = []
+
+        self._lock = threading.RLock()
+        self._daily = {}
+        try:
+            with open(self.metrics_file, encoding="utf-8") as f:
+                self._daily = json.load(f).get("daily", {})
+        except (OSError, ValueError, AttributeError):
+            pass
+        self._roll_day()
+
+    def _roll_day(self):
+        day = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+        if not isinstance(self._daily, dict) or self._daily.get("date_ist") != day:
+            if self._daily:
+                logger.info("Scanner daily report %s", self._daily)
+            self._daily = {"date_ist": day, "completed": 0, "errors": 0,
+                           "results": {}, "rejections": {}, "by_symbol": {}}
+
+    def daily_report(self):
+        with self._lock:
+            self._roll_day()
+            return deepcopy(self._daily)
+
+    def finish_cycle(self, result=None):
+        with self._lock:
+            self._roll_day()
+            if result is None:
+                self._daily["errors"] += 1
+            else:
+                self.increment_cycle()
+                self._daily["completed"] += 1
+                code = result.get("code") or result.get("status") or "UNKNOWN"
+                counts = self._daily["results"]
+                counts[code] = counts.get(code, 0) + 1
+            self.save_metrics()
 
     def record_agent_duration(self, agent_name: str, duration_ms: float, status: str = "SUCCESS"):
         """Record the execution duration of an agent."""
@@ -65,7 +103,11 @@ class SystemMonitor:
 
     def record_trade_rejection(self, code: str, symbol: str, reason: str):
         """Categorize and count candidate rejections."""
-        self.rejection_reasons[code] += 1
+        with self._lock:
+            self._roll_day()
+            self.rejection_reasons[code] += 1
+            for counts in (self._daily["rejections"], self._daily["by_symbol"].setdefault(symbol, {})):
+                counts[code] = counts.get(code, 0) + 1
         self._add_event("TRADE_REJECTION", {
             "code": code,
             "symbol": symbol,
@@ -128,6 +170,7 @@ class SystemMonitor:
                 "success_rate_pct": tg_success_rate
             },
             "agent_performance_ms": avg_agent_durations,
+            "daily": self.daily_report(),
             "top_rejection_reasons": dict(sorted(self.rejection_reasons.items(), key=lambda x: x[1], reverse=True)[:5]),
             "recent_events_count": len(self.recent_events)
         }
@@ -136,9 +179,12 @@ class SystemMonitor:
     def save_metrics(self):
         """Dump current metrics to disk for persistent observability."""
         try:
-            report = self.get_health_report()
-            with open(self.metrics_file, "w", encoding="utf-8") as f:
-                json.dump(report, f, indent=2)
+            with self._lock:
+                report = self.get_health_report()
+                temp = str(self.metrics_file) + ".tmp"
+                with open(temp, "w", encoding="utf-8") as f:
+                    json.dump(report, f, indent=2)
+                os.replace(temp, self.metrics_file)
         except Exception as e:
             logger.error(f"Failed to save system metrics: {e}")
 

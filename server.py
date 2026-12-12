@@ -183,6 +183,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "architecture": "6-Layer 11-Agent System",
                 "status": scanner_status["status"],
                 "cycles_completed": scanner_status["cycle_count"],
+                "last_scan_status": scanner_status.get("last_scan_status"),
+                "daily": scanner_status.get("daily"),
                 "last_scan": scanner_status["last_scan_time"],
                 "uptime_started": scanner_status["uptime_started"],
                 "diagnostics_mode": diag_mode,
@@ -296,14 +298,15 @@ def run_scanner_loop():
 
     while True:
         try:
+            result = orchestrator.run_trading_cycle()
             scanner_status["cycle_count"] += 1
             scanner_status["last_scan_time"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-
-            # Runs market cycle: only alerts Telegram when a qualified setup (score >= 75) is found!
-            result = orchestrator.run_trading_cycle()
-            scanner_status["last_result"] = result
+            scanner_status["last_scan_status"] = result.get("code") or result.get("status")
+            scanner_status["daily"] = orchestrator.system_monitor.daily_report()
             scanner_status["exchange_diag"] = _fetch_exchange_diagnostics(client)
         except Exception as e:
+            scanner_status["last_scan_status"] = "ERROR"
+            scanner_status["daily"] = orchestrator.system_monitor.daily_report()
             logger.error(f"Scanner exception: {e}", exc_info=True)
         finally:
             gc.collect()

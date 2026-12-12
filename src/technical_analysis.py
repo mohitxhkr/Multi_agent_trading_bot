@@ -1246,8 +1246,8 @@ def detect_fair_value_gaps(
     # 1. Bullish FVG Retest Check
     for bf in active_bullish:
         # Latest bar testing FVG or previous bar dipped in and current bar bounced
-        tested_curr = (bar_l <= bf["gap_top"] and bar_c >= bf["gap_bottom"])
-        tested_prev = (bar_l_prev <= bf["gap_top"] and bar_c_prev >= bf["gap_bottom"] and bar_c > bf["ce"])
+        tested_curr = bf["formed_idx"] < n - 1 and (bar_l <= bf["gap_top"] and bar_c >= bf["gap_bottom"])
+        tested_prev = bf["formed_idx"] < n - 2 and (bar_l_prev <= bf["gap_top"] and bar_c_prev >= bf["gap_bottom"] and bar_c > bf["ce"])
 
         if tested_curr or tested_prev:
             retest_active = True
@@ -1265,8 +1265,8 @@ def detect_fair_value_gaps(
     # 2. Bearish FVG Retest Check
     if not retest_active:
         for bsf in active_bearish:
-            tested_curr = (bar_h >= bsf["gap_bottom"] and bar_c <= bsf["gap_top"])
-            tested_prev = (bar_h_prev >= bsf["gap_bottom"] and bar_c_prev <= bsf["gap_top"] and bar_c < bsf["ce"])
+            tested_curr = bsf["formed_idx"] < n - 1 and (bar_h >= bsf["gap_bottom"] and bar_c <= bsf["gap_top"])
+            tested_prev = bsf["formed_idx"] < n - 2 and (bar_h_prev >= bsf["gap_bottom"] and bar_c_prev <= bsf["gap_top"] and bar_c < bsf["ce"])
 
             if tested_curr or tested_prev:
                 retest_active = True
@@ -2646,7 +2646,8 @@ def analyze_multi_timeframe(
     candles_1w: Optional[Dict[str, Any]] = None,
     candles_15m: Optional[Dict[str, Any]] = None,
     symbol: Optional[str] = None,
-    orderbook: Optional[Dict[str, Any]] = None
+    orderbook: Optional[Dict[str, Any]] = None,
+    closed_periods: bool = False
 ) -> Dict[str, Any]:
     """
     Multi-Timeframe Institutional Confluence Matrix with Intraday Scalp Engine:
@@ -2741,14 +2742,15 @@ def analyze_multi_timeframe(
     ema21_1d = htf_1d["ema_21"]
     ema50_1d = htf_1d["ema_50"]
     ema200_1d = htf_1d["ema_200"]
+    previous = -1 if closed_periods else -2
     pdh = 0.0
     pdl = 0.0
 
     if candles_1d and len(candles_1d.get('h', [])) >= 2 and len(candles_1d.get('l', [])) >= 2:
         c1d_highs = [float(x) for x in candles_1d.get('h', [])]
         c1d_lows = [float(x) for x in candles_1d.get('l', [])]
-        pdh = round(c1d_highs[-2], 2)
-        pdl = round(c1d_lows[-2], 2)
+        pdh = round(c1d_highs[previous], 2)
+        pdl = round(c1d_lows[previous], 2)
 
     analysis_1h["macro_daily"] = {
         "regime": daily_regime,
@@ -2782,8 +2784,8 @@ def analyze_multi_timeframe(
         ema21_1w = calculate_ema(cw_closes, 21)[-1] if len(cw_closes) >= 21 else cw_closes[-1]
 
         if len(cw_highs) >= 2:
-            pwh = round(cw_highs[-2], 2)
-            pwl = round(cw_lows[-2], 2)
+            pwh = round(cw_highs[previous], 2)
+            pwl = round(cw_lows[previous], 2)
 
         pw = cw_closes[-1]
         if pw > ema21_1w and rsi_1w >= 48.0:

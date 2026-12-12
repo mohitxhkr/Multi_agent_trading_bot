@@ -61,34 +61,7 @@ class ExecutionAgent:
         take_profit = float(decision["take_profit_price"])
         leverage = int(decision.get("leverage", 25))
 
-        # Hybrid Real-Market-Data -> Demo-Account Execution Price Translation:
-        # When analyzing Real Production data while executing on Testnet/Demo, translate exact SL% & TP%
-        # onto the Demo venue's mark price if prices diverge (> 0.3%), preventing exchange stop rejections.
-        m_url = getattr(self.client, "market_data_base_url", None)
-        e_url = getattr(self.client, "base_url", None)
-        if isinstance(m_url, str) and isinstance(e_url, str) and m_url != e_url:
-            try:
-                demo_tick = self.client.get_ticker(symbol, use_execution_venue=True)
-                demo_mark = float((demo_tick.get("result") or {}).get("mark_price") or 0.0)
-                if demo_mark > 0 and entry_price > 0 and abs(demo_mark - entry_price) / entry_price > 0.003:
-                    sl_pct = abs(entry_price - stop_loss) / entry_price
-                    tp_pct = abs(take_profit - entry_price) / entry_price if take_profit > 0 else 0.0
-                    if side == "buy":
-                        stop_loss = self.client.round_to_tick(symbol, demo_mark * (1.0 - sl_pct))
-                        if tp_pct > 0:
-                            take_profit = self.client.round_to_tick(symbol, demo_mark * (1.0 + tp_pct))
-                    else:
-                        stop_loss = self.client.round_to_tick(symbol, demo_mark * (1.0 + sl_pct))
-                        if tp_pct > 0:
-                            take_profit = self.client.round_to_tick(symbol, demo_mark * (1.0 - tp_pct))
-                    entry_price = self.client.round_to_tick(symbol, demo_mark)
-                    logger.info(
-                        f"ExecutionAgent: [HYBRID REAL->DEMO] Translated real-market levels to Demo mark ${demo_mark:,.2f} "
-                        f"(SL: ${stop_loss:,.2f} [{sl_pct*100:.2f}%], TP: ${take_profit:,.2f} [{tp_pct*100:.2f}%])."
-                    )
-            except Exception as tr_err:
-                logger.warning(f"ExecutionAgent: Hybrid Demo price translation skipped: {tr_err}")
-
+        # The approved entry and brackets are frozen by the venue preflight.
         # Respect Delta Exchange maximum leverage, fixed between 25x and 50x when supported
         product_max_lev = 50
         if self.client and hasattr(self.client, "get_max_leverage"):
@@ -103,6 +76,8 @@ class ExecutionAgent:
         effective_max = min(50, product_max_lev) if product_max_lev > 0 else 50
         effective_min = 10 if effective_max >= 10 else effective_max
         clamped_lev = max(effective_min, min(leverage, effective_max))
+        if clamped_lev != leverage and "risk_budget" in decision:
+            return {"success": False, "error": "Leverage changed since approval. Re-scan required."}
         if clamped_lev != leverage:
             logger.info(f"ExecutionAgent: Clamping requested leverage {leverage}x to {clamped_lev}x (10x-50x dynamic band) for {symbol}.")
             leverage = clamped_lev
@@ -132,6 +107,9 @@ class ExecutionAgent:
             except Exception as e:
                 logger.warning(f"ExecutionAgent: Leverage set attempt {attempt + 1} error: {e}")
             time.sleep(0.5 * (attempt + 1))
+
+        else:
+            return {"success": False, "error": "Leverage unconfirmed. No order submitted."}
 
         trade_uid = f"trade_{uuid.uuid4().hex[:8]}"
         is_scale_in = bool(decision.get("is_scale_in", False))
@@ -184,6 +162,12 @@ class ExecutionAgent:
 
             order_data = order_res.get("result", {})
             order_id = str(order_data.get("id", ""))
+            try:
+                filled_price = float(order_data.get("average_fill_price") or order_data.get("avg_fill_price") or 0)
+                if 0 < filled_price < float("inf"):
+                    entry_price = filled_price
+            except (TypeError, ValueError):
+                logger.warning("Invalid average fill price for %s. Awaiting fill reconciliation.", symbol)
 
             # Fetch updated position size
             time.sleep(0.5)
@@ -435,6 +419,12 @@ class ExecutionAgent:
 
         order_data = order_res.get("result", {})
         order_id = str(order_data.get("id", ""))
+        try:
+            filled_price = float(order_data.get("average_fill_price") or order_data.get("avg_fill_price") or 0)
+            if 0 < filled_price < float("inf"):
+                entry_price = filled_price
+        except (TypeError, ValueError):
+            logger.warning("Invalid average fill price for %s. Awaiting fill reconciliation.", symbol)
         order_status = order_data.get("state", "open")
 
         # Record order in persistent state manager

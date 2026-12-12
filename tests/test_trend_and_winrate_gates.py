@@ -245,9 +245,10 @@ class TestTrendAndWinRateGates(unittest.TestCase):
     def test_propose_on_demand_trade_rejects_counter_trend_and_low_winrate(self):
         mock_client = MagicMock()
         mock_client.get_positions.return_value = {"success": True, "result": []}
-        mock_client.get_ticker.return_value = {"success": True, "result": {"mark_price": 68000.0}}
+        mock_client.get_ticker.return_value = {"success": True, "result": {"mark_price": 68000.0, "bid": 67999.0, "ask": 68001.0}}
         bear_candles = _make_trend_candles(120, direction="down", base=72000.0)
-        mock_client.get_candles.return_value = {"success": True, "result": bear_candles}
+        from tests.candle_fixtures import candle_feed
+        mock_client.get_candles.side_effect = candle_feed(bear_candles)
 
         orch = MultiAgentTradingOrchestrator(client=mock_client, symbols=["BTCUSD"], interactive=False)
         orch.emergency_controller.is_halted = MagicMock(return_value=(False, ""))

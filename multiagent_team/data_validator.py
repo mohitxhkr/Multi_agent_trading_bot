@@ -5,10 +5,47 @@ Detects missing bars, stale feeds, timestamp inversions, abnormal price spikes, 
 """
 
 import time
+import math
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger("data_validator")
+
+
+def closed_candles(data, seconds, now):
+    """Delta timestamps denote bar opens. Never edit the client's cache."""
+    if not isinstance(data, dict) or not data.get("t"):
+        return None
+    times = data["t"]
+    try:
+        end = len(times)
+        while end and float(times[end - 1]) + seconds > now:
+            end -= 1
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if any(len(data.get(k) or []) != len(times) for k in "ohlcv"):
+        return None
+    return {k: data[k][:end] for k in "tohlcv"}
+
+
+def normalize_quote(ticker, received_at):
+    """Accept the documented nested quotes and the older flat ticker format."""
+    quotes = ticker.get("quotes") or {}
+    try:
+        bid = float(quotes.get("best_bid") or ticker.get("bid") or ticker.get("best_bid") or 0)
+        ask = float(quotes.get("best_ask") or ticker.get("ask") or ticker.get("best_ask") or 0)
+        mark = float(ticker.get("mark_price") or 0)
+        timestamp = float(ticker.get("timestamp", received_at))
+        while math.isfinite(timestamp) and timestamp > 1e11:
+            timestamp /= 1000
+    except (AttributeError, ValueError, TypeError, OverflowError):
+        return None
+    if not all(math.isfinite(x) and x > 0 for x in (mark, bid, ask, timestamp)):
+        return None
+    if ask < bid or not -5 <= received_at - timestamp <= 60:
+        return None
+    return dict(bid_price=bid, ask_price=ask, mark_price=mark,
+                spread_pct=(ask - bid) / bid * 100, data_timestamp=timestamp)
 
 
 class MarketDataValidator:
@@ -60,6 +97,14 @@ class MarketDataValidator:
         closes = candles.get("c", [])
         volumes = candles.get("v", [])
 
+        try:
+            timestamps = [int(t) for t in timestamps]
+            if any(not math.isfinite(float(x)) for col in (opens, highs, lows, closes, volumes) for x in col):
+                issues.append("Non-finite OHLCV")
+            if len(volumes) != len(timestamps) or any(float(v) < 0 for v in volumes):
+                issues.append("Missing or invalid volume")
+        except (TypeError, ValueError, OverflowError):
+            return {"is_valid": False, "issues": ["Invalid timestamp or OHLCV"], "candle_count": 0}
         bar_count = len(timestamps)
         if bar_count < min_bars_required:
             issues.append(f"Insufficient bars: got {bar_count}, required at least {min_bars_required}")
@@ -83,6 +128,9 @@ class MarketDataValidator:
             t_prev = timestamps[i - 1]
             if t_curr <= t_prev:
                 issues.append(f"Timestamp inversion at bar {i}: prev={t_prev}, curr={t_curr}")
+                break
+            if t_curr - t_prev != expected_interval:
+                issues.append(f"Unexpected candle spacing at bar {i}")
                 break
             if t_curr > now + 300:
                 issues.append(f"Future timestamp detected at bar {i}: {t_curr} vs now={now}")
@@ -110,7 +158,7 @@ class MarketDataValidator:
                 issues.append(f"Zero or negative price at bar {i}")
                 break
 
-            if l_val > h_val:
+            if l_val > min(o_val, c_val) or h_val < max(o_val, c_val):
                 issues.append(f"Invalid bar {i}: Low ({l_val}) > High ({h_val})")
                 break
 
@@ -145,10 +193,13 @@ class MarketDataValidator:
         if not ticker or not isinstance(ticker, dict):
             return {"is_valid": False, "symbol": symbol, "issues": ["Empty ticker response"]}
 
-        mark_price = float(ticker.get("mark_price") or 0.0)
-        spot_price = float(ticker.get("spot_price") or 0.0)
+        try:
+            mark_price = float(ticker.get("mark_price") or 0.0)
+            spot_price = float(ticker.get("spot_price") or 0.0)
+        except (ValueError, TypeError, OverflowError):
+            return {"is_valid": False, "symbol": symbol, "issues": ["Invalid ticker prices"]}
         
-        if mark_price <= 0.0:
+        if not math.isfinite(mark_price) or mark_price <= 0.0:
             issues.append(f"Invalid mark price: {mark_price}")
 
         # Check spread between spot and mark

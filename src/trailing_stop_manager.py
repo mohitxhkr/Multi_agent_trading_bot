@@ -9,6 +9,8 @@ import os
 import sys
 import json
 import time
+from src.trade_policy import trailing_levels
+from src.fill_reconciliation import reconcile_exit
 import logging
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -27,10 +29,13 @@ class TrailingStopManager:
         client: Optional[DeltaExchangeClient] = None,
         telegram: Optional[TelegramNotifier] = None,
         state_file: str = "state/trailing_stop_state.json",
+        risk_manager=None, learner=None,
     ):
         self.client = client or DeltaExchangeClient()
         self.telegram = telegram or TelegramNotifier()
         self.state_file = state_file
+        self.risk_manager = risk_manager
+        self.learner = learner
         self.state: Dict[str, Any] = self._load_state()
 
     def _load_state(self) -> Dict[str, Any]:
@@ -44,9 +49,11 @@ class TrailingStopManager:
 
     def _save_state(self) -> None:
         try:
-            os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
-            with open(self.state_file, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(self.state_file) or ".", exist_ok=True)
+            temp = str(self.state_file) + ".tmp"
+            with open(temp, "w", encoding="utf-8") as f:
                 json.dump(self.state, f, indent=2)
+            os.replace(temp, self.state_file)
         except Exception as e:
             logger.error(f"Failed to save trailing stop state: {e}")
 
@@ -66,12 +73,23 @@ class TrailingStopManager:
         leverage: Optional[int] = None,
         required_margin_usd: float = 0.0,
         dollar_risk_usd: float = 0.0,
+        entry_order_id=None,
+        trade_context=None,
     ) -> None:
         """Register newly entered trade parameters for exact R-multiple trailing calculations."""
         risk = abs(entry_price - initial_sl)
         effective_atr = float(atr) if (atr and atr > 0) else (risk * 0.85)
+        ctx = trade_context or {}
         self.state[symbol] = {
             "symbol": symbol,
+            "opened_contracts": int(contracts),
+            "entry_order_ids": [str(entry_order_id)] if entry_order_id else [],
+            "contract_value": ctx.get("contract_value"),
+            "pattern_key": ctx.get("pattern_key"),
+            "strategy": ctx.get("strategy") or ctx.get("strategy_name"),
+            "regime": ctx.get("regime"),
+            "confluence": ctx.get("confluence") or {},
+            "confluence_score": ctx.get("score"),
             "trade_id": trade_id or f"trade_{symbol}",
             "side": side.lower(),
             "entry_price": float(entry_price),
@@ -104,6 +122,8 @@ class TrailingStopManager:
         scale_in_price: float,
         new_sl_order_id: Optional[Any] = None,
         new_tp_order_id: Optional[Any] = None,
+        entry_order_id=None,
+        additional_risk=0.0,
     ) -> Dict[str, Any]:
         """
         Scale into an active winning trade by adding contracts and updating
@@ -124,6 +144,10 @@ class TrailingStopManager:
         else:
             avg_entry = scale_in_price
 
+        pos["opened_contracts"] = pos.get("opened_contracts", old_contracts) + int(additional_contracts)
+        if entry_order_id:
+            pos.setdefault("entry_order_ids", []).append(str(entry_order_id))
+        pos["dollar_risk_usd"] = float(pos.get("dollar_risk_usd") or 0) + float(additional_risk)
         pos["contracts"] = total_contracts
         pos["entry_price"] = round(avg_entry, 4)
         pos["scale_in_count"] = int(pos.get("scale_in_count", 0)) + 1
@@ -214,77 +238,60 @@ class TrailingStopManager:
         Detects order fills, Take Profit hits, and Stop Loss exits automatically.
         """
         positions_res = self.client.get_positions()
-        if not positions_res.get("success"):
+        if not positions_res.get("success") or not isinstance(positions_res.get("result"), list):
             return []
 
         active_positions = [p for p in positions_res.get("result", []) if int(p.get("size", 0)) != 0]
-        active_symbols = {p.get("product_symbol") for p in active_positions}
+        active_symbols = {p.get("product_symbol") or p.get("symbol") for p in active_positions}
+        if None in active_symbols:
+            return []
 
         # -----------------------------------------------------------------
         # STEP 1: DETECT CLOSED POSITIONS (Target Hit / Stop Loss Hit)
         # -----------------------------------------------------------------
         closed_symbols = [s for s in list(self.state.keys()) if s not in active_symbols]
         for sym in closed_symbols:
-            pos_state = self.state.pop(sym, None)
-            if not pos_state:
+            pos_state = self.state[sym]
+            try:
+                settled = reconcile_exit(self.client, sym, pos_state)
+            except Exception as exc:
+                logger.warning("Could not reconcile %s (%s)", sym, type(exc).__name__)
+                settled = None
+            if not settled:
+                if not pos_state.get("pending_exit"):
+                    pos_state["pending_exit"] = True
+                    logger.warning("Pending exit for %s. Awaiting matching fills and costs.", sym)
+                    self._save_state()
                 continue
 
-            # Query recent fills on Delta Exchange to confirm exit price & time
-            exit_price = None
-            try:
-                fills_res = self.client.get_fills(symbol=sym, page_size=20)
-                for f in fills_res.get("result", []):
-                    f_sym = str(f.get("product_symbol") or (f.get("product", {}) or {}).get("symbol") or "").upper()
-                    if f_sym and f_sym != sym:
-                        continue
-                    f_side = f.get("side", "").lower()
-                    if (pos_state["side"] == "buy" and f_side == "sell") or (pos_state["side"] == "sell" and f_side == "buy"):
-                        exit_price = float(f.get("price") or 0.0)
-                        break
-            except Exception as e:
-                logger.error(f"Error fetching exit fills for {sym}: {e}")
+            pos_state.update(settled)
+            entry_p, exit_price = settled["entry_price"], settled["exit_price"]
+            contracts = settled["contracts"]
+            contract_value = pos_state["contract_value"]
+            side, pnl = pos_state["side"], settled["net_pnl"]
+            is_tp = str(pos_state.get("tp_order_id")) == settled["exit_order_id"]
+            is_stop = str(pos_state.get("sl_order_id")) == settled["exit_order_id"]
+            margin_used = float(pos_state.get("required_margin_usd") or 0)
+            return_pct = pnl / margin_used * 100 if margin_used > 0 else 0.0
+            risk = pos_state.get("dollar_risk_usd") or pos_state["risk_per_unit"] * contracts * contract_value
+            r_achieved = round(pnl / risk, 2) if risk > 0 else 0
+            mfe_r = max(pos_state.get("highest_r_reached", 0), r_achieved)
+            mae_r = min(pos_state.get("lowest_r_reached", 0), r_achieved)
+            pos_state.update(mfe_r=mfe_r, mae_r=mae_r)
 
-            if not exit_price or exit_price <= 0:
-                exit_price = pos_state.get("current_sl") or pos_state.get("entry_price")
-
-            # Calculate realized PnL
-            entry_p = pos_state["entry_price"]
-            side = pos_state["side"]
-            contracts = pos_state.get("contracts", 1)
-
-            pinfo = self.client.get_product_info(sym)
-            contract_value = float(pinfo.get("contract_value", "1.0")) if pinfo else 1.0
-
-            if side == "buy":
-                pnl = (exit_price - entry_p) * contracts * contract_value
-                is_tp = exit_price >= (pos_state["current_tp"] * 0.998)
-            else:
-                pnl = (entry_p - exit_price) * contracts * contract_value
-                is_tp = exit_price <= (pos_state["current_tp"] * 1.002)
-
-            # Calculate return pct on margin used
-            leverage = 25 if "BTC" not in sym else 50
-            margin_used = (contracts * contract_value * entry_p) / leverage
-            return_pct = (pnl / margin_used * 100.0) if margin_used > 0 else 0.0
-
-            # Calculate R-multiple achieved
-            risk_unit = pos_state.get("risk_per_unit", entry_p * 0.01)
-            gain_per_unit = (exit_price - entry_p) if side == "buy" else (entry_p - exit_price)
-            r_achieved = round(gain_per_unit / risk_unit, 2) if risk_unit > 0 else 0.0
-
-            mfe_r = pos_state.get("highest_r_reached", max(r_achieved, 0.0))
-            mae_r = pos_state.get("lowest_r_reached", min(r_achieved, 0.0))
-
-            # Distinguish profitable trailing stop exits vs pure breakeven exits:
-            # Once price locked profit (r >= 0.20 or PnL >= $0.20), celebrate as green trailing exit!
-            is_profit_trailing = not is_tp and (r_achieved >= 0.20 or pnl >= 0.20)
-            is_be = not is_tp and not is_profit_trailing and (pos_state.get("stage", 0) >= 1) and (abs(pnl) < 0.20)
-            is_sl = not is_tp and not is_profit_trailing and not is_be
+            is_profit_trailing = is_stop and pnl > 0.01
+            is_be = is_stop and abs(pnl) <= 0.01
 
             # Record in persistent trade journal with MFE/MAE
             from src.journal import record_trade_exit, get_performance_summary
-            exit_reason = "TAKE_PROFIT" if is_tp else ("PROFIT_TRAILING" if is_profit_trailing else ("BREAKEVEN" if is_be else "STOP_LOSS"))
+            exit_reason = "EXCHANGE_CLOSE"
+            if is_tp:
+                exit_reason = "TAKE_PROFIT"
+            elif is_stop:
+                exit_reason = "PROFIT_TRAILING" if is_profit_trailing else "BREAKEVEN" if is_be else "STOP_LOSS"
             trade_id = pos_state.get("trade_id") or f"trade_{sym}"
+            if self.risk_manager is not None:
+                self.risk_manager.record_trade_outcome(pnl, trade_id=trade_id)
             record_trade_exit(
                 trade_id=trade_id,
                 exit_price=exit_price,
@@ -292,9 +299,11 @@ class TrailingStopManager:
                 exit_reason=exit_reason,
                 postmortem_notes=f"Exited at stage {pos_state.get('stage', 0)} ({r_achieved:+.2f}R | Return: {return_pct:+.1f}% | MFE: +{mfe_r}R | MAE: {mae_r}R)",
                 mfe_r=mfe_r,
-                mae_r=mae_r
+                mae_r=mae_r, settlement=settled
             )
 
+            self.state.pop(sym, None)
+            self._save_state()
             # Get fresh wallet metrics & updated stats
             wallet_metrics = self.get_wallet_metrics()
             stats = get_performance_summary().get("stats", {})
@@ -309,7 +318,7 @@ class TrailingStopManager:
                     contracts=contracts,
                     realized_pnl=pnl,
                     return_pct=return_pct,
-                    r_multiple=max(r_achieved, 2.0),
+                    r_multiple=r_achieved,
                     wallet=wallet_metrics,
                     stats=stats
                 )
@@ -337,7 +346,7 @@ class TrailingStopManager:
                     wallet=wallet_metrics,
                     stats=stats
                 )
-            else:
+            elif is_stop:
                 stage_label = "Initial Protective Stop Loss" if pos_state.get("stage", 0) == 0 else f"Trailing Stop (Stage {pos_state.get('stage')})"
                 self.telegram.notify_stop_loss_hit(
                     symbol=sym,
@@ -352,6 +361,9 @@ class TrailingStopManager:
                     stats=stats
                 )
 
+            else:
+                self.telegram.send_message(f"{sym} closed at {exit_price:.4f}. Net result ${pnl:+.2f}.")
+
             logger.info(f"Position closed for {sym}: {exit_reason} @ ${exit_price} (PnL: ${pnl:.2f})")
 
             # ---------------------------------------------------------
@@ -359,7 +371,7 @@ class TrailingStopManager:
             # ---------------------------------------------------------
             try:
                 from multiagent_team.adaptive_learning import AdaptiveLearningEngine
-                learner = AdaptiveLearningEngine()
+                learner = self.learner or AdaptiveLearningEngine()
                 reflection_res = learner.reflect_and_learn(
                     symbol=sym,
                     side=side,
@@ -376,26 +388,29 @@ class TrailingStopManager:
             except Exception as e:
                 logger.error(f"Error during adaptive learning reflection: {e}")
 
-            # Clean up any leftover open bracket orders for this symbol so nothing is orphaned
-            try:
-                self.client.cancel_all_orders(symbol=sym)
-                logger.info(f"Cleaned up any orphaned bracket orders for {sym}")
-            except Exception as e:
-                logger.warning(f"Error cancelling leftover orders for {sym}: {e}")
-
-            self._save_state()
+            # Only the known sibling bracket can belong to this closed trade.
+            for key in ("sl_order_id", "tp_order_id"):
+                order = str(pos_state.get(key))
+                if order.isdigit() and order != settled["exit_order_id"]:
+                    try:
+                        self.client.cancel_order(sym, int(order))
+                    except Exception as exc:
+                        logger.warning("Bracket cleanup failed for %s (%s)", sym, type(exc).__name__)
 
         if not active_positions:
             return []
 
         # Fetch open orders to match bracket SL/TP orders
         open_orders_res = self.client.get_open_orders()
-        open_orders = open_orders_res.get("result", []) if open_orders_res.get("success") else []
+        if not open_orders_res.get("success") or not isinstance(open_orders_res.get("result"), list):
+            logger.warning("Order list unavailable. Skipping bracket changes.")
+            return []
+        open_orders = open_orders_res["result"]
 
         updates_made = []
 
         for pos in active_positions:
-            symbol = pos.get("product_symbol", "")
+            symbol = pos.get("product_symbol") or pos.get("symbol", "")
             pid = pos.get("product_id")
             size = int(pos.get("size", 0))
             side = "buy" if size > 0 else "sell"
@@ -529,6 +544,10 @@ class TrailingStopManager:
                     except Exception as e_tp:
                         logger.warning(f"Failed to attach missing TP for {symbol}: {e_tp}")
 
+            if pos_state.get("entry_order_ids") and not pos_state.get("fill_notified"):
+                pos_state["entry_price"] = entry_price
+                pos_state["risk_per_unit"] = abs(entry_price - pos_state["initial_sl"])
+                pos_state.pop("pending_exit", None)
             # Sync partial fills or size adjustments
             if pos_state.get("contracts") != abs(size):
                 pos_state["contracts"] = abs(size)
@@ -539,16 +558,14 @@ class TrailingStopManager:
                 resolved_lev = int(pos_state.get("leverage") or 0)
                 if resolved_lev <= 0:
                     try:
-                        # pyrefly: ignore[unknown-name]
-                        raw_pos_lev = float(p.get("leverage") or 0)
+                        raw_pos_lev = float(pos.get("leverage") or 0)
                         if raw_pos_lev > 0:
                             resolved_lev = int(round(raw_pos_lev))
                     except (TypeError, ValueError):
                         pass
                 if resolved_lev <= 0:
                     try:
-                        # pyrefly: ignore[unknown-name]
-                        pos_margin = float(p.get("margin") or pos_state.get("required_margin_usd") or 0.0)
+                        pos_margin = float(pos.get("margin") or pos_state.get("required_margin_usd") or 0.0)
                         if pos_margin > 0 and entry_price > 0 and abs(size) > 0:
                             c_val = 0.001 if "BTC" in symbol else (0.01 if "ETH" in symbol or "PAXG" in symbol or "XAU" in symbol else 1.0)
                             if hasattr(self.client, "get_contract_value"):
@@ -609,167 +626,19 @@ class TrailingStopManager:
             is_volatile = self._is_market_highly_volatile(pos_state)
             vol_badge = " 🌪️ [VOLATILITY BUFFER ACTIVE]" if is_volatile else ""
 
-            # Progressive R-Multiple Ladder with Volatility Buffer Breathing Cushion:
-            # Initial target = 1:2 (2.0R)
-            # Stage 1 (+0.85R / +0.95R volatile): Normal -> BE (+0.05R) | Volatile -> -0.25R (1.20R retest cushion)
-            # Stage 2 (+1.70R): Lock +1.0R (+0.80R volatile) & Extend TP to 1:3 (+3.0R)
-            # Stage 3 (+2.70R): Lock +2.0R (+1.75R volatile) & Extend TP to 1:4 (+4.0R)
-            # Stage 4 (+3.70R): Lock +3.0R (+2.75R volatile) & Extend TP to 1:5 (+5.0R)
-            # Stage 5 (+4.70R+): Dynamic Runner Trailing (0.75R cushion if volatile, 0.55R normal)
-            m1_trigger = 0.95 if is_volatile else 0.85
-            m2_trigger = 1.70
-            m3_trigger = 2.70
-            m4_trigger = 3.70
-            m5_trigger = 4.70
-
-            # ---------------------------------------------------------
-            # Stage 1: Breakeven Shield / Volatility Breathing Cushion
-            # ---------------------------------------------------------
-            if current_r >= m1_trigger and current_stage < 1:
-                if is_volatile:
-                    sl_offset = -0.25 * risk_per_unit
-                else:
-                    # Cover round-trip taker fees (~0.10% notional) + small profit lock
-                    sl_offset = min(0.35 * risk_per_unit, max(0.15 * risk_per_unit, entry_price * 0.0014))
-                if side == "buy":
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price + sl_offset)
-                    if candidate_sl > current_sl:
-                        new_sl = candidate_sl
-                else:
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price - sl_offset)
-                    if candidate_sl < current_sl:
-                        new_sl = candidate_sl
-
-                if new_sl:
-                    new_stage = 1
-                    if is_volatile:
-                        stage_narrative = (
-                            f"🛡️ <b>[75% RISK SLASHED — VOLATILITY BREATHING CUSHION{vol_badge}]</b>\n"
-                            f"• Asset: <b>{symbol}</b> ({side.upper()})\n"
-                            f"• Profit: <b>+{current_r:.2f}R</b> (Mark: ${mark_price:,.2f})\n"
-                            f"• Stop Loss moved to <b>${new_sl:,.2f}</b> (-0.25R · 1.20R retest cushion)\n"
-                            f"• Extra volatility room protects against entry-retest wicks before 1:2!"
-                        )
-                    else:
-                        stage_narrative = (
-                            f"🛡️ <b>[FEE-SHIELDED BREAKEVEN ACTIVE — NET PROFIT LOCKED]</b>\n"
-                            f"• Asset: <b>{symbol}</b> ({side.upper()})\n"
-                            f"• Profit: <b>+{current_r:.2f}R</b> (Mark: ${mark_price:,.2f})\n"
-                            f"• Stop Loss moved to <b>${new_sl:,.2f}</b> (covers round-trip fees + net lock)\n"
-                            f"• Targeting initial 1:2 R:R — trade is now 100% risk-free!"
-                        )
-
-            # ---------------------------------------------------------
-            # Stage 2: Hit 1:2 Zone -> Lock +1.0R (+0.80R volatile) & Extend TP to 1:3
-            # ---------------------------------------------------------
-            elif current_r >= m2_trigger and current_stage < 2:
-                s2_lock = 0.80 if is_volatile else 1.00
-                if side == "buy":
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price + (s2_lock * risk_per_unit))
-                    candidate_tp = self.client.round_to_tick(symbol, entry_price + (3.00 * risk_per_unit))
-                    if candidate_sl > current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-                else:
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price - (s2_lock * risk_per_unit))
-                    candidate_tp = self.client.round_to_tick(symbol, entry_price - (3.00 * risk_per_unit))
-                    if candidate_sl < current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-
-                if new_sl:
-                    new_stage = 2
+            stage, lock, target = trailing_levels(current_r, current_stage, entry_price, risk_per_unit, is_volatile)
+            if lock is not None:
+                sign = 1 if side == "buy" else -1
+                candidate = self.client.round_to_tick(symbol, entry_price + sign * lock * risk_per_unit)
+                if sign * (candidate - current_sl) > 0 and sign * (mark_price - candidate) > 0:
+                    new_sl, new_stage = candidate, stage
+                    if target is not None:
+                        price = self.client.round_to_tick(symbol, entry_price + sign * target * risk_per_unit)
+                        if sign * (price - (pos_state.get("current_tp") or entry_price)) > 0:
+                            new_tp = price
                     stage_narrative = (
-                        f"🔒 <b>[1:2 ACHIEVED → LOCKED +{s2_lock:.2f}R & TARGETING 1:3{vol_badge}]</b>\n"
-                        f"• Asset: <b>{symbol}</b> ({side.upper()})\n"
-                        f"• Profit: <b>+{current_r:.2f}R</b> (Mark: ${mark_price:,.2f})\n"
-                        f"• Stop Loss secured at <b>${new_sl:,.2f}</b> (+{s2_lock:.2f}R guaranteed)\n"
-                        f"• Take Profit extended to <b>${new_tp:,.2f}</b> (1:3 R:R)!"
-                    )
-
-            # ---------------------------------------------------------
-            # Stage 3: Hit 1:3 Zone -> Lock +2.0R (+1.75R volatile) & Extend TP to 1:4
-            # ---------------------------------------------------------
-            elif current_r >= m3_trigger and current_stage < 3:
-                s3_lock = 1.75 if is_volatile else 2.00
-                if side == "buy":
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price + (s3_lock * risk_per_unit))
-                    candidate_tp = self.client.round_to_tick(symbol, entry_price + (4.00 * risk_per_unit))
-                    if candidate_sl > current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-                else:
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price - (s3_lock * risk_per_unit))
-                    candidate_tp = self.client.round_to_tick(symbol, entry_price - (4.00 * risk_per_unit))
-                    if candidate_sl < current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-
-                if new_sl:
-                    new_stage = 3
-                    stage_narrative = (
-                        f"💰 <b>[1:3 ACHIEVED → LOCKED +{s3_lock:.2f}R & TARGETING 1:4{vol_badge}]</b>\n"
-                        f"• Asset: <b>{symbol}</b> ({side.upper()})\n"
-                        f"• Profit: <b>+{current_r:.2f}R</b> (Mark: ${mark_price:,.2f})\n"
-                        f"• Stop Loss moved to <b>${new_sl:,.2f}</b> (+{s3_lock:.2f}R banked)\n"
-                        f"• Take Profit extended to <b>${new_tp:,.2f}</b> (1:4 R:R)!"
-                    )
-
-            # ---------------------------------------------------------
-            # Stage 4: Hit 1:4 Zone -> Lock +3.0R (+2.75R volatile) & Extend TP to 1:5
-            # ---------------------------------------------------------
-            elif current_r >= m4_trigger and current_stage < 4:
-                s4_lock = 2.75 if is_volatile else 3.00
-                if side == "buy":
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price + (s4_lock * risk_per_unit))
-                    candidate_tp = self.client.round_to_tick(symbol, entry_price + (5.00 * risk_per_unit))
-                    if candidate_sl > current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-                else:
-                    candidate_sl = self.client.round_to_tick(symbol, entry_price - (s4_lock * risk_per_unit))
-                    candidate_tp = self.client.round_to_tick(symbol, entry_price - (5.00 * risk_per_unit))
-                    if candidate_sl < current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-
-                if new_sl:
-                    new_stage = 4
-                    stage_narrative = (
-                        f"🚀 <b>[1:4 ACHIEVED → LOCKED +{s4_lock:.2f}R & TARGETING 1:5{vol_badge}]</b>\n"
-                        f"• Asset: <b>{symbol}</b> ({side.upper()})\n"
-                        f"• Profit: <b>+{current_r:.2f}R</b> (Mark: ${mark_price:,.2f})\n"
-                        f"• Stop Loss moved to <b>${new_sl:,.2f}</b> (+{s4_lock:.2f}R banked)\n"
-                        f"• Take Profit extended to <b>${new_tp:,.2f}</b> (1:5 R:R)!"
-                    )
-
-            # ---------------------------------------------------------
-            # Stage 5: Beyond 1:5 Zone -> Lock +4.0R+ & Trail Runner
-            # ---------------------------------------------------------
-            elif current_r >= m5_trigger:
-                runner_cushion = (0.75 * risk_per_unit) if is_volatile else (0.55 * risk_per_unit)
-                s5_floor = 3.75 if is_volatile else 4.00
-                if side == "buy":
-                    candidate_sl = self.client.round_to_tick(symbol, max(entry_price + (s5_floor * risk_per_unit), mark_price - runner_cushion))
-                    candidate_tp = self.client.round_to_tick(symbol, mark_price + (1.00 * risk_per_unit))
-                    if candidate_sl > current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-                else:
-                    candidate_sl = self.client.round_to_tick(symbol, min(entry_price - (s5_floor * risk_per_unit), mark_price + runner_cushion))
-                    candidate_tp = self.client.round_to_tick(symbol, mark_price - (1.00 * risk_per_unit))
-                    if candidate_sl < current_sl:
-                        new_sl = candidate_sl
-                        new_tp = candidate_tp
-
-                if new_sl:
-                    new_stage = 5
-                    stage_narrative = (
-                        f"🏆 <b>[1:5+ RUNNER TRAILING — MAXIMIZING PROFIT{vol_badge}]</b>\n"
-                        f"• Asset: <b>{symbol}</b> ({side.upper()})\n"
-                        f"• Profit: <b>+{current_r:.2f}R</b> (Mark: ${mark_price:,.2f})\n"
-                        f"• Trailing Stop updated to <b>${new_sl:,.2f}</b>\n"
-                        f"• Take Profit extended to <b>${new_tp:,.2f}</b> to ride trend expansion!"
+                        f"Trailing stage {stage}{vol_badge} | {symbol} {side.upper()} "
+                        f"at {current_r:+.2f}R | Stop {new_sl}"
                     )
 
             # Apply order modification on Delta Exchange if SL updated

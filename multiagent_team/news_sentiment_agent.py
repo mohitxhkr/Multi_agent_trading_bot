@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import urllib.request
+from email.utils import parsedate_to_datetime
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pydantic import BaseModel, Field
@@ -184,6 +185,7 @@ class NewsSentimentAgent:
 
     def __init__(self, timeout: int = 8):
         self.timeout = timeout
+        self._feed_retry_at = {}
         os.makedirs(STATE_DIR, exist_ok=True)
         self.posted_news_cache: Set[str] = self._load_posted_news_cache()
         self.cached_report: Optional[MarketSentimentReport] = self._load_cached_report()
@@ -253,7 +255,9 @@ class NewsSentimentAgent:
             return {"value": 50, "classification": "Neutral"}
 
     def fetch_rss_feed(self, source_name: str, url: str) -> List[Dict[str, str]]:
-        """Fetch and parse an RSS feed with fail-safe error handling."""
+        """Delay a rate-limited source without blocking other feeds."""
+        if self._feed_retry_at.get(url, 0) > time.time():
+            return []
         articles = []
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
@@ -284,6 +288,13 @@ class NewsSentimentAgent:
                             "summary": clean_desc[:250] if clean_desc else title
                         })
         except Exception as e:
+            if getattr(e, "code", None) == 429:
+                retry = (getattr(e, "headers", None) or {}).get("Retry-After", "")
+                try:
+                    delay = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+                except (AttributeError, ValueError, TypeError, OverflowError):
+                    delay = 900
+                self._feed_retry_at[url] = time.time() + max(60, delay)
             logger.warning(f"NewsSentimentAgent: Failed to fetch feed '{source_name}': {e}")
         return articles
 
@@ -362,10 +373,15 @@ class NewsSentimentAgent:
         else:
             sentiment_label = "NEUTRAL"
 
+        def mentions(phrase):
+            if phrase.isalpha():
+                return phrase in clean_words
+            return re.search(r"\b" + re.escape(phrase) + r"\b", combined_text) is not None
+
         # 3. Catalyst Classification
-        if any(w in combined_text for w in ["sec", "cftc", "lawsuit", "subpoena", "court", "ruling", "regulation", "bill", "ban"]):
+        if any(mentions(w) for w in ["sec", "cftc", "lawsuit", "subpoena", "court", "ruling", "regulation", "bill", "ban", "banned", "bans"]):
             catalyst_cat = "REGULATORY"
-        elif any(w in combined_text for w in ["fed", "powell", "fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "inflation", "rate cut", "rate hike", "interest rate", "rate decision", "jobs report", "unemployment", "macro", "treasury", "yield"]):
+        elif any(mentions(w) for w in ["fed", "powell", "fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "inflation", "rate cut", "rate hike", "interest rate", "rate decision", "jobs report", "unemployment", "macro", "treasury", "yield"]):
             catalyst_cat = "MACRO_FED"
         elif any(w in combined_text for w in ["hack", "exploit", "stolen", "drain", "insolvent", "fraud", "bankruptcy", "scam"]):
             catalyst_cat = "SECURITY_EXPLOIT"
@@ -378,7 +394,7 @@ class NewsSentimentAgent:
 
         # 4. Market Impact Rating
         is_tier1_macro = catalyst_cat == "MACRO_FED" and any(
-            m in combined_text for m in ["fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "fed rate", "rate cut", "rate hike", "rate decision", "interest rate", "powell", "jobs report"]
+            mentions(m) for m in ["fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "fed rate", "rate cut", "rate hike", "rate decision", "interest rate", "powell", "jobs report"]
         )
         is_upcoming_macro = is_tier1_macro and any(
             u in combined_text for u in ["tomorrow", "today", "ahead of", "await", "upcoming", "will decide", "preview", "expected", "this week", "braces for", "watch", "focus", "countdown", "before"]
@@ -398,7 +414,7 @@ class NewsSentimentAgent:
         is_noise = any(np in combined_text for np in CLICKBAIT_NOISE_PHRASES)
         is_critical = False
         if not is_noise and impact == "HIGH":
-            has_phrase = any(cp in combined_text for cp in CRITICAL_MARKET_MOVER_PHRASES)
+            has_phrase = any(mentions(cp) for cp in CRITICAL_MARKET_MOVER_PHRASES)
             has_etf_catalyst = "etf" in combined_text and any(w in combined_text for w in ["approv", "reject", "inflow", "filing"])
             has_security_breach = any(w in combined_text for w in ["hack", "exploit", "stolen", "drained", "insolvent", "bankruptcy"])
 

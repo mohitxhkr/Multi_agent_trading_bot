@@ -180,6 +180,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             response_data = {
                 "bot": "Delta Exchange Multi-Agent 24/7 Trading Bot",
                 "version": "2.0.0-institutional",
+                "revision": os.getenv("RENDER_GIT_COMMIT", "")[:12] or None,
                 "architecture": "6-Layer 11-Agent System",
                 "status": scanner_status["status"],
                 "cycles_completed": scanner_status["cycle_count"],

@@ -43,7 +43,7 @@ def test_configured_floor_and_tick_alignment():
         assert StrategyAgent(adaptive_learner=Mock()).target_rr_ratio == 2.2
     orch = MultiAgentTradingOrchestrator.__new__(MultiAgentTradingOrchestrator)
     orch.client = Mock()
-    orch.client.get_product_info.return_value = {"tick_size": "0.1"}
+    orch.client.get_market_product_info.return_value = {"tick_size": "0.1"}
     orch.time_machine = Mock()
     orch.risk_manager = Mock(min_reward_to_risk=2.2)
     setup = dict(symbol="BTCUSD", side="sell", entry_price=100,
@@ -189,7 +189,10 @@ def test_profitable_control_reaches_risk_gate_with_22_floor():
                      take_profit_price=100.88, spread_pct=0.01, planned_rr_ratio=2.2)
     machine = TimeMachineAgent()
     with patch.object(machine, "_matches_historical_strategy", side_effect=lambda **kw: kw["i"] % 5 == 0):
-        history = machine.simulate_setup(candidate, candles_15m=bars)
+        # The final timeout crosses one settlement. Supply a known rate for the control.
+        rates = {ts: 0.01 for ts in bars["t"] if ts % 28800 == 0}
+        history = machine.simulate_setup(candidate, candles_15m=bars, funding_rates=rates)
+        assert history["funding_events"] == 1 and history["missing_funding"] == 0
     assert history["passed"] and history["oos_valid"] and history["oos_expected_value_r"] > 0
     candidate["time_machine"] = history
     candidate["exposure_posture"] = {"risk_multiplier": 0.5, "exposure_ceiling_pct": 25,
@@ -206,5 +209,11 @@ def test_profitable_control_reaches_risk_gate_with_22_floor():
         approval = gate.evaluate_candidate(candidate)
     assert approval["gate_decision"] == "APPROVED"
     assert 0 < approval["dollar_risk_usd"] <= 5
+    assert approval["risk_cost_rate"] == history["risk_cost_rate"]
+    assert approval["initial_risk_usd"] == pytest.approx(
+        approval["contracts"] * 0.1 * (0.4 + 100 * history["risk_cost_rate"]))
+    history["paper_only"] = True
+    assert gate.evaluate_candidate(candidate)["gate_decision"] == "REJECTED"
+    history.pop("paper_only")
     candidate["exposure_posture"]["max_allowed_positions"] = 0
     assert gate.evaluate_candidate(candidate)["gate_decision"] == "REJECTED"

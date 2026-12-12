@@ -12,7 +12,7 @@ import hashlib
 import json
 import logging
 import math
-from src.trade_policy import ROUND_TRIP_COST
+from src.trade_policy import reserved_cost
 import os
 from src.config import system_config
 from src.risk_manager import RiskManager
@@ -154,7 +154,7 @@ class DeterministicSafetyController:
         stop_dist = abs(entry_price - stop_loss)
         contract_val = float(trade_setup.get("contract_value") or 0)
         lot_size = int(trade_setup.get("lot_size", 1))
-        dollar_risk = contracts * (stop_dist + entry_price * ROUND_TRIP_COST) * contract_val
+        dollar_risk = contracts * (stop_dist + entry_price * reserved_cost(trade_setup)) * contract_val
         max_allowed_dollar_risk = min(
             system_config.max_dollar_risk_per_trade, self.risk_manager.max_dollar_risk_per_trade,
             account_equity * min(system_config.max_risk_per_trade_pct, self.risk_manager.max_risk_per_trade_pct),

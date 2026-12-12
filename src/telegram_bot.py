@@ -6,6 +6,7 @@ Provides trailing stop alerts, position monitoring, and command handling (/statu
 
 from typing import Dict, Any, Optional, Tuple, List
 import os
+import math
 import sys
 import time
 import threading
@@ -567,8 +568,14 @@ class TelegramConfirmationBot:
         box_line = f"📦 <b>Box Theory:</b> <i>{box_detail}</i>\n" if box_detail else ""
         fp_detail = (confluence or {}).get("footprint_detail", "")
         fp_line = f"👣 <b>Footprint:</b> <i>{fp_detail}</i>\n" if fp_detail else ""
+        venue_line = ""
+        if trade_spec.get("market_signal"):
+            reference = float(trade_spec["market_signal"]["entry_price"])
+            venue_line = (f"🧪 <b>TESTNET ORDER</b> · Live signal at {fmt_p(reference)}\n"
+                          "The entry, stop and target below are testnet prices.\n")
         proposal_text = (
             f"{title}\n"
+            f"{venue_line}"
             f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u> ({score_badge})</b>{boost_tag}\n"
             f"💎 <b>PROFILE:</b> <b>{rr_badge}</b> <i>({rr_desc})</i>\n"
             f"{boost_line}"
@@ -608,6 +615,9 @@ class TelegramConfirmationBot:
         Strictly omits private account details (balance, margin, contracts, leverage,
         dollar risk, active position/scale-in info) and provides NO execution authority.
         """
+        if trade_spec.get("market_signal"):
+            signal = trade_spec["market_signal"]
+            trade_spec = {**trade_spec, **signal, "reward_to_risk_ratio": signal["planned_rr_ratio"]}
         symbol = trade_spec.get("symbol", "N/A")
         side = str(trade_spec.get("side", "")).upper()
         emoji_dir = "🟢 LONG" if side == "BUY" else "🔴 SHORT"
@@ -829,7 +839,7 @@ class TelegramConfirmationBot:
             # 4. Mandatory Revalidation with Fresh Live Market Data
             if client:
                 try:
-                    t_res = client.get_ticker(symbol)
+                    t_res = client.get_ticker(symbol, use_execution_venue=True)
                     if not t_res or not t_res.get("success"):
                         self.answer_callback(cb_id, "❌ Execution rejected: Live market ticker unavailable.")
                         self._record_approval_audit(trade_id, user_info, "REJECTED_STALE_TICKER", "Live ticker refresh failed", trade_spec)
@@ -844,7 +854,7 @@ class TelegramConfirmationBot:
                         return False
 
                     cur_mark = float(t_res.get("result", {}).get("mark_price") or 0.0)
-                    if cur_mark <= 0:
+                    if not math.isfinite(cur_mark) or cur_mark <= 0:
                         self.answer_callback(cb_id, "❌ Execution rejected: Invalid mark price from exchange.")
                         self._record_approval_audit(trade_id, user_info, "REJECTED_INVALID_MARK", "Zero mark price", trade_spec)
                         result_holder["confirmed"] = False
@@ -949,6 +959,7 @@ class TelegramConfirmationBot:
         }
 
         # Send directional candlestick projection chart (auto-generate if caller didn't attach one)
+        signal = trade_spec.get("market_signal") or trade_spec
         chart_path = trade_spec.get("chart_path")
         if not chart_path or not os.path.exists(str(chart_path)):
             try:
@@ -983,9 +994,9 @@ class TelegramConfirmationBot:
                     if c_dict:
                         side_str = str(trade_spec.get("side", "")).upper()
                         is_buy = side_str in ("BUY", "LONG")
-                        sl_p = float(trade_spec.get("stop_loss_price") or 0.0)
-                        tp_p = float(trade_spec.get("take_profit_price") or 0.0)
-                        cur_p = float(trade_spec.get("entry_price") or c_dict["c"][-1])
+                        sl_p = float(signal.get("stop_loss_price") or 0.0)
+                        tp_p = float(signal.get("take_profit_price") or 0.0)
+                        cur_p = float(signal.get("entry_price") or c_dict["c"][-1])
                         chart_kl = {
                             "breakout_level": cur_p if is_buy else tp_p,
                             "breakdown_level": sl_p if is_buy else cur_p,
@@ -996,7 +1007,7 @@ class TelegramConfirmationBot:
                                 "entry": cur_p,
                                 "sl": sl_p,
                                 "tp": tp_p,
-                                "rr": float(trade_spec.get("planned_rr_ratio") or 2.0),
+                                "rr": float(signal.get("planned_rr_ratio") or 2.0),
                             },
                             "bullish_breakout_plan": {
                                 "take_profit_price": tp_p if is_buy else 0.0,
@@ -1020,11 +1031,11 @@ class TelegramConfirmationBot:
             try:
                 sym_c = str(trade_spec.get("symbol", "")).upper()
                 side_c = str(trade_spec.get("side", "")).upper()
-                entry_c = float(trade_spec.get("entry_price") or 0.0)
-                sl_c = float(trade_spec.get("stop_loss_price") or 0.0)
-                tp_c = float(trade_spec.get("take_profit_price") or 0.0)
+                entry_c = float(signal.get("entry_price") or 0.0)
+                sl_c = float(signal.get("stop_loss_price") or 0.0)
+                tp_c = float(signal.get("take_profit_price") or 0.0)
                 chart_cap = (
-                    f"📊 <b>{sym_c} {side_c} Position Projection (15m)</b>\n"
+                    f"📊 <b>{sym_c} {side_c} Market Signal (15m)</b>\n"
                     f"Entry: <code>${entry_c:,.2f}</code> | SL: <code>${sl_c:,.2f}</code> | TP: <code>${tp_c:,.2f}</code>"
                 )
                 self.send_photo(chart_path, caption=chart_cap, chat_id=target_chat)

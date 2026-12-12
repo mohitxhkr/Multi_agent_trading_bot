@@ -70,7 +70,7 @@ flowchart TD
 
     subgraph L2["Layer 2: Alpha Strategy & Probability"]
         A4["Agent 4: Strategy Generator<br/>• SMC BSL/SSL sweeps & MSS close<br/>• 50% FVG CE retests & wick reject<br/>• Order flow (VP, CVD, OBI)<br/>• Planned R:R ≥ 2.20:1"]
-        A5["Agent 5: Time Machine Engine<br/>• Exact multi-TF strategy replay<br/>• 70/30 in/out-of-sample split<br/>• Wilson 95% CI (Lower ≥ 45%)<br/>• Zero synthetic data mandate"]
+        A5["Agent 5: Time Machine Engine<br/>• Regime and side matching<br/>• Three chronological holdouts<br/>• Cost-adjusted net EV<br/>• Block bootstrap interval"]
         A3 --> A4 --> A5
     end
 
@@ -186,18 +186,11 @@ flowchart TD
 
 ### 5️⃣ Agent 5: Time Machine Probability Engine
 * **Module:** [`multiagent_team/time_machine_agent.py`](multiagent_team/time_machine_agent.py)
-* **Core Task:** Simulates candidate trade setups through exact historical replay across market history to ensure statistically significant positive expectancy.
-* **Inputs:** Candidate setup parameters, historical multi-timeframe candle data (1H context + 15M/5M execution), rolling VWAP, and zero-lookahead indicator series.
-* **Processing Logic:**
-  * **Exact Strategy Replay:** Accurately reproduces Agent 4's multi-timeframe conditions (1H EMA trend bias, 15M structural sweeps, and 5M entry triggers) rather than generic heuristic filters.
-  * **Zero Synthetic Stats Mandate:** If candles < 60, returns `INSUFFICIENT_DATA`. If historical matches < 8, returns `INSUFFICIENT_SAMPLE`. Never fabricates hypothetical wins, backtest numbers, or synthetic fills.
-  * **Intrabar Simulation Standard:** Employs conservative same-bar pathing: if a single bar touches both Stop-Loss and Take-Profit, the loss is registered first.
-  * **Dynamic Breakeven & Timeout:** Automatically simulates trailing stops to breakeven (+1.0R threshold) and enforces a 48-bar timeout exit on stagnant trades.
-  * **Walk-Forward Separation:** Chronological 70% in-sample training / 30% out-of-sample forward verification to ensure out-of-sample regime resilience.
-  * **Institutional Net Friction:** Deducts Delta maker/taker exchange fees (0.10%), adverse slippage (0.06%), and rolling funding rates from every trade.
-  * **Wilson 95% Confidence Interval:** Requires Wilson lower confidence bound $\ge 45\%$ to guard against small-sample variance.
-  * **Statistical Approval Gates:** Overall Win Rate $\ge 65\%$, Friction Expected Value (EV) $\ge +0.30\text{R}$, Profit Factor $\ge 1.50\text{x}$, and positive OOS EV.
-* **Output:** Statistical approval or veto with empirical validation metrics.
+The [Time Machine](multiagent_team/time_machine_agent.py) compares each candidate with historical candle patterns for the same asset, side, strategy family and directional regime. It screens for positive expectancy after modeled costs. Historical news, order books and the complete live confluence score are unavailable.
+
+* Production uses 90 days and can retry at 180 days for an insufficient sample. A negative primary mean blocks approval on extension.
+* The default gates require 30 decisive trades, at least +0.10R net EV, profit factor of at least 1.15 and a positive lower bound on the 95% block bootstrap interval. Win rate, loss streak, recent performance and three chronological holdouts are checked separately.
+* [Replay methodology and paper window comparison](docs/agents/TIME_MACHINE_REPLAY.md) covers funding, fill assumptions, confidence checks and offline inputs.
 
 ### 6️⃣ Agent 6: Pre-Trade Risk Gatekeeper
 * **Module:** [`multiagent_team/risk_gatekeeper.py`](multiagent_team/risk_gatekeeper.py)

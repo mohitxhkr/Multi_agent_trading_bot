@@ -20,7 +20,7 @@ import logging
 import random
 import bisect
 from copy import copy
-from src.trade_policy import MIN_NET_EV, MIN_PROFIT_FACTOR, ROUND_TRIP_COST, trailing_levels
+from src.trade_policy import MIN_NET_EV, MIN_PROFIT_FACTOR, execution_costs, trailing_levels
 
 from src.delta_client import DeltaExchangeClient
 from src.technical_analysis import (
@@ -45,6 +45,40 @@ logger = logging.getLogger("time-machine-agent")
 # STATISTICAL UTILITIES
 # =============================================================================
 
+# Research windows only. The production 90-day window is set independently.
+PAPER_WINDOWS = {
+    "BTCUSD": (30, 90, 180), "ETHUSD": (30, 90, 180),
+    "SOLUSD": (30, 60, 120), "PAXGUSD": (60, 120, 180),
+}
+
+
+def replay_regime(closes, i):
+    """Signed 14-bar efficiency using only closes through the signal."""
+    move = closes[i] - closes[i - 14]
+    path = sum(abs(closes[j] - closes[j - 1]) for j in range(i - 13, i + 1))
+    if not path or abs(move) < 0.20 * path:
+        return "RANGE"
+    return "UP" if move > 0 else "DOWN"
+
+
+def funding_cost(rates, interval, entered, last_open, opens, entry_index, sign):
+    """Charge positions already open at settlement, before intrabar fills.
+
+    Rates are percentage points. Approximate settlement notional with the
+    candle open. An exit at the prior candle close precedes the next event.
+    """
+    cost = missing = events = 0
+    for ts in range(entered - entered % interval + interval, last_open + 1, interval):
+        events += 1
+        rate = rates.get(ts)
+        if rate is None:
+            missing += 1
+            continue
+        price = opens[entry_index + (ts - entered) // 900]
+        cost += sign * rate / 100 * price / opens[entry_index]
+    return cost, events, missing
+
+
 def calculate_wilson_lower_bound(wins: int, n: int, confidence: float = 0.95) -> float:
     """
     Calculate the lower bound of the Wilson Score Confidence Interval.
@@ -65,7 +99,8 @@ def bootstrap_mean_confidence_interval(
     values: List[float],
     n_resamples: int = 1000,
     confidence_level: float = 0.95,
-    seed: int = 42
+    seed: int = 42,
+    block_size: int = 1
 ) -> Tuple[float, float]:
     """
     Compute empirical non-parametric bootstrap confidence interval for net expectancy.
@@ -80,16 +115,24 @@ def bootstrap_mean_confidence_interval(
     n = len(values)
     means: List[float] = []
 
+    # Circular blocks retain some local dependence between adjacent trades.
+    block = max(1, min(n, block_size))
+    whole, tail = divmod(n, block)
+    doubled = values + values
+    sums = [sum(doubled[i:i + block]) for i in range(n)]
     for _ in range(n_resamples):
-        sample = [values[rng.randint(0, n - 1)] for _ in range(n)]
-        means.append(sum(sample) / n)
+        total = sum(rng.choice(sums) for _ in range(whole))
+        if tail:
+            start = rng.randrange(n)
+            total += sum(doubled[start:start + tail])
+        means.append(total / n)
 
     means.sort()
     lower_idx = int(((1.0 - confidence_level) / 2.0) * n_resamples)
     upper_idx = int((1.0 - (1.0 - confidence_level) / 2.0) * n_resamples)
     upper_idx = min(upper_idx, n_resamples - 1)
 
-    return round(means[lower_idx], 2), round(means[upper_idx], 2)
+    return means[lower_idx], means[upper_idx]
 
 
 # =============================================================================
@@ -303,46 +346,66 @@ class TimeMachineAgent:
         self.client = client
         self._explicit_min_win_rate = min_win_rate_pct is not None
         self.min_win_rate_pct = float(min_win_rate_pct) if min_win_rate_pct is not None else 38.0
-        self.min_expected_value_r = min_expected_value_r
+        self.min_expected_value_r = max(MIN_NET_EV, min_expected_value_r)
         self.lookback_days = max(90, min(180, int(lookback_days or 90)))
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
         self._history_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.max_simulation_bars = max_simulation_bars
-        default_min_samples = int(os.getenv("TIME_MACHINE_MIN_SAMPLES", "20"))
+        default_min_samples = int(os.getenv("TIME_MACHINE_MIN_SAMPLES", "30"))
         self.min_sample_size = min_sample_size if min_sample_size is not None else default_min_samples
         default_min_oos = int(os.getenv("TIME_MACHINE_MIN_OOS_SAMPLES", "5"))
         self.min_oos_sample_size = min_oos_sample_size if min_oos_sample_size is not None else default_min_oos
 
-        self.min_oos_sample_size = max(1, self.min_oos_sample_size)
-        self.funding_per_8h_pct = 0.0001
-        self.base_friction_pct = ROUND_TRIP_COST
+        self.min_oos_sample_size = max(5, self.min_oos_sample_size)
+        self._funding_cache = {}
 
-    def get_contract_specs(self, symbol: str) -> Dict[str, Any]:
-        """
-        Get contract specifications for Delta Exchange assets.
-        Supports inverse contracts (BTCUSD) and linear contracts (ETHUSD, ALTs).
-        """
-        sym = symbol.upper()
-        if "BTC" in sym:
-            return {
-                "symbol": sym,
-                "contract_type": "inverse",
-                "contract_value": 1.0,  # $1 USD per contract
-                "lot_size": 1,
-                "slippage_pct": 0.0003,
-                "maker_fee": 0.0002,
-                "taker_fee": 0.0005
-            }
-        else:
-            return {
-                "symbol": sym,
-                "contract_type": "linear",
-                "contract_value": 0.001 if "ETH" in sym else 1.0,
-                "lot_size": 1,
-                "slippage_pct": 0.0005,
-                "maker_fee": 0.0002,
-                "taker_fee": 0.0005
-            }
+    def _funding_rates(self, symbol, start, end, interval):
+        # Cache only complete settlement ranges. Refresh at the next settlement.
+        first = (start // interval + 1) * interval
+        last = end // interval * interval
+        if last < first:
+            return {}
+        key = (symbol, interval)
+        cached = self._funding_cache.get(key, {})
+        if first in cached and last in cached:
+            return cached
+        rates = self.client.get_funding_history(symbol, first, last + 1)
+        if all(ts in rates for ts in range(first, last + 1, interval)):
+            self._funding_cache[key] = rates
+        return rates
+
+    def paper_windows(self, setup, candles_15m, candles_1h, **inputs):
+        """Evaluate fixed research windows on data available at the decision."""
+        windows = PAPER_WINDOWS[setup["symbol"]]
+        asof = int(setup["ts"])
+        if asof % 900:
+            raise ValueError("Expected a closed 15-minute decision boundary")
+
+        def slice_bars(data, step, days):
+            t = data["t"]
+            left = bisect.bisect_left(t, asof - asof % step - days * 86400)
+            right = bisect.bisect_right(t, asof - step)
+            if right - left != days * 86400 // step:
+                raise ValueError(f"Incomplete {days}-day history for {step}s candles")
+            return {k: data[k][left:right] for k in "tohlcv"}
+
+        if (inputs.get("product") or {}).get("symbol", setup["symbol"]) != setup["symbol"]:
+            raise ValueError("Archived product does not match the decision")
+        if inputs.get("funding_rates") is None:
+            raise ValueError("Paper comparisons require archived funding rates")
+        research = copy(self)
+        research.client = None
+        reports = {}
+        for days in sorted(set(windows) | {90}):
+            research.lookback_days = days
+            research.lookback_candles = days * 96
+            report = research.simulate_setup(
+                setup, slice_bars(candles_15m, 900, days), slice_bars(candles_1h, 3600, days),
+                _allow_lookback_extension=False, _recent_days=windows[0], **inputs)
+            report.update(paper_only=True, would_pass=report["passed"], passed=False)
+            reports[days] = report
+        return {"paper_only": True, "passed": False, "windows": windows, "reports": reports,
+                "would_pass": all(reports[d]["would_pass"] for d in windows)}
 
     def _matches_historical_strategy(
         self,
@@ -595,10 +658,11 @@ class TimeMachineAgent:
         now = int(time.time())
         cached = self._history_cache.get(cache_key)
         step = int(resolution) * 60
-        if cached and now // step == cached[0] // step and len(cached[1].get("c", [])) >= 60:
+        cache_period = max(step, 900)  # only fully closed quarter-hours enter replay
+        if cached and now // cache_period == cached[0] // cache_period and len(cached[1].get("c", [])) >= 60:
             return cached[1]
 
-        chunk_days = 20 if str(resolution) == "15" else 80
+        chunk_days = max(1, 1920 * step // 86400)
         end_t = now - now % step - 1
         start_t = end_t + 1 - total_days * 86400
         by_ts: Dict[int, Tuple[float, float, float, float, float]] = {}
@@ -659,7 +723,8 @@ class TimeMachineAgent:
         candles_1h: Optional[Dict[str, Any]] = None,
         candles_5m: Optional[Dict[str, Any]] = None,
         candles_1m: Optional[Dict[str, Any]] = None,
-        _allow_lookback_extension: bool = True
+        _allow_lookback_extension: bool = True, *,
+        product=None, funding_rates=None, _recent_days=30
     ) -> Dict[str, Any]:
         """
         Run multi-timeframe walk-forward simulation with realistic intrabar event ordering,
@@ -730,7 +795,6 @@ class TimeMachineAgent:
         tp_dist_pct = abs(tp - entry) / entry
         planned_rr = tp_dist_pct / sl_dist_pct if sl_dist_pct > 0 else 2.0
 
-        minute_ok, _, minutes = validate_candle_data(candles_1m, 15, interval=60)
         five_ok, _, five = validate_candle_data(candles_5m, 2, interval=300)
 
         # Ingest / fetch 90-180 days of historical candles if absent or shorter than lookback_candles
@@ -748,6 +812,8 @@ class TimeMachineAgent:
             candles_15m = closed_candles(candles_15m, 900, time.time())
         # Validate 15m candle series
         is_valid, err_msg, clean_15m = validate_candle_data(candles_15m, min_bars=60)
+        if is_valid and self.client and len(clean_15m["c"]) > self.lookback_candles:
+            clean_15m = {k: v[-self.lookback_candles:] for k, v in clean_15m.items()}
         if is_valid and self.client and len(clean_15m["c"]) < self.lookback_candles:
             is_valid, err_msg = False, "Incomplete historical lookback."
         if not is_valid:
@@ -775,6 +841,36 @@ class TimeMachineAgent:
         volumes = clean_15m["v"]
         timestamps = clean_15m.get("t", [])
         total_bars = len(closes)
+
+        supplied_rates = funding_rates
+        live = self.client is not None
+        try:
+            if live:
+                product = self.client.get_market_product_info(symbol)
+                if not isinstance(product, dict) or product.get("taker_commission_rate") is None or not (
+                        product.get("product_specs") or {}).get("rate_exchange_interval"):
+                    raise ValueError("Incomplete product fee or funding metadata")
+            costs = execution_costs(symbol, setup.get("spread_pct"), product)
+            if live and (not timestamps or timestamps[0] % 900):
+                raise ValueError("Missing settlement timestamps")
+            if live and funding_rates is None:
+                funding_rates = self._funding_rates(symbol, timestamps[0], timestamps[-1], costs.interval)
+            rates = {int(t): float(v) for t, v in (funding_rates or {}).items()}
+            if any(not math.isfinite(v) or abs(v) >= 100 for v in rates.values()):
+                raise ValueError("Invalid funding rate")
+        except Exception as exc:
+            logger.warning("Replay costs unavailable for %s (%s)", symbol, type(exc).__name__)
+            return {"passed": False, "verdict": "INSUFFICIENT_DATA", "sample_size": 0,
+                    "reason": "Cannot verify product costs or funding history."}
+
+        if live and candles_1m is None:
+            try:
+                candles_1m = self._fetch_chunked_candles(symbol, "1", 2)
+            except Exception as exc:
+                logger.info("No minute history for %s (%s)", symbol, type(exc).__name__)
+        minute_ok, _, minutes = validate_candle_data(candles_1m, 15, interval=60)
+        minute_count = simulated_bars = events = missing = excluded = 0
+        regime = replay_regime(closes, total_bars - 1)
 
         # Ingest and chronologically align 90-180 days of 1H candle context
         if (not candles_1h or len(candles_1h.get("c", [])) < (self.lookback_days * 24 // 2)) and self.client:
@@ -845,13 +941,15 @@ class TimeMachineAgent:
 
         while i < end_idx:
             scanned_bars_count += 1
-            if i >= 14:
-                _net_m = abs(closes[i] - closes[i - 14])
-                _path_s = sum(abs(closes[k] - closes[k - 1]) for k in range(i - 13, i + 1))
-                _er = (_net_m / _path_s) if _path_s > 0 else 0.0
-                _esep = abs(ema21_series[i] - ema50_series[i]) / max(ema50_series[i], 1e-6)
-                if _er < 0.20 and _esep < 0.003:
+            historical_regime = replay_regime(closes, i)
+            if historical_regime == "RANGE":
+                separation = abs(ema21_series[i] - ema50_series[i]) / max(ema50_series[i], 1e-6)
+                if separation < 0.003:
                     sideways_bars_count += 1
+            if historical_regime != regime:
+                excluded += 1
+                i += 1
+                continue
             confirmed_5m = None
             if five_ok and timestamps and five["t"]:
                 cutoff = timestamps[i] + 900
@@ -882,7 +980,10 @@ class TimeMachineAgent:
 
             if is_match:
                 sim_entry = opens[i + 1]
-                if setup_atr > 0 and atr_series[i] > 0:
+                if setup_atr > 0 and atr_series[i] <= 0:
+                    i += 1
+                    continue
+                if setup_atr > 0:
                     # Preserve the original ATR multiple using only pre-entry data.
                     sl_dist_pct = min(0.009, abs(entry - sl) / setup_atr * atr_series[i] / sim_entry)
                     tp_dist_pct = planned_rr * sl_dist_pct
@@ -892,6 +993,7 @@ class TimeMachineAgent:
                 sim_sl = sim_entry * (1.0 - sl_dist_pct) if side == "buy" else sim_entry * (1.0 + sl_dist_pct)
                 sim_tp = sim_entry * (1.0 + tp_dist_pct) if side == "buy" else sim_entry * (1.0 - tp_dist_pct)
                 initial_sl = sim_sl
+                reserve = costs.risk_rate(sim_entry, initial_sl)
 
                 outcome = "TIMEOUT"
                 exit_price = sim_entry
@@ -906,6 +1008,7 @@ class TimeMachineAgent:
                 for step in range(1, sim_bars + 1):
                     bar_idx = i + step
                     bars_held = step
+                    simulated_bars += 1
                     path = [(opens[bar_idx], highs[bar_idx], lows[bar_idx], closes[bar_idx])]
                     if minute_ok and timestamps and minutes["t"]:
                         start = bisect.bisect_left(minutes["t"], timestamps[bar_idx])
@@ -915,6 +1018,7 @@ class TimeMachineAgent:
                                 and min(minutes["l"][start:stop]) == lows[bar_idx]
                                 and minutes["o"][start] == opens[bar_idx]
                                 and minutes["c"][stop - 1] == closes[bar_idx]):
+                            minute_count += 1
                             path = zip(*(minutes[k][start:stop] for k in "ohlc"))
 
                     for op, high, low, close in path:
@@ -935,7 +1039,7 @@ class TimeMachineAgent:
                         exit_price = close
                         current_r = sign * (close - sim_entry) / unit_risk
                         trailing_stage, lock, target = trailing_levels(
-                            current_r, trailing_stage, sim_entry, unit_risk, volatile)
+                            current_r, trailing_stage, sim_entry, unit_risk, volatile, reserve)
                         if lock is not None:
                             sim_sl = sign * max(sign * sim_sl, sign * sim_entry + lock * unit_risk)
                         if target is not None:
@@ -946,26 +1050,18 @@ class TimeMachineAgent:
                 if ambiguity:
                     ambiguous_cases += 1
 
-                # Calculate trade-by-trade realized Net R-multiple & Dollar PnL
-                hours_held = (bars_held * 15.0) / 60.0
-                funding_drag = (hours_held / 8.0) * self.funding_per_8h_pct
-                total_trade_friction = self.base_friction_pct + funding_drag
-
-                if side == "buy":
-                    gross_return_pct = (exit_price - sim_entry) / sim_entry
-                    gross_dollar_pnl = exit_price - sim_entry
-                else:
-                    gross_return_pct = (sim_entry - exit_price) / sim_entry
-                    gross_dollar_pnl = sim_entry - exit_price
-
-                net_return_pct = gross_return_pct - total_trade_friction
-                friction_usd = sim_entry * total_trade_friction
-                net_dollar_pnl = gross_dollar_pnl - friction_usd
-                initial_dollar_risk = abs(sim_entry - initial_sl)
-
-                # Standard Quant Net R: Net PnL USD / Initial Dollar Risk USD
-                gross_r = gross_return_pct / sl_dist_pct if sl_dist_pct > 0 else 0.0
-                net_r = net_return_pct / sl_dist_pct if sl_dist_pct > 0 else 0.0
+                funding = 0.0
+                if timestamps:
+                    funding, count, absent = funding_cost(
+                        rates, costs.interval, timestamps[i + 1], timestamps[bar_idx], opens, i + 1, sign)
+                    events += count
+                    missing += absent
+                execution = costs.round_trip(sim_entry, exit_price)
+                gross_return_pct = sign * (exit_price - sim_entry) / sim_entry
+                net_return_pct = gross_return_pct - execution - funding
+                risk_fraction = unit_risk / sim_entry + reserve
+                gross_r = gross_return_pct / risk_fraction
+                net_r = net_return_pct / risk_fraction
 
                 if outcome == "FILLED":
                     outcome = "WIN" if net_r > 0 else ("LOSS" if net_r < 0 else "BREAKEVEN")
@@ -978,9 +1074,8 @@ class TimeMachineAgent:
                     "max_adverse_pct": max_adverse * 100.0,
                     "gross_return_pct": gross_return_pct,
                     "net_return_pct": net_return_pct,
-                    "gross_dollar_pnl": round(gross_dollar_pnl, 4),
-                    "net_dollar_pnl": round(net_dollar_pnl, 4),
-                    "initial_dollar_risk": round(initial_dollar_risk, 4),
+                    "execution": execution,
+                    "funding": funding,
                     "gross_r": gross_r,
                     "net_r": net_r,
                     "ambiguity_resolved": ambiguity
@@ -999,7 +1094,7 @@ class TimeMachineAgent:
         decisive_trades = wins + losses
 
         # Minimum sample size verification: FAIL CLOSED
-        min_required_decisive = max(self.min_sample_size, 20)
+        min_required_decisive = max(self.min_sample_size, 30)
         if (
             decisive_trades < min_required_decisive
             and _allow_lookback_extension
@@ -1023,58 +1118,15 @@ class TimeMachineAgent:
                 extended.lookback_candles = extended_days * 96
                 extended_result = extended.simulate_setup(
                     setup, candles_15m=fetched_15m_ext, candles_1h=fetched_1h_ext or None,
-                    candles_5m=candles_5m, candles_1m=candles_1m, _allow_lookback_extension=False)
-                if extended_result.get("passed"):
-                    extended_result["lookback_extended"] = True
-                    return extended_result
-                extended_reason = (
-                    f" {extended_result.get('reason', '')}"
-                    f" [Adaptive extension: {extended_days}-day lookback was attempted and still produced "
-                    f"only {extended_result.get('sample_size', 0)} decisive trades.]"
-                )
+                    candles_5m=candles_5m, candles_1m=candles_1m, _allow_lookback_extension=False,
+                    funding_rates=supplied_rates, _recent_days=_recent_days)
+                extended_result["lookback_extended"] = True
+                if extended_result.get("passed") and matches and sum(m["net_r"] for m in matches) < 0:
+                    extended_result.update(passed=False, verdict="REJECTED",
+                                           reason="Negative primary-window net EV before extension.")
                 if extended_result.get("verdict") == "INSUFFICIENT_SAMPLE":
-                    extended_result["reason"] = extended_reason.strip()
-                    extended_result["lookback_extended"] = True
-                    return extended_result
-                # Any other extended-window verdict (e.g. INSUFFICIENT_DATA) is more
-                # informative than the short-window INSUFFICIENT_SAMPLE: surface it.
+                    extended_result["reason"] += f" Still insufficient after {extended_days} days."
                 return extended_result
-        if decisive_trades < min_required_decisive:
-            return {
-                "passed": False,
-                "verdict": "INSUFFICIENT_SAMPLE",
-                "sample_size": decisive_trades,
-                "total_matches": total_matches,
-                "wins": wins,
-                "losses": losses,
-                "breakevens": breakevens,
-                "timeouts": timeouts,
-                "win_rate_pct": round((wins / decisive_trades * 100.0), 1) if decisive_trades > 0 else 0.0,
-                "wilson_ci_lower_pct": calculate_wilson_lower_bound(wins, decisive_trades) if decisive_trades > 0 else 0.0,
-                "expected_value_r": 0.0,
-                "gross_expected_value_r": 0.0,
-                "profit_factor": 0.0,
-                "sharpe_ratio": None,
-                "sortino_ratio": None,
-                "max_drawdown_r": 0.0,
-                "max_consecutive_losses": 0,
-                "recovery_factor": 0.0,
-                "bootstrap_ci_net_ev": (0.0, 0.0),
-                "oos_valid": False,
-                "oos_sample_size": 0,
-                "oos_win_rate_pct": None,
-                "oos_expected_value_r": None,
-                "walk_forward_windows": [],
-                "avg_mae_pct": 0.0,
-                "avg_bars_to_target": 0.0,
-                "friction_deducted_pct": round(self.base_friction_pct * 100.0, 3),
-                "ambiguous_cases": ambiguous_cases,
-                "reason": (
-                    f"INSUFFICIENT_SAMPLE: Found only {decisive_trades} decisive historical trade matches "
-                    f"({min_required_decisive} minimum required). Trade candidate rejected to prevent overfitting."
-                )
-            }
-
         # Calculate empirical win rate on filled trades
         win_rate = round((wins / max(1, decisive_trades)) * 100.0, 1)
         wilson_lower = calculate_wilson_lower_bound(wins, decisive_trades)
@@ -1088,12 +1140,12 @@ class TimeMachineAgent:
         # Decisive trade metrics (Wins and Losses only)
         decisive_matches = [m for m in matches if m["outcome"] in ("WIN", "LOSS")]
         decisive_ev_r = round(sum(m["net_r"] for m in decisive_matches) / len(decisive_matches), 2) if decisive_matches else 0.0
-        decisive_losses = abs(sum(m["net_return_pct"] for m in matches if m["outcome"] == "LOSS"))
+        decisive_losses = abs(sum(m["net_r"] for m in matches if m["outcome"] == "LOSS"))
 
         # Include every realized loss, even timeouts and fee-negative scratch exits.
-        gross_profits = sum(m["net_return_pct"] for m in matches if m["net_return_pct"] > 0)
-        real_losses = -sum(m["net_return_pct"] for m in matches if m["net_return_pct"] < 0)
-        decisive_profits = sum(m["net_return_pct"] for m in decisive_matches if m["outcome"] == "WIN")
+        gross_profits = sum(m["net_r"] for m in matches if m["net_r"] > 0)
+        real_losses = -sum(m["net_r"] for m in matches if m["net_r"] < 0)
+        decisive_profits = sum(m["net_r"] for m in decisive_matches if m["outcome"] == "WIN")
         decisive_profit_factor = round(decisive_profits / decisive_losses, 2) if decisive_losses > 0 else (10.0 if decisive_profits > 0 else 0.0)
 
         if real_losses > 0:
@@ -1144,7 +1196,11 @@ class TimeMachineAgent:
                     sortino_ratio = round((mean_r / downside_std) * math.sqrt(252 * 4), 2)
 
         # Bootstrap Confidence Interval for Net Expectancy
-        bootstrap_ci_net_ev = bootstrap_mean_confidence_interval(all_net_r, n_resamples=1000)
+        block_size = max(1, round(total_matches ** (1 / 3)))
+        bootstrap_ci_net_ev = bootstrap_mean_confidence_interval(all_net_r, block_size=block_size)
+        recent = [m for m in matches if m["bar_index"] >= total_bars - _recent_days * 96]
+        recent_n = sum(m["outcome"] in ("WIN", "LOSS") for m in recent)
+        recent_ev = sum(m["net_r"] for m in recent) / len(recent) if recent else None
 
         # =========================================================================
         # ROLLING WALK-FORWARD OUT-OF-SAMPLE VALIDATION
@@ -1203,7 +1259,7 @@ class TimeMachineAgent:
         else:
             required_wr = 38.0 if planned_rr >= 1.95 else 55.0
         edge_passed = wins * 100 >= required_wr * decisive_trades
-        ev_passed = sum(all_net_r) / len(all_net_r) >= self.min_expected_value_r
+        ev_passed = bool(all_net_r) and sum(all_net_r) / len(all_net_r) >= self.min_expected_value_r
         pf_passed = gross_profits > 0 and gross_profits >= MIN_PROFIT_FACTOR * real_losses
         min_oos_wr = 35.0 if planned_rr >= 1.95 and not self._explicit_min_win_rate else 50.0
         latest = walk_forward_reports[-1] if walk_forward_reports else {}
@@ -1217,10 +1273,18 @@ class TimeMachineAgent:
         max_allowed_streak = 4 if decisive_trades <= 30 else 8
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
-        passed = edge_passed and ev_passed and pf_passed and oos_passed and streak_passed
-        verdict = "APPROVED" if passed else "REJECTED"
-
         reasons = []
+        if decisive_trades < min_required_decisive:
+            reasons.append(f"INSUFFICIENT_SAMPLE: {decisive_trades} decisive matches, need {min_required_decisive}")
+        incomplete = missing > 0 or (total_matches > 0 and (not timestamps or timestamps[0] % 900 != 0))
+        if incomplete:
+            reasons.append(f"Incomplete funding history ({missing} missing settlements or no timestamps)")
+        if bootstrap_ci_net_ev[0] <= 0:
+            reasons.append("95% block bootstrap lower bound is nonpositive")
+        if recent_n < self.min_oos_sample_size:
+            reasons.append(f"Insufficient recent sample ({recent_n} decisive trades)")
+        elif recent_ev < 0:
+            reasons.append(f"Recent {_recent_days}-day net EV negative ({recent_ev:+.3f}R)")
         if not edge_passed:
             reasons.append(f"Win rate {win_rate}% below required {required_wr}%")
         if not ev_passed:
@@ -1234,10 +1298,17 @@ class TimeMachineAgent:
         if not streak_passed:
             reasons.append(f"Max consecutive losses ({max_consecutive_losses}) exceeded safety threshold")
 
+        passed = not reasons
+        verdict = "APPROVED" if passed else "REJECTED"
+        if decisive_trades < min_required_decisive:
+            verdict = "INSUFFICIENT_SAMPLE"
+        if incomplete:
+            verdict = "INSUFFICIENT_DATA"
+
         sideways_market_pct = round((sideways_bars_count / max(1, scanned_bars_count)) * 100.0, 1)
         reason_str = (
             f"Time Machine APPROVED: {win_rate}% Win Rate ({wins}W / {losses}L / {breakevens}BE / {timeouts}TO, "
-            f"Sideways Chop Filtered: {sideways_market_pct}%, Wilson 95% Lower: {wilson_lower}%), "
+            f"Sideways share: {sideways_market_pct}%, Wilson 95% Lower: {wilson_lower}%), "
             f"Net EV: +{net_ev_r}R (Decisive: +{decisive_ev_r}R), "
             f"Profit Factor: {profit_factor}x, OOS Net EV: {oos_ev_r if oos_ev_r is not None else 'N/A'}R."
             if passed else
@@ -1276,7 +1347,22 @@ class TimeMachineAgent:
             "walk_forward_windows": walk_forward_reports,
             "avg_mae_pct": avg_mae,
             "avg_bars_to_target": avg_bars,
-            "friction_deducted_pct": round(self.base_friction_pct * 100.0, 3),
+            "symbol": symbol, "side": side, "strategy_id": strategy_name,
+            "lookback_days": total_bars / 96,
+            "regime": regime, "regime_excluded": excluded,
+            "min_decisive": min_required_decisive, "bootstrap_block": block_size,
+            "recent_days": _recent_days, "recent_sample_size": recent_n,
+            "recent_expected_value_r": recent_ev,
+            "risk_cost_rate": costs.risk_rate(entry, sl),
+            "taker_rate": costs.taker, "spread_bps": costs.spread * 10000,
+            "spread_source": "assumed" if setup.get("spread_pct") is None else "setup",
+            "slippage_bps": costs.slippage * 10000,
+            "funding_interval_s": costs.interval, "funding_events": events,
+            "missing_funding": missing, "funding_mode": "historical" if funding_rates is not None else "unavailable",
+            "avg_funding_pct": 100 * sum(m["funding"] for m in matches) / max(total_matches, 1),
+            "friction_deducted_pct": 100 * sum(
+                m["execution"] + m["funding"] for m in matches) / max(total_matches, 1),
+            "minute_bars_used": minute_count, "parent_bars_used": simulated_bars - minute_count,
             "ambiguous_cases": ambiguous_cases,
             "reason": reason_str
         }

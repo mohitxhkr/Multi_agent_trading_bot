@@ -112,6 +112,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
 
         t.join(timeout=2.0)
         self.assertTrue(result[0], "request_trade_confirmation should return True on confirm callback")
+        mock_client.get_ticker.assert_called_with("BTCUSD", use_execution_venue=True)
         self.assertIn("test_trade_123", self.bot._confirmed_trade_ids)
 
     def test_orchestrator_initializes_active_orchestrator_on_telegram_bot(self):

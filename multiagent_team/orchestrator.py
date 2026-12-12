@@ -12,9 +12,8 @@ import json
 import threading
 from html import escape
 import math
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from src.config import system_config
-from src.trade_policy import ROUND_TRIP_COST
+from src.trade_policy import execution_costs, reserved_cost
 import logging
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -27,11 +26,12 @@ from src.risk_manager import RiskManager
 from src.state_manager import StateManager
 from src.emergency_controller import EmergencyController
 from src.monitoring import SystemMonitor
-from multiagent_team.data_validator import MarketDataValidator, normalize_quote
+from multiagent_team.data_validator import MarketDataValidator
+from multiagent_team.venue_pricing import align_bracket, demo_quote, demo_execution_plan, fresh_quote
 from multiagent_team.regime_analyst import RegimeAnalystAgent
 from multiagent_team.exposure_coach import ExposureCoachAgent
 from multiagent_team.news_sentiment_agent import NewsSentimentAgent
-from multiagent_team.strategy_agent import StrategyAgent, get_asset_config
+from multiagent_team.strategy_agent import StrategyAgent
 from multiagent_team.time_machine_agent import TimeMachineAgent
 from multiagent_team.risk_gatekeeper import RiskGatekeeperAgent
 from multiagent_team.execution_agent import ExecutionAgent
@@ -765,6 +765,13 @@ class MultiAgentTradingOrchestrator:
                 **(candidate.get("scale_in_parent") or {}),
                 "trade_id": tracked.get(candidate["symbol"], {}).get("trade_id"),
             }
+        if self.client.india_demo_with_live_data is True:
+            try:
+                candidate = demo_execution_plan(self.client, candidate, self.risk_manager.min_reward_to_risk)
+            except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
+                return {"gate_decision": "REJECTED", "reason": f"Testnet pricing failed: {exc}"}
+            except Exception as exc:
+                return {"gate_decision": "REJECTED", "reason": f"Testnet quote unavailable ({type(exc).__name__})"}
         return self.risk_gatekeeper.evaluate_candidate({
             **candidate, "exposure_posture": posture or {},
             "tracked_positions": tracked,
@@ -773,27 +780,21 @@ class MultiAgentTradingOrchestrator:
     def _screen_history(self, candidate, candles15, hourly):
         """Freeze tick-aligned geometry before historical validation and sizing."""
         sym = candidate["symbol"]
-        info = self.client.get_product_info(sym)
-        if isinstance(info, dict) and info.get("tick_size"):
-            tick = Decimal(str(info["tick_size"]))
-            if not tick.is_finite() or tick <= 0:
-                return {"passed": False, "reason": "Invalid product tick"}
-            buy = candidate["side"] == "buy"
-            rounding = ROUND_CEILING if buy else ROUND_FLOOR
-            def aligned(price):
-                return float((Decimal(str(price)) / tick).to_integral_value(rounding=rounding) * tick)
-            entry = float(candidate["entry_price"])
-            stop = aligned(candidate["stop_loss_price"])
-            tp = aligned(candidate["take_profit_price"])
-            candidate.update(stop_loss_price=stop, take_profit_price=tp, stop_loss=stop, take_profit=tp)
-            if not (stop < entry < tp if buy else tp < entry < stop) or abs(tp - entry) + 1e-9 < abs(entry - stop) * self.risk_manager.min_reward_to_risk:
-                return {"passed": False, "reason": "Tick-aligned target below minimum reward/risk"}
-            candidate["planned_rr_ratio"] = round(abs(tp - entry) / abs(entry - stop), 4)
+        try:
+            info = self.client.get_market_product_info(sym)
+            if isinstance(info, dict) and info.get("tick_size"):
+                align_bracket(candidate, info, self.risk_manager.min_reward_to_risk)
+            elif self.client.india_demo_with_live_data is True:
+                return {"passed": False, "reason": "Missing live product tick"}
+        except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
+            return {"passed": False, "reason": f"Invalid market price or tick: {exc}"}
         result = self.time_machine.simulate_setup(candidate, candles_15m=candles15, candles_1h=hourly)
-        logger.info("History %s %s %s spread_pct=%s score=%s passed=%s samples=%s net_ev=%s oos_ev=%s",
+        logger.info("History %s %s %s spread_pct=%s score=%s passed=%s samples=%s net_ev=%s oos_ev=%s days=%s regime=%s recent_ev=%s ci=%s funding_missing=%s minute_bars=%s",
                     sym, candidate.get("side"), candidate.get("strategy_id") or candidate.get("strategy_name"),
                     candidate.get("spread_pct"), candidate.get("score"), result.get("passed"),
-                    result.get("sample_size"), result.get("expected_value_r"), result.get("oos_expected_value_r"))
+                    result.get("sample_size"), result.get("expected_value_r"), result.get("oos_expected_value_r"),
+                    result.get("lookback_days"), result.get("regime"), result.get("recent_expected_value_r"),
+                    result.get("bootstrap_ci_net_ev"), result.get("missing_funding"), result.get("minute_bars_used"))
         return result
 
     def _fresh_safety(self, trade, approved=False):
@@ -838,12 +839,15 @@ class MultiAgentTradingOrchestrator:
                 margin = sum(abs(float(p["margin"])) for p in positions) + float(trade["required_margin_usd"])
                 if margin > equity * float(posture["exposure_ceiling_pct"]) / 100 + 0.005:
                     return veto("Exposure coach margin cap exceeded")
-            response = self.client.get_ticker(symbol, use_execution_venue=True)
-            tick = response.get("result") if response.get("success") else None
-            quote = normalize_quote(tick, time.time()) if isinstance(tick, dict) else None
-            if (not quote or time.time() - quote["data_timestamp"] > system_config.data_freshness_max_seconds
-                    or quote["spread_pct"] > get_asset_config(symbol)["max_spread_pct"]):
-                return veto("Missing, stale, crossed or wide execution quote")
+            try:
+                if trade.get("market_signal"):
+                    quote = demo_quote(self.client, symbol, trade["side"], trade["market_signal"])
+                elif self.client.india_demo_with_live_data is True:
+                    return veto("Missing original signal for testnet execution")
+                else:
+                    quote = fresh_quote(self.client, symbol, execution=True)
+            except ValueError as exc:
+                return veto(str(exc))
             sign = 1 if trade["side"] == "buy" else -1
             price = quote["ask_price"] if sign == 1 else quote["bid_price"]
             entry = float(trade["entry_price"])
@@ -853,7 +857,11 @@ class MultiAgentTradingOrchestrator:
                 return veto("Execution venue price changed. Re-scan required.")
             if distance <= 0 or reward + 1e-9 < distance * self.risk_manager.min_reward_to_risk:
                 return veto("Executable price no longer meets the approved reward/risk")
-            risk = trade["contracts"] * trade["contract_value"] * (distance + price * ROUND_TRIP_COST)
+            reserve = reserved_cost(trade)
+            if "risk_cost_rate" in trade:
+                current_costs = execution_costs(symbol, quote["spread_pct"], self.client.get_product_info(symbol))
+                reserve = max(reserve, current_costs.risk_rate(price, trade["stop_loss_price"]))
+            risk = trade["contracts"] * trade["contract_value"] * (distance + price * reserve)
             pct = min(system_config.max_risk_per_trade_pct, self.risk_manager.max_risk_per_trade_pct,
                       trade.get("risk_fraction_limit", 1.0))
             if risk > min(trade["risk_budget"], equity * pct - trade.get("parent_risk", 0)) + 1e-9:
@@ -952,7 +960,7 @@ class MultiAgentTradingOrchestrator:
                             additional_contracts=trade["contracts"],
                             scale_in_price=exec_res.get("entry_price") or trade["entry_price"],
                             entry_order_id=exec_res.get("order_id"),
-                            additional_risk=trade.get("dollar_risk_usd", 0),
+                            additional_risk=trade.get("initial_risk_usd", trade.get("dollar_risk_usd", 0)),
                             new_sl_order_id=exec_res.get("stop_loss_order_id")
                         )
                     else:
@@ -1375,9 +1383,10 @@ class MultiAgentTradingOrchestrator:
                 if c_dict:
                     side_str = str(trade.get("side", "")).upper()
                     is_buy = side_str in ["BUY", "LONG"]
-                    sl_p = float(trade.get("stop_loss_price", 0))
-                    tp_p = float(trade.get("take_profit_price", 0))
-                    cur_p = float(trade.get("entry_price", c_dict["c"][-1]))
+                    signal = trade.get("market_signal") or trade
+                    sl_p = float(signal.get("stop_loss_price", 0))
+                    tp_p = float(signal.get("take_profit_price", 0))
+                    cur_p = float(signal.get("entry_price", c_dict["c"][-1]))
                     chart_kl = {
                         "breakout_level": cur_p if is_buy else tp_p,
                         "breakdown_level": sl_p if is_buy else cur_p,
@@ -1388,7 +1397,7 @@ class MultiAgentTradingOrchestrator:
                             "entry": cur_p,
                             "sl": sl_p,
                             "tp": tp_p,
-                            "rr": float(trade.get("planned_rr_ratio") or 2.0),
+                            "rr": float(signal.get("planned_rr_ratio") or 2.0),
                         },
                         "bullish_breakout_plan": {
                             "take_profit_price": tp_p if is_buy else 0.0,
@@ -1484,7 +1493,7 @@ class MultiAgentTradingOrchestrator:
                         additional_contracts=trade["contracts"],
                         scale_in_price=exec_res.get("entry_price") or trade["entry_price"],
                         entry_order_id=exec_res.get("order_id"),
-                        additional_risk=trade.get("dollar_risk_usd", 0),
+                        additional_risk=trade.get("initial_risk_usd", trade.get("dollar_risk_usd", 0)),
                         new_sl_order_id=exec_res.get("stop_loss_order_id")
                     )
                 else:
@@ -2046,21 +2055,23 @@ class MultiAgentTradingOrchestrator:
                     }
 
             if candles_15m and len(candles_15m.get("c", [])) >= 5:
-                sl_p = float(decision.get("stop_loss_price", 0))
-                tp_p = float(decision.get("take_profit_price", 0))
+                signal = decision.get("market_signal") or decision
+                chart_entry = float(signal["entry_price"])
+                sl_p = float(signal["stop_loss_price"])
+                tp_p = float(signal["take_profit_price"])
                 side_str = str(decision.get("side", "")).upper()
                 is_buy = side_str in ["BUY", "LONG"]
                 chart_kl = {
-                    "breakout_level": cur_mark if is_buy else tp_p,
-                    "breakdown_level": sl_p if is_buy else cur_mark,
+                    "breakout_level": chart_entry if is_buy else tp_p,
+                    "breakdown_level": sl_p if is_buy else chart_entry,
                     "status_label": f"PROPOSED {side_str} ({decision.get('strategy_name', 'SMC Scalp')})",
                     "proximity_status": "TESTING_BREAKOUT" if is_buy else "TESTING_BREAKDOWN",
                     "position_projection": {
                         "side": "buy" if is_buy else "sell",
-                        "entry": float(decision.get("entry_price") or cur_mark),
+                        "entry": chart_entry,
                         "sl": sl_p,
                         "tp": tp_p,
-                        "rr": float(decision.get("planned_rr_ratio") or 2.0),
+                        "rr": float(signal.get("planned_rr_ratio") or 2.0),
                     },
                     "bullish_breakout_plan": {
                         "take_profit_price": tp_p if is_buy else 0.0,
@@ -2141,7 +2152,7 @@ class MultiAgentTradingOrchestrator:
                         additional_contracts=decision["contracts"],
                         scale_in_price=exec_res.get("entry_price") or decision["entry_price"],
                         entry_order_id=exec_res.get("order_id"),
-                        additional_risk=decision.get("dollar_risk_usd", 0),
+                        additional_risk=decision.get("initial_risk_usd", decision.get("dollar_risk_usd", 0)),
                         new_sl_order_id=exec_res.get("stop_loss_order_id")
                     )
                 else:

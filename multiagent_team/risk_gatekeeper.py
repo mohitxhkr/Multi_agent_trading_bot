@@ -9,7 +9,7 @@ from typing import Dict, Any, Optional, List
 import os
 import logging
 import math
-from src.trade_policy import MIN_NET_EV, ROUND_TRIP_COST
+from src.trade_policy import MIN_NET_EV, reserved_cost
 from src.risk_manager import RiskManager
 from src.delta_client import DeltaExchangeClient
 from src.config import config
@@ -183,7 +183,7 @@ class RiskGatekeeperAgent:
         # 1.4. Time Machine Win-Rate & Expectancy Gate (Never pass low win-rate trades, including scale-ins)
         tm_meta = setup.get("time_machine")
         if isinstance(tm_meta, dict) and tm_meta:
-            if tm_meta.get("passed") is False:
+            if tm_meta.get("paper_only") or tm_meta.get("passed") is False:
                 return {
                     "gate_decision": "REJECTED",
                     "reason": f"Time Machine Veto: {tm_meta.get('reason') or 'Historical edge / win rate below threshold.'}"
@@ -408,11 +408,11 @@ class RiskGatekeeperAgent:
             base_dollar_risk * conviction_multiplier
         )
 
-        # Include estimated round-trip taker fees (0.10%) + slippage (0.06%) into risk unit
-        friction_per_contract = per_contract_notional * ROUND_TRIP_COST
+        risk_cost_rate = max(reserved_cost(setup), reserved_cost(tm_meta if isinstance(tm_meta, dict) else {}))
+        friction_per_contract = per_contract_notional * risk_cost_rate
         risk_per_contract = (contract_value * stop_distance) + friction_per_contract
 
-        if risk_per_contract <= 0:
+        if not math.isfinite(risk_per_contract) or risk_per_contract <= 0:
             return {"gate_decision": "REJECTED", "reason": "Invalid zero or negative risk per contract."}
 
         parent_risk = 0.0
@@ -670,6 +670,7 @@ class RiskGatekeeperAgent:
             "stop_distance_pct": stop_dist_pct,
             "confluence": setup.get("confluence", {}),
             "time_machine": setup.get("time_machine", {}),
+            "market_signal": setup.get("market_signal"),
             "conviction_multiplier": round(conviction_multiplier, 2),
             "conviction_tier": conviction_tier,
             "conviction_boost_pct": int(round((conviction_multiplier - 1.0) * 100)),
@@ -689,6 +690,8 @@ class RiskGatekeeperAgent:
             "take_profit_price": tp,
             "reward_to_risk_ratio": rr_ratio,
             "dollar_risk_usd": dollar_risk,
+            "initial_risk_usd": contracts * risk_per_contract,
+            "risk_cost_rate": risk_cost_rate,
             "risk_pct": risk_pct,
             "required_margin_usd": round(req_margin, 2),
             "estimated_liquidation_price": final_liq_price,

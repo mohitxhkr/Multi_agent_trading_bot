@@ -9,6 +9,7 @@ import hmac
 import hashlib
 import json
 import os
+import math
 import urllib.parse
 from typing import Dict, List, Any, Optional, Union
 import requests
@@ -61,6 +62,7 @@ class DeltaExchangeClient:
         if proxy_url:
             self.session.proxies.update({"http": proxy_url, "https": proxy_url})
         self._products_cache: Dict[str, Dict[str, Any]] = {}
+        self._market_products_cache = {}
         self._product_id_map: Dict[str, int] = {}
         self._cache_timestamp = 0
 
@@ -226,6 +228,31 @@ class DeltaExchangeClient:
         """Get product metadata by symbol (e.g. 'BTCUSDT' or 'BTCUSD')."""
         resolved = self.resolve_symbol(symbol)
         return self._products_cache.get(resolved)
+
+    @property
+    def india_demo_with_live_data(self) -> bool:
+        """Only the known India demo endpoint may translate live signal prices."""
+        return (self.base_url == self.ENV_URLS["testnet_india"]
+                and self.market_data_base_url == self.ENV_URLS["india"])
+
+    def get_market_product_info(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Use the same venue and contract as get_candles and get_funding_history."""
+        if self.market_data_base_url == self.base_url:
+            return self.get_product_info(symbol)
+        resolved = self.resolve_symbol(symbol)
+        key = (self.market_data_base_url, resolved)
+        now = time.monotonic()
+        cached = self._market_products_cache.get(key)
+        if cached and now - cached[0] < 3600:
+            return cached[1]
+        response = self._request(
+            "GET", f"/v2/products/{urllib.parse.quote(resolved, safe='')}",
+            authenticated=False, base_url_override=self.market_data_base_url)
+        product = response.get("result") if response and response.get("success") else None
+        if not isinstance(product, dict) or product.get("symbol") != resolved:
+            return None
+        self._market_products_cache[key] = (now, product)
+        return product
 
     def get_product_id(self, symbol: str) -> Optional[int]:
         """Convert symbol to product_id integer."""
@@ -432,6 +459,30 @@ class DeltaExchangeClient:
         resolved = self.resolve_symbol(symbol)
         base_override = getattr(self, "market_data_base_url", self.base_url)
         return self._request("GET", f"/v2/l2orderbook/{resolved}", authenticated=False, base_url_override=base_override)
+
+    def get_funding_history(self, symbol: str, start: int, end: int) -> Dict[int, float]:
+        """Hourly FUNDING closes in percentage points, keyed by UTC seconds."""
+        resolved = self.resolve_symbol(symbol)
+        rates = {}
+        while start <= end:
+            last = min(end, start + 1900 * 3600 - 1)
+            response = self._request(
+                "GET", "/v2/history/candles", authenticated=False,
+                base_url_override=getattr(self, "market_data_base_url", self.base_url),
+                params={"symbol": f"FUNDING:{resolved}", "resolution": "1h",
+                        "start": start, "end": last})
+            if not response or not response.get("success"):
+                raise ValueError("Funding history unavailable")
+            for row in response["result"]:
+                ts, rate = int(row["time"]), float(row["close"])
+                if not start <= ts <= last:
+                    continue
+                if (ts % 3600 or not math.isfinite(rate) or abs(rate) >= 100
+                        or rates.get(ts, rate) != rate):
+                    raise ValueError("Invalid funding history")
+                rates[ts] = rate
+            start = last + 1
+        return rates
 
     def get_candles(
         self,

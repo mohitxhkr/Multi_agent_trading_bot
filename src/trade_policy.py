@@ -1,11 +1,69 @@
 """Price and cost conventions shared by selection, replay and position management."""
 
+from dataclasses import dataclass
+import math
+import os
+
 ROUND_TRIP_COST = 0.0016
 MIN_NET_EV = 0.10
 MIN_PROFIT_FACTOR = 1.15
 
 
-def trailing_levels(current_r, stage, entry, risk, volatile=False):
+# Fallback India product snapshots, full spread and one-way slippage in bps.
+# Spread and impact are modeling assumptions when historical quotes are absent.
+# symbol: (contract value, taker fraction, funding seconds, spread bps, slip bps)
+PRODUCTS = {
+    "BTCUSD": (0.001, 0.0005, 28800, 1, 2),
+    "ETHUSD": (0.01, 0.0005, 28800, 2, 2),
+    "SOLUSD": (1.0, 0.0005, 28800, 4, 3),
+    "PAXGUSD": (0.001, 0.0001, 14400, 3, 3),
+}
+
+
+@dataclass(frozen=True)
+class ExecutionCosts:
+    contract_value: float
+    taker: float
+    interval: int
+    spread: float
+    slippage: float
+
+    @property
+    def leg(self):
+        return self.taker * 1.18 + self.spread / 2 + self.slippage
+
+    def round_trip(self, entry, exit_price):
+        return self.leg * (1 + exit_price / entry)
+
+    def risk_rate(self, entry, stop):
+        return max(ROUND_TRIP_COST, self.round_trip(entry, stop))
+
+
+def execution_costs(symbol, spread_pct=None, product=None):
+    symbol = symbol.upper()
+    product = product or {}
+    value, fee, seconds, spread, slip = PRODUCTS.get(symbol, (1, 0.0005, 28800, 5, 5))
+    if product.get("notional_type", "vanilla") != "vanilla":
+        raise ValueError("Replay requires a linear product")
+    value = float(product.get("contract_value", value))
+    fee = float(product.get("taker_commission_rate", fee))
+    interval = int((product.get("product_specs") or {}).get("rate_exchange_interval", seconds))
+    spread = (float(spread_pct) / 100 if spread_pct is not None else
+              float(os.getenv(f"TM_{symbol}_SPREAD_BPS", spread)) / 10000)
+    slip = float(os.getenv(f"TM_{symbol}_SLIPPAGE_BPS", slip)) / 10000
+    if (not all(math.isfinite(x) for x in (value, fee, spread, slip)) or value <= 0
+            or not all(0 <= x < 1 for x in (fee, spread, slip))
+            or interval <= 0 or interval % 3600 or 86400 % interval):
+        raise ValueError("Invalid fee, spread, slippage or funding interval")
+    return ExecutionCosts(value, fee, interval, spread, slip)
+
+
+def reserved_cost(trade):
+    rate = float(trade.get("risk_cost_rate", ROUND_TRIP_COST))
+    return max(ROUND_TRIP_COST, rate) if math.isfinite(rate) else math.inf
+
+
+def trailing_levels(current_r, stage, entry, risk, volatile=False, cost_rate=ROUND_TRIP_COST):
     """Return the next stop and optional extended target in initial risk units."""
     if current_r >= 4.7:
         return 5, max(3.75 if volatile else 4.0, current_r - (0.75 if volatile else 0.55)), current_r + 1
@@ -16,5 +74,5 @@ def trailing_levels(current_r, stage, entry, risk, volatile=False):
     if stage < 2 and current_r >= 1.7:
         return 2, 0.8 if volatile else 1.0, 3.0
     if stage < 1 and current_r >= (0.95 if volatile else 0.85):
-        return 1, -0.25 if volatile else min(0.35, max(0.15, entry * ROUND_TRIP_COST / risk)), None
+        return 1, -0.25 if volatile else min(0.35, max(0.15, entry * cost_rate / risk)), None
     return stage, None, None

@@ -146,7 +146,10 @@ class MarketDataValidator:
                 f"(allowed {allowed_lag}s for resolution {resolution})"
             )
 
-        # 3. Abnormal Price Spike / Flash Crash Check
+        # Longer bars accumulate more movement. Keep the intraday threshold
+        # unchanged and cap the multipliers at 2x for days and 3x for weeks.
+        multiplier = {86400: 2, 604800: 3}.get(expected_interval, 1)
+        spike_limit = self.max_allowed_spike_pct * multiplier
         spike_count = 0
         for i in range(bar_count):
             o_val = float(opens[i])
@@ -164,11 +167,11 @@ class MarketDataValidator:
 
             # Calculate bar span relative to close
             bar_range = (h_val - l_val) / c_val
-            if bar_range > self.max_allowed_spike_pct:
+            if bar_range > spike_limit:
                 spike_count += 1
 
         if spike_count > 5:
-            issues.append(f"Excessive abnormal price spikes detected: {spike_count} bars exceeded {self.max_allowed_spike_pct*100:.1f}% range")
+            issues.append(f"Excessive abnormal price spikes detected: {spike_count} bars exceeded {spike_limit*100:.1f}% range")
 
         is_valid = len(issues) == 0
         last_price = float(closes[-1]) if bar_count > 0 else 0.0
@@ -182,6 +185,8 @@ class MarketDataValidator:
             "resolution": resolution,
             "issues": issues,
             "candle_count": bar_count,
+            "spike_count": spike_count,
+            "spike_limit": spike_limit,
             "last_timestamp": last_t,
             "last_price": last_price,
             "time_since_last_bar": time_since_last_bar

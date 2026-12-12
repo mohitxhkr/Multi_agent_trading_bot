@@ -9,7 +9,7 @@ import os
 import sys
 import json
 import time
-from src.trade_policy import trailing_levels
+from src.trade_policy import reserved_cost, trailing_levels
 from src.fill_reconciliation import reconcile_exit
 import logging
 
@@ -102,7 +102,8 @@ class TrailingStopManager:
             "contracts": int(contracts),
             "leverage": int(leverage) if leverage and int(leverage) > 0 else 0,
             "required_margin_usd": float(required_margin_usd or 0.0),
-            "dollar_risk_usd": float(dollar_risk_usd or 0.0),
+            "dollar_risk_usd": float(ctx.get("initial_risk_usd") or dollar_risk_usd or 0.0),
+            "risk_cost_rate": reserved_cost(ctx),
             "highest_r_reached": 0.0,
             "lowest_r_reached": 0.0,
             "stage": 0,
@@ -626,7 +627,7 @@ class TrailingStopManager:
             is_volatile = self._is_market_highly_volatile(pos_state)
             vol_badge = " 🌪️ [VOLATILITY BUFFER ACTIVE]" if is_volatile else ""
 
-            stage, lock, target = trailing_levels(current_r, current_stage, entry_price, risk_per_unit, is_volatile)
+            stage, lock, target = trailing_levels(current_r, current_stage, entry_price, risk_per_unit, is_volatile, reserved_cost(pos_state))
             if lock is not None:
                 sign = 1 if side == "buy" else -1
                 candidate = self.client.round_to_tick(symbol, entry_price + sign * lock * risk_per_unit)

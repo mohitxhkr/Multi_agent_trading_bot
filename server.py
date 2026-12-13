@@ -257,6 +257,20 @@ def _check_scheduled_broadcasts(orchestrator):
         logger.warning(f"Scheduled key levels check error: {ke}")
 
 
+def _send_startup_when_available(telegram, message):
+    """Defer this one startup notice while normal polling shows a gateway outage."""
+    from src.telegram_transport import telegram_health
+
+    if not telegram.enabled:
+        return
+    while True:
+        error = telegram_health().get("getUpdates", {}).get("last_error")
+        if error not in {"read_timeout", "connect_timeout", "network_error", "http_502", "http_503", "http_504"}:
+            break
+        time.sleep(5)
+    scanner_status["telegram_startup_ack"] = telegram.send_message(message)
+
+
 def run_scanner_loop():
     """Background scanner thread that runs the 24/7 multi-agent trading loop."""
     global _active_orchestrator, DeltaExchangeClient
@@ -297,10 +311,8 @@ def run_scanner_loop():
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "⚡ <i>Actively scanning charts 24/7. Capital is protected.</i>"
     )
-    def send_startup():
-        scanner_status["telegram_startup_ack"] = telegram.send_message(startup_msg)
-
-    threading.Thread(target=send_startup, daemon=True, name="telegram-startup").start()
+    threading.Thread(target=_send_startup_when_available, args=(telegram, startup_msg),
+                     daemon=True, name="telegram-startup").start()
 
     # Immediately verify scheduled daily news / levels broadcasts on startup
     _check_scheduled_broadcasts(orchestrator)

@@ -107,6 +107,14 @@ class TestNewsSentimentAgent(unittest.TestCase):
             leverage_risk_multiplier=0.85
         )
 
+        self.agent.cached_report.critical_market_movers = [art_crit] * 5
+        from unittest.mock import Mock
+        offline = Mock(enabled=True)
+        offline.broadcast_message.return_value = 0
+        self.assertEqual(self.agent.dispatch_telegram_news_updates(offline, max_alerts_per_cycle=2), 0)
+        self.assertEqual(offline.broadcast_message.call_count, 2)
+        self.assertNotIn(art_crit.id, self.agent.posted_news_cache)
+
         sent_count = self.agent.dispatch_telegram_news_updates(notifier, max_alerts_per_cycle=5)
         self.assertEqual(sent_count, 1)
         self.assertEqual(len(notifier.messages), 1)

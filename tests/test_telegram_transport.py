@@ -2,6 +2,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import requests
+import server
 
 from multiagent_team.orchestrator import MultiAgentTradingOrchestrator
 from src import telegram_transport as transport
@@ -72,3 +73,18 @@ def test_zero_recipients_leaves_levels_pending():
         assert not MultiAgentTradingOrchestrator.check_and_dispatch_daily_market_levels(bot, force=True)
     opened.assert_not_called()
     bot.telegram.broadcast_photo.assert_not_called()
+
+
+def test_startup_waits_for_poll_recovery_without_resending(session):
+    notifier = TelegramNotifier("test_token", "123")
+    session.post.return_value = response(ok=True, result={"message_id": 123})
+    transport._record("getUpdates", "http_502")
+
+    def recover(_seconds):
+        session.post.assert_not_called()
+        transport._record("getUpdates", None)
+
+    with patch.dict(server.scanner_status), patch("server.time.sleep", side_effect=recover):
+        server._send_startup_when_available(notifier, "online")
+        assert server.scanner_status["telegram_startup_ack"] is True
+    session.post.assert_called_once()

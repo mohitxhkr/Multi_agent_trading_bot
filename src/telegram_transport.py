@@ -48,7 +48,8 @@ def telegram_request(url, **kwargs):
         _local.session = requests.Session()
     read = method in {"getMe", "getUpdates"}
     request = _local.session.get if read else _local.session.post
-    timeout = (5, 15 if read else 25 if method == "sendPhoto" else 20)
+    # The gateway may take ~16 seconds to return a structured 502 response.
+    timeout = (5, 25 if method == "sendPhoto" else 20)
     # Capture the position before requests consumes a multipart stream.
     streams = [part[1] for part in kwargs.get("files", {}).values() if hasattr(part[1], "tell")]
     offsets = [(stream, stream.tell()) for stream in streams]
@@ -69,7 +70,8 @@ def telegram_request(url, **kwargs):
             code = data.get("error_code") or response.status_code
             error = f"http_{code}" if isinstance(code, int) and 400 <= code <= 599 else "invalid_response"
             if code == 429:
-                wait = (data.get("parameters") or {}).get("retry_after", 1)
+                params = data.get("parameters")
+                wait = params.get("retry_after", 1) if isinstance(params, dict) else 1
                 if isinstance(wait, int) and 0 < wait <= 5:
                     delay = wait
         except requests.ConnectTimeout:

@@ -586,6 +586,7 @@ class NewsSentimentAgent:
 
         target_report = report if report is not None else (self.cached_report or self.generate_sentiment_report())
         alerts_sent = 0
+        attempted = 0
 
         # Strictly notify ONLY for genuine tier-1 critical market movers
         eligible_critical_news = [
@@ -601,8 +602,11 @@ class NewsSentimentAgent:
             if art.id in self.posted_news_cache:
                 continue
 
-            if alerts_sent >= max_alerts_per_cycle:
+            # Bound the work even if every API request times out. Failed articles
+            # stay eligible on the next scan, provided they are still relevant.
+            if attempted >= max_alerts_per_cycle:
                 break
+            attempted += 1
 
             # Format the Telegram Critical Market-Mover / Upcoming Macro Alert Card
             import html as _html

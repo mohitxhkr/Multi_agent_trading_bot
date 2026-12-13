@@ -7,7 +7,7 @@ and portfolio health updates directly to your Telegram chat or channel.
 from typing import Dict, Any, Optional
 import os
 import logging
-import requests
+from src.telegram_transport import telegram_request
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -72,8 +72,7 @@ class TelegramNotifier:
 
         try:
             url = f"{self.base_url}/getMe"
-            res = requests.get(url, timeout=10)
-            data = res.json()
+            data = telegram_request(url)
             if data.get("ok"):
                 bot_info = data.get("result", {})
                 return {
@@ -101,8 +100,7 @@ class TelegramNotifier:
                 "parse_mode": parse_mode,
                 "disable_web_page_preview": True
             }
-            res = requests.post(url, json=payload, timeout=10)
-            data = res.json()
+            data = telegram_request(url, json=payload)
             if data.get("ok"):
                 return True
             logger.warning(f"Telegram send failed: {data.get('description')}")
@@ -144,8 +142,7 @@ class TelegramNotifier:
                     "parse_mode": parse_mode,
                     "disable_web_page_preview": True
                 }
-                res = requests.post(url, json=payload, timeout=10)
-                data = res.json()
+                data = telegram_request(url, json=payload)
                 if data.get("ok"):
                     successful_sends += 1
                 else:
@@ -206,8 +203,7 @@ class TelegramNotifier:
                     data["caption"] = caption[:1020]
                     data["parse_mode"] = parse_mode
                 files = {"photo": ("candlestick_chart.png", img_bytes, "image/png")}
-                res = requests.post(url, data=data, files=files, timeout=25)
-                data_res = res.json()
+                data_res = telegram_request(url, data=data, files=files)
                 if data_res.get("ok"):
                     successful_sends += 1
                 else:
@@ -251,16 +247,15 @@ class TelegramNotifier:
 
             if isinstance(photo_path_or_bytes, (bytes, bytearray)):
                 files = {"photo": ("candlestick_chart.png", photo_path_or_bytes, "image/png")}
-                res = requests.post(url, data=data, files=files, timeout=25)
+                data_res = telegram_request(url, data=data, files=files)
             elif isinstance(photo_path_or_bytes, str) and os.path.exists(photo_path_or_bytes):
                 with open(photo_path_or_bytes, "rb") as f:
                     files = {"photo": (os.path.basename(photo_path_or_bytes), f, "image/png")}
-                    res = requests.post(url, data=data, files=files, timeout=25)
+                    data_res = telegram_request(url, data=data, files=files)
             else:
                 logger.error(f"TelegramNotifier: Invalid photo target '{photo_path_or_bytes}'")
                 return False
 
-            data_res = res.json()
             if data_res.get("ok"):
                 return True
             logger.warning(f"Telegram sendPhoto failed: {data_res.get('description')}")

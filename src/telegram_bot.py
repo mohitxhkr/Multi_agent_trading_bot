@@ -14,7 +14,7 @@ import uuid
 import json
 import hashlib
 import logging
-import requests
+from src.telegram_transport import telegram_request
 # pyrefly: ignore[missing-import]
 from dotenv import load_dotenv
 
@@ -189,8 +189,7 @@ class TelegramConfirmationBot:
             return
         try:
             url = f"{self.base_url}/getUpdates"
-            res = requests.get(url, params={"offset": -1, "timeout": 2}, timeout=5)
-            data = res.json()
+            data = telegram_request(url, params={"offset": -1, "timeout": 0})
             if data.get("ok") and data.get("result"):
                 self.last_update_id = data["result"][-1]["update_id"] + 1
         except Exception:
@@ -200,7 +199,8 @@ class TelegramConfirmationBot:
         self,
         text: str,
         reply_markup: Optional[Dict[str, Any]] = None,
-        chat_id: Optional[str] = None
+        chat_id: Optional[str] = None,
+        parse_mode: str = "HTML",
     ) -> Optional[int]:
         """Send formatted HTML message to Telegram. Returns message_id if successful."""
         if not self.is_configured:
@@ -217,17 +217,16 @@ class TelegramConfirmationBot:
             payload: Dict[str, Any] = {
                 "chat_id": str(target_chat),
                 "text": text,
-                "parse_mode": "HTML",
+                "parse_mode": parse_mode,
                 "disable_web_page_preview": True
             }
             if reply_markup:
                 payload["reply_markup"] = reply_markup
 
-            res = requests.post(url, json=payload, timeout=10)
-            data = res.json()
+            data = telegram_request(url, json=payload)
             if data.get("ok"):
                 return data["result"]["message_id"]
-            logger.error(f"Telegram sendMessage failed to {target_chat}: {data.get('description')}")
+            logger.error("Telegram sendMessage failed: %s", data.get("description"))
             return None
         except Exception as e:
             logger.error(f"Telegram network error: {e}")
@@ -235,7 +234,6 @@ class TelegramConfirmationBot:
 
     def send_alert(self, text: str, chat_id: Optional[str] = None) -> bool:
         """Alias for send_message to ensure compatibility with emergency alerts."""
-        # pyrefly: ignore[unexpected-keyword]
         return bool(self.send_message(text, parse_mode="Markdown", chat_id=chat_id))
 
     def send_photo(
@@ -266,16 +264,15 @@ class TelegramConfirmationBot:
 
             if isinstance(photo_path_or_bytes, (bytes, bytearray)):
                 files = {"photo": ("candlestick_chart.png", photo_path_or_bytes, "image/png")}
-                res = requests.post(url, data=data, files=files, timeout=25)
+                data_res = telegram_request(url, data=data, files=files)
             elif isinstance(photo_path_or_bytes, str) and os.path.exists(photo_path_or_bytes):
                 with open(photo_path_or_bytes, "rb") as f:
                     files = {"photo": (os.path.basename(photo_path_or_bytes), f, "image/png")}
-                    res = requests.post(url, data=data, files=files, timeout=25)
+                    data_res = telegram_request(url, data=data, files=files)
             else:
                 logger.error(f"TelegramConfirmationBot: Invalid photo path: {photo_path_or_bytes}")
                 return None
 
-            data_res = res.json()
             if data_res.get("ok"):
                 return data_res["result"]["message_id"]
             logger.warning(f"Telegram sendPhoto failed: {data_res.get('description')}")
@@ -362,13 +359,12 @@ class TelegramConfirmationBot:
             if reply_markup is not None:
                 payload["reply_markup"] = reply_markup
 
-            res = requests.post(url, json=payload, timeout=10)
-            return res.json().get("ok", False)
+            return telegram_request(url, json=payload).get("ok", False)
         except Exception as e:
             logger.error(f"Telegram editMessage error: {e}")
             return False
 
-    def answer_callback(self, callback_query_id: str, text: str) -> bool:
+    def answer_callback(self, callback_query_id: str, text: str, show_alert: bool = False) -> bool:
         """Acknowledge Telegram callback query."""
         if not self.is_configured:
             return False
@@ -378,10 +374,9 @@ class TelegramConfirmationBot:
             payload = {
                 "callback_query_id": callback_query_id,
                 "text": text,
-                "show_alert": False
+                "show_alert": show_alert
             }
-            res = requests.post(url, json=payload, timeout=10)
-            return res.json().get("ok", False)
+            return telegram_request(url, json=payload).get("ok", False)
         except Exception as e:
             logger.error(f"Telegram answerCallbackQuery error: {e}")
             return False
@@ -926,6 +921,7 @@ class TelegramConfirmationBot:
         [Confirm] or [Reject], or until timeout.
         Returns True ONLY if user explicitly clicked Confirm and pre-execution validation passes!
         """
+        trade_spec.pop("telegram_delivery_failed", None)
         if not self.is_configured:
             logger.error("❌ Telegram is not configured! Refusing to trade without user permission.")
             return False
@@ -1047,6 +1043,7 @@ class TelegramConfirmationBot:
         else:
             msg_id = self.send_message(proposal_text, reply_markup=reply_markup)
         if not msg_id:
+            trade_spec["telegram_delivery_failed"] = True
             logger.error("Failed to post proposal message to Telegram!")
             return False
 
@@ -1349,8 +1346,7 @@ class TelegramConfirmationBot:
 
             url = f"{self.base_url}/getUpdates"
             params = {"offset": self.last_update_id, "timeout": 2}
-            res = requests.get(url, params=params, timeout=5)
-            data = res.json()
+            data = telegram_request(url, params=params)
             if data.get("ok"):
                 updates = data.get("result", [])
                 if updates:

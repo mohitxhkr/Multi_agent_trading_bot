@@ -44,7 +44,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
             "dollar_risk_usd": 2.50
         }
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             # Run request_trade_confirmation with short timeout in thread
             result = [None]
             def run():
@@ -103,7 +103,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
             }
         }
 
-        with patch("requests.get") as mock_get:
+        with patch("requests.Session.get") as mock_get:
             mock_res = MagicMock()
             mock_res.json.return_value = {"ok": True, "result": [callback_update]}
             mock_get.return_value = mock_res

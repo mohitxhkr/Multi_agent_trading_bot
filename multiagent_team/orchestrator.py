@@ -339,9 +339,12 @@ class MultiAgentTradingOrchestrator:
         try:
             levels_card = self.format_market_levels_telegram()
             if hasattr(self.telegram, "broadcast_message"):
-                self.telegram.broadcast_message(levels_card, parse_mode="HTML", topic="levels")
+                sent = self.telegram.broadcast_message(levels_card, parse_mode="HTML", topic="levels")
             else:
-                self.telegram.send_message(levels_card, parse_mode="HTML")
+                sent = self.telegram.send_message(levels_card, parse_mode="HTML")
+            if not sent:
+                logger.warning("No Telegram acknowledgement for daily levels, leaving slot pending")
+                return False
 
             # Also generate and broadcast BTC 15m Candlestick Chart
             try:
@@ -915,6 +918,8 @@ class MultiAgentTradingOrchestrator:
                 execute_now = choice in ["y", "yes"]
 
             if not execute_now:
+                if trade.get("telegram_delivery_failed"):
+                    return {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
                 logger.info(f"⏭️ Automated trade proposal for {sym} declined or timed out. Capital protected.")
                 return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
 
@@ -1448,6 +1453,8 @@ class MultiAgentTradingOrchestrator:
             self.system_monitor.record_agent_duration("Agent6_TelegramGate", (time.time() - t6) * 1000)
 
             if not execute_now:
+                if trade.get("telegram_delivery_failed"):
+                    return {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
                 print("   ⏭️ Trade declined or timed out. Capital protected.")
                 self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
                 return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
@@ -2117,6 +2124,8 @@ class MultiAgentTradingOrchestrator:
             execute_now = False
 
         if not execute_now:
+            if decision.get("telegram_delivery_failed"):
+                return {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
             self._set_proposal_cooldown(decision.get("symbol", ""), time.time())
             return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": decision}
 

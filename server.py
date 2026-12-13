@@ -164,6 +164,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         clean_path, query = self._parse_request()
         if clean_path in _HEALTH_PATHS:
+            from src.telegram_transport import telegram_health
+
             live_flag = any(
                 val.lower() in ("1", "true", "yes")
                 for key in ("live", "diag", "full")
@@ -187,6 +189,11 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "last_scan_status": scanner_status.get("last_scan_status"),
                 "daily": scanner_status.get("daily"),
                 "last_scan": scanner_status["last_scan_time"],
+                "telegram": {
+                    "configured": scanner_status.get("telegram_configured"),
+                    "startup_acknowledged": scanner_status.get("telegram_startup_ack"),
+                    "methods": telegram_health(),
+                },
                 "uptime_started": scanner_status["uptime_started"],
                 "diagnostics_mode": diag_mode,
                 "diagnostics_updated_at": diag.get("updated_at"),
@@ -262,6 +269,7 @@ def run_scanner_loop():
 
     client = DeltaExchangeClient()
     telegram = TelegramNotifier()
+    scanner_status["telegram_configured"] = telegram.enabled
     orchestrator = MultiAgentTradingOrchestrator(client=client, interactive=False)
     _active_orchestrator = orchestrator
 
@@ -289,7 +297,10 @@ def run_scanner_loop():
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "⚡ <i>Actively scanning charts 24/7. Capital is protected.</i>"
     )
-    telegram.send_message(startup_msg)
+    def send_startup():
+        scanner_status["telegram_startup_ack"] = telegram.send_message(startup_msg)
+
+    threading.Thread(target=send_startup, daemon=True, name="telegram-startup").start()
 
     # Immediately verify scheduled daily news / levels broadcasts on startup
     _check_scheduled_broadcasts(orchestrator)

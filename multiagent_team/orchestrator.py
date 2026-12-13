@@ -1143,6 +1143,17 @@ class MultiAgentTradingOrchestrator:
             logger.warning(f"News sentiment collection skipped: {ne}")
         self.system_monitor.record_agent_duration("Layer1_NewsSentiment", (time.time() - t_news) * 1000)
 
+        symbols_data = scan_results.get("symbols_data", {})
+        if all(data.get("quote_valid") is False for data in symbols_data.values()):
+            for symbol in active_symbols:
+                if symbol in symbols_data:
+                    issue = symbols_data[symbol].get("quote_issue", "unavailable")
+                    self.system_monitor.record_trade_rejection("QUOTE_VETO", symbol, issue, quote_issue=issue)
+                else:
+                    self.system_monitor.record_trade_rejection("DATA_UNAVAILABLE", symbol, "Missing candle data")
+            logger.warning("No symbols with usable candles and quotes this cycle")
+            return {"status": "REJECTED", "code": "DATA_UNAVAILABLE", "regime": market_regime}
+
         # Agent 2: Exposure Coach
         t2 = time.time()
         print("\n🧭 [Layer 1: Exposure Coach] Evaluating multi-asset breadth, sentiment & risk posture...")
@@ -1198,10 +1209,11 @@ class MultiAgentTradingOrchestrator:
         accepted = {c["symbol"] for c in candidates}
         for symbol in active_symbols:
             if symbol not in accepted:
-                reason = self.strategy_agent.get_last_rejection(symbol) if symbol in scan_results["symbols_data"] else None
+                reason = self.strategy_agent.get_last_rejection(symbol) if symbol in symbols_data else None
                 self.system_monitor.record_trade_rejection(
                     (reason or {}).get("gate", "DATA_UNAVAILABLE"), symbol,
-                    (reason or {}).get("reason", "Missing or invalid market data"))
+                    (reason or {}).get("reason", "Missing or invalid market data"),
+                    quote_issue=symbols_data.get(symbol, {}).get("quote_issue"))
 
         # Directional bias filter (Allow verified Liquidity Sweep Reversals to trade against the prior trend)
         def _is_sweep_rev(cand: Dict[str, Any]) -> bool:

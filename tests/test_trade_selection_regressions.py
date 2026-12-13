@@ -4,7 +4,8 @@ from urllib.error import HTTPError
 
 import pytest
 
-from multiagent_team.data_validator import normalize_quote
+from multiagent_team.data_validator import MarketDataValidator, normalize_quote
+from multiagent_team.regime_analyst import RegimeAnalystAgent
 from multiagent_team.news_sentiment_agent import NewsSentimentAgent
 from multiagent_team.orchestrator import MultiAgentTradingOrchestrator
 from multiagent_team.strategy_agent import StrategyAgent
@@ -20,6 +21,55 @@ from src.trailing_stop_manager import TrailingStopManager
 
 def test_offline_audit():
     assert [message for passed, message in checks() if not passed] == []
+
+
+def test_scan_crosses_close_and_keeps_quotes_live():
+    boundary = 1_800_000_000
+    client = Mock()
+    client.get_orderbook.return_value = {"success": False}
+
+    def fetch(symbol, resolution, **kwargs):
+        step = MarketDataValidator.RESOLUTION_SECONDS[resolution]
+        end = boundary - boundary % step
+        if symbol == "SOLUSD" and resolution == "15":
+            end -= 3 * step
+        return {"success": True, "result": candles(100, step, end - 99 * step)}
+
+    client.get_candles.side_effect = fetch
+
+    def ticker(symbol):
+        clock.return_value = boundary + 10
+        stamp = boundary + 9 if symbol == "BTCUSD" else boundary - 55
+        return {"success": True, "result": dict(mark_price=100, bid=99.99, ask=100, timestamp=stamp)}
+
+    client.get_ticker.side_effect = ticker
+    with patch("time.time", return_value=boundary - 1) as clock:
+        data = RegimeAnalystAgent(client).scan_universe(["BTCUSD", "ETHUSD", "SOLUSD"])["symbols_data"]
+    assert set(data) == {"BTCUSD", "ETHUSD"}
+    assert data["BTCUSD"]["signal_timestamp"] == data["ETHUSD"]["signal_timestamp"] == boundary - 900
+    assert data["BTCUSD"]["quote_valid"]
+    assert not data["ETHUSD"]["quote_valid"]
+    assert data["ETHUSD"]["quote_issue"] == "stale_quote"
+
+
+def test_unavailable_feed_is_distinct_from_no_setups(tmp_path):
+    bot = Mock()
+    bot.system_monitor = SystemMonitor(str(tmp_path / "metrics.json"))
+    bot.emergency_controller.is_halted.return_value = (False, "")
+    bot.portfolio_monitor.monitor_positions.return_value = {}
+    bot.portfolio_monitor.cancel_stale_orders.return_value = []
+    bot.client.get_positions.return_value = {"success": True, "result": []}
+    bot.trailing_stop_manager.check_and_update_trailing_stops.return_value = []
+    bot.news_sentiment.generate_sentiment_report.return_value = None
+    bot.regime_analyst.scan_universe.return_value = {
+        "symbols_data": {"ETHUSD": {"quote_valid": False, "quote_issue": "rate_limited"}}
+    }
+    result = MultiAgentTradingOrchestrator._run_cycle(bot, ["BTCUSD", "ETHUSD"])
+    assert result["code"] == "DATA_UNAVAILABLE"
+    report = bot.system_monitor.daily_report()
+    assert report["rejections"] == {"DATA_UNAVAILABLE": 1, "QUOTE_VETO": 1}
+    assert report["quote_issues"] == {"rate_limited": 1}
+    bot.strategy_agent.find_best_candidates.assert_not_called()
 
 
 @pytest.mark.parametrize("updates", [
@@ -153,12 +203,13 @@ def test_loss_cooldown_survives_duplicate_and_restart(tmp_path):
 def test_daily_counts_survive_restart(tmp_path):
     path = str(tmp_path / "metrics.json")
     monitor = SystemMonitor(path)
-    monitor.record_trade_rejection("QUOTE_VETO", "BTCUSD", "missing bid")
+    monitor.record_trade_rejection("QUOTE_VETO", "BTCUSD", "missing bid", quote_issue="invalid_price_or_timestamp")
     monitor.finish_cycle({"code": "NO_SETUPS_FOUND"})
     monitor.finish_cycle(None)
     report = SystemMonitor(path).daily_report()
     assert report["completed"] == report["errors"] == 1
     assert report["by_symbol"]["BTCUSD"]["QUOTE_VETO"] == 1
+    assert report["quote_issues"] == {"invalid_price_or_timestamp": 1}
     assert report["results"]["NO_SETUPS_FOUND"] == 1
 
 

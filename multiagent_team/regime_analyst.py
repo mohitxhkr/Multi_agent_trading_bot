@@ -30,7 +30,7 @@ from src.technical_analysis import (
     evaluate_htf_trend,
     analyze_multi_timeframe
 )
-from multiagent_team.data_validator import MarketDataValidator, closed_candles, normalize_quote
+from multiagent_team.data_validator import MarketDataValidator, closed_candles, inspect_quote
 
 logger = logging.getLogger("regime-analyst")
 
@@ -708,14 +708,16 @@ class RegimeAnalystAgent:
         self,
         symbol: str,
         resolution: str = "60",
-        candles_5m: Optional[Dict[str, Any]] = None
+        candles_5m: Optional[Dict[str, Any]] = None,
+        *,
+        candle_cutoff: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Analyze price action, indicators, and market regime with multi-timeframe confluence:
         1H, 15M, 5M (if available), 4H, Daily, and Weekly.
         """
         logger.info(f"RegimeAnalyst: Fetching 15m, 1H, 4H, Daily & Weekly structure for {symbol}...")
-        now = int(time.time())
+        now = int(time.time()) if candle_cutoff is None else candle_cutoff
 
         # If no exchange client provided, fail closed with UNKNOWN
         if not self.client:
@@ -744,6 +746,10 @@ class RegimeAnalystAgent:
         if not candles_15m:
             return {"symbol": symbol, "status": "INVALID", "regime": "UNKNOWN",
                     "error": "Missing or invalid closed 15m candles"}
+        if candle_cutoff is not None and int(candles_15m["t"][-1]) + 900 != now - now % 900:
+            logger.warning("Missing expected 15m close for %s at %s", symbol, now - now % 900)
+            return {"symbol": symbol, "status": "INVALID", "regime": "UNKNOWN",
+                    "error": "Missing latest completed 15m candle for this scan"}
 
         # 2. 1-Hour Candles (Macro Direction & Volatility Timeframe - 200 bars)
         candles_1h_res = self.client.get_candles(symbol, resolution="60", from_time=now - (3600 * 201), to_time=now)
@@ -827,10 +833,17 @@ class RegimeAnalystAgent:
         analysis["_raw_candles_5m"] = candles_5m
 
         # Live Ticker Ingestion
-        ticker_res = self.client.get_ticker(symbol)
+        ticker_res = self.client.get_ticker(symbol) or {}
         tick = ticker_res.get("result") if ticker_res.get("success") else None
-        quote = normalize_quote(tick, time.time()) if isinstance(tick, dict) else None
-        analysis["quote_valid"] = bool(quote and self.validator.validate_ticker_data(symbol, tick)["is_valid"])
+        # Quotes remain live even if the batch straddles a candle close.
+        quote, issue = inspect_quote(tick, time.time())
+        if not ticker_res.get("success"):
+            issue = "rate_limited" if ticker_res.get("status_code") == 429 else "ticker_request_failed"
+        elif quote and not self.validator.validate_ticker_data(symbol, tick)["is_valid"]:
+            issue = "invalid_mark_or_spot"
+        analysis["quote_valid"] = issue is None
+        if issue:
+            analysis["quote_issue"] = issue
         if analysis["quote_valid"]:
             analysis.update(quote)
             analysis["open_interest"] = tick.get("oi_contracts", tick.get("oi"))
@@ -870,8 +883,10 @@ class RegimeAnalystAgent:
         Analyze watchlist and compute aggregate market breadth, volatility temperature, and BTC anchor.
         """
         results = {}
+        # All symbols must use the same completed bars for market breadth.
+        candle_cutoff = int(time.time())
         for sym in symbols:
-            res = self.analyze_symbol(sym, resolution)
+            res = self.analyze_symbol(sym, resolution, candle_cutoff=candle_cutoff)
             if "error" not in res:
                 results[sym] = res
 

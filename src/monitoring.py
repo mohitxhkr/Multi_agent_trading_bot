@@ -101,13 +101,16 @@ class SystemMonitor:
                 "error": error
             })
 
-    def record_trade_rejection(self, code: str, symbol: str, reason: str):
+    def record_trade_rejection(self, code: str, symbol: str, reason: str, *, quote_issue: Optional[str] = None):
         """Categorize and count candidate rejections."""
         with self._lock:
             self._roll_day()
             self.rejection_reasons[code] += 1
             for counts in (self._daily["rejections"], self._daily["by_symbol"].setdefault(symbol, {})):
                 counts[code] = counts.get(code, 0) + 1
+            if code == "QUOTE_VETO" and quote_issue:
+                issues = self._daily.setdefault("quote_issues", {})
+                issues[quote_issue] = issues.get(quote_issue, 0) + 1
         self._add_event("TRADE_REJECTION", {
             "code": code,
             "symbol": symbol,

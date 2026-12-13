@@ -399,7 +399,8 @@ class StrategyAgent:
         has_hp = bool(hp_setup.get("qualified"))
 
         if analysis.get("quote_valid") is False:
-            self._record_rejection(symbol, "Missing, stale or invalid exchange quote", "QUOTE_VETO")
+            issue = analysis.get("quote_issue", "unavailable")
+            self._record_rejection(symbol, f"Exchange quote rejected ({issue})", "QUOTE_VETO")
             return None
         current_price = float(analysis.get("current_price") or hp_setup.get("entry_price") or 0.0)
         spread_pct = float(analysis.get("spread_pct") or 0.0)

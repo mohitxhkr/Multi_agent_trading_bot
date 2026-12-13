@@ -30,6 +30,13 @@ def closed_candles(data, seconds, now):
 
 def normalize_quote(ticker, received_at):
     """Accept the documented nested quotes and the older flat ticker format."""
+    return inspect_quote(ticker, received_at)[0]
+
+
+def inspect_quote(ticker, received_at):
+    """Return a validated quote or a fixed reason safe for public health counters."""
+    if not isinstance(ticker, dict) or not ticker:
+        return None, "missing_ticker"
     quotes = ticker.get("quotes") or {}
     try:
         bid = float(quotes.get("best_bid") or ticker.get("bid") or ticker.get("best_bid") or 0)
@@ -39,13 +46,17 @@ def normalize_quote(ticker, received_at):
         while math.isfinite(timestamp) and timestamp > 1e11:
             timestamp /= 1000
     except (AttributeError, ValueError, TypeError, OverflowError):
-        return None
+        return None, "malformed_ticker"
     if not all(math.isfinite(x) and x > 0 for x in (mark, bid, ask, timestamp)):
-        return None
-    if ask < bid or not -5 <= received_at - timestamp <= 60:
-        return None
+        return None, "invalid_price_or_timestamp"
+    if ask < bid:
+        return None, "crossed_book"
+    if received_at - timestamp < -5:
+        return None, "future_quote"
+    if received_at - timestamp > 60:
+        return None, "stale_quote"
     return dict(bid_price=bid, ask_price=ask, mark_price=mark,
-                spread_pct=(ask - bid) / bid * 100, data_timestamp=timestamp)
+                spread_pct=(ask - bid) / bid * 100, data_timestamp=timestamp), None
 
 
 class MarketDataValidator:

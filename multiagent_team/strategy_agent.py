@@ -33,6 +33,16 @@ from src.technical_analysis import (
 logger = logging.getLogger("strategy-agent")
 
 
+def confluence_score(raw: float) -> float:
+    """Keep the existing tiers through 90 and scale additional evidence gradually."""
+    if raw <= 90:
+        return max(0, int(raw))
+    # Thirty extra points use half the remaining scale. This is a ranking
+    # score, not a probability. Never round a finite score up to 100.
+    extra = raw - 90
+    return min(99.99, round(90 + 10 * extra / (30 + extra), 2))
+
+
 # =============================================================================
 # ASSET-SPECIFIC CONFIGURATIONS
 # =============================================================================
@@ -1187,7 +1197,8 @@ class StrategyAgent:
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
-        total_normalized_score = max(0, min(100, int(total_normalized_score)))
+        raw_score = total_normalized_score
+        total_normalized_score = confluence_score(raw_score)
 
         if pat_adj > 0 and "REINFORCED" not in thesis:
             thesis = f"⚡ [REINFORCED PATTERN +{pat_adj}pts] {thesis}"
@@ -1235,6 +1246,7 @@ class StrategyAgent:
             "entry_trigger_5m_score": atr_boost + vwap_boost + macd_boost,
             "volume_order_flow_score": order_flow_boost,
             "adaptive_learning_adjustment": pat_adj,
+            "raw_score": raw_score,
             "total_score": total_normalized_score
         }
 

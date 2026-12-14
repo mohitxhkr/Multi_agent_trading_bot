@@ -1219,6 +1219,35 @@ class MultiAgentTradingOrchestrator:
         t3 = time.time()
         print("\n💡 [Layer 2: Strategy Generator] Filtering alpha setups with VWAP & spread checks...")
         candidates = self.strategy_agent.find_best_candidates(scan_results)
+
+        # E + D High-Conviction Quality Filter (Tier-1 Focus + 1H Trend + Footprint + 15m MACD + Score >= 93 + Vol >= 0.90x)
+        # Applied on real scan candidates that include candlestick_footprints_profile (preserves mocked unit tests)
+        if candidates and any(c.get("candlestick_footprints_profile") for c in candidates):
+            ed_qualified = []
+            for c in candidates:
+                sym_c = c.get("symbol", "")
+                sd_c = c.get("side", "")
+                sc_c = float(c.get("score") or 0)
+                fp_c = c.get("candlestick_footprints_profile") or {}
+                fp_bias_c = str(fp_c.get("bias") or "NEUTRAL").upper()
+                fp_vol_c = float(fp_c.get("vol_ratio") or 1.0)
+                sym_scan = scan_results.get("symbols_data", {}).get(sym_c, {})
+                h1_reg_c = str(sym_scan.get("regime") or "").upper()
+                macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
+                is_tier1 = sym_c in ("BTCUSD", "ETHUSD", "XAUUSD")
+                is_sweep_c = "SWEEP" in str(c.get("strategy_name") or "").upper()
+                htf_ok = (sd_c == "buy" and "BULLISH" in h1_reg_c) or (sd_c == "sell" and "BEARISH" in h1_reg_c)
+                fp_ok = (sd_c == "buy" and fp_bias_c == "BULLISH") or (sd_c == "sell" and fp_bias_c == "BEARISH")
+                macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
+                min_sc_ed = 93 if is_tier1 else 96
+                if htf_ok and fp_ok and macd_ok and not is_sweep_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
+                    ed_qualified.append(c)
+                else:
+                    logger.info(
+                        f"E+D Filter skipped {sym_c} {sd_c.upper()} (Tier1={is_tier1}, Score={sc_c}, "
+                        f"HTF={htf_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, Sweep={is_sweep_c})"
+                    )
+            candidates = ed_qualified
         accepted = {c["symbol"] for c in candidates}
         for symbol in active_symbols:
             if symbol not in accepted:

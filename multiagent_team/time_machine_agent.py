@@ -605,7 +605,8 @@ class TimeMachineAgent:
                     return False
                 breakout = (c_high > recent_high or bos_detected) and c_price > c_ema21
                 rsi_ok = 40.0 <= c_rsi <= 80.0
-                return breakout and rsi_ok and h1_bullish and fp_bullish
+                macd_ok = (c_hist >= 0 or c_hist > p_hist)
+                return breakout and rsi_ok and h1_bullish and fp_bullish and macd_ok and c_vol >= 0.90 * v_sma
 
             # 4. Momentum Impulse (High_Volume_Momentum_Impulse)
             if "momentum" in strat_lower or "impulse" in strat_lower:
@@ -617,7 +618,7 @@ class TimeMachineAgent:
             # 4. FVG Retest (Institutional_SMC_Bullish_FVG_Retest) - 50% Consequent Encroachment (CE)
             if "fvg" in strat_lower:
                 active_fvg_retest = fvg_res.get("retest_type") == "BULLISH_FVG_RETEST"
-                return active_fvg_retest and c_price >= c_vwap * 0.995 and h1_bullish and fp_bullish
+                return active_fvg_retest and c_price >= c_vwap * 0.995 and h1_bullish and fp_bullish and (c_hist >= 0 or c_hist > p_hist) and c_vol >= 0.90 * v_sma
 
             # Default / Generic High Confluence Buy: Full SMC Confluence Model
             swept_low = (sweep_type == "BULLISH_SSL_SWEEP") or (c_low < recent_low and c_price > recent_low)
@@ -661,7 +662,8 @@ class TimeMachineAgent:
                     return False
                 breakdown = (c_low < recent_low or bos_detected) and c_price < c_ema21
                 rsi_ok = 20.0 <= c_rsi <= 55.0
-                return breakdown and rsi_ok and h1_bearish and fp_bearish
+                macd_ok = (c_hist <= 0 or c_hist < p_hist)
+                return breakdown and rsi_ok and h1_bearish and fp_bearish and macd_ok and c_vol >= 0.90 * v_sma
 
             # 4. Momentum Impulse (High_Volume_Momentum_Impulse)
             if "momentum" in strat_lower or "impulse" in strat_lower:
@@ -673,7 +675,7 @@ class TimeMachineAgent:
             # 5. FVG Retest (Institutional_SMC_Bearish_FVG_Retest) - 50% Consequent Encroachment (CE)
             if "fvg" in strat_lower:
                 active_fvg_retest = fvg_res.get("retest_type") == "BEARISH_FVG_RETEST"
-                return active_fvg_retest and c_price <= c_vwap * 1.005 and h1_bearish and fp_bearish
+                return active_fvg_retest and c_price <= c_vwap * 1.005 and h1_bearish and fp_bearish and (c_hist <= 0 or c_hist < p_hist) and c_vol >= 0.90 * v_sma
 
             # Default / Generic High Confluence Sell: Full SMC Confluence Model
             swept_high = (sweep_type == "BEARISH_BSL_SWEEP") or (c_high > recent_high and c_price < recent_high)

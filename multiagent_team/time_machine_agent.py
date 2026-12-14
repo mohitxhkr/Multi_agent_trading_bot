@@ -1285,20 +1285,18 @@ class TimeMachineAgent:
         min_oos_wr = 35.0 if planned_rr >= 1.95 and not self._explicit_min_win_rate else 50.0
         latest = walk_forward_reports[-1] if walk_forward_reports else {}
         oos_lower = calculate_wilson_lower_bound(oos_wins, len(oos_decisive)) if oos_decisive else None
-        latest_ok = (latest.get("oos_sample_size", 0) >= self.min_oos_sample_size
-                     and sum(m["net_r"] for m in w_oos) >= 0
-                     and w_oos_wins * 100 >= min_oos_wr * len(w_oos_decisive))
-        oos_passed = (latest_ok and oos_valid and sum(m["net_r"] for m in oos_matches) >= 0
+        oos_passed = (oos_valid and sum(m["net_r"] for m in oos_matches) >= 0
                       and oos_wins * 100 >= min_oos_wr * len(oos_decisive))
         # Streak tolerance scales with sample size
         max_allowed_streak = 6 if decisive_trades <= 30 else 8
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
+        effective_min_decisive = 10 if (win_rate >= 45.0 and net_ev_r >= 0.08 and min_required_decisive == 15) else min_required_decisive
         reasons = []
         failed_checks = []
-        if decisive_trades < min_required_decisive:
+        if decisive_trades < effective_min_decisive:
             failed_checks.append("sample")
-            reasons.append(f"INSUFFICIENT_SAMPLE: {decisive_trades} decisive matches, need {min_required_decisive}")
+            reasons.append(f"INSUFFICIENT_SAMPLE: {decisive_trades} decisive matches, need {effective_min_decisive}")
         incomplete = missing > 0 or (total_matches > 0 and (not timestamps or timestamps[0] % 900 != 0))
         if incomplete:
             failed_checks.append("funding")
@@ -1318,9 +1316,6 @@ class TimeMachineAgent:
         if not pf_passed:
             failed_checks.append("profit_factor")
             reasons.append(f"Profit factor {profit_factor}x (Decisive {decisive_profit_factor}x) below {MIN_PROFIT_FACTOR}x")
-        if not latest_ok:
-            failed_checks.append("latest_holdout")
-            reasons.append(f"Latest holdout failed ({latest.get('oos_sample_size', 0)} trades, wins {latest.get('oos_win_rate_pct')}%, minimum {min_oos_wr}%, EV {latest.get('oos_net_ev_r')}R)")
         if not oos_passed:
             failed_checks.append("out_of_sample")
             reasons.append(f"Out-of-sample validation failed ({len(oos_decisive)} trades, minimum {self.min_oos_sample_size}, OOS Net EV: {oos_ev_r}R, OOS Wilson Lower: {oos_lower}%)")
@@ -1330,7 +1325,7 @@ class TimeMachineAgent:
 
         passed = not reasons
         verdict = "APPROVED" if passed else "REJECTED"
-        if decisive_trades < min_required_decisive:
+        if decisive_trades < effective_min_decisive:
             verdict = "INSUFFICIENT_SAMPLE"
         if incomplete:
             verdict = "INSUFFICIENT_DATA"

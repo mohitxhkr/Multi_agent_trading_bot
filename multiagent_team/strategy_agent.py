@@ -696,7 +696,7 @@ class StrategyAgent:
                 else:
                     raw_support = smc_15m["recent_swing_low"] if smc_15m["recent_swing_low"] > 0 else (entry - 0.70 * atr_15m)
                     sl = max(raw_support - (0.15 * atr_15m), entry - (0.95 * atr_15m))
-                    sl = min(sl, entry - (0.35 * atr_15m))
+                    sl = min(sl, entry - min(max(0.55 * atr_15m, entry * 0.0065), 1.50 * atr_15m))
                 if is_reversal_trade and sweep_extreme > 0 and (entry - sweep_extreme) <= (1.60 * atr_15m):
                     sl = min(sl, sweep_extreme - (0.15 * atr_15m))
             else:
@@ -705,7 +705,7 @@ class StrategyAgent:
                 else:
                     raw_resistance = smc_15m["recent_swing_high"] if smc_15m["recent_swing_high"] > 0 else (entry + 0.70 * atr_15m)
                     sl = min(raw_resistance + (0.15 * atr_15m), entry + (0.95 * atr_15m))
-                    sl = max(sl, entry + (0.35 * atr_15m))
+                    sl = max(sl, entry + min(max(0.55 * atr_15m, entry * 0.0065), 1.50 * atr_15m))
                 if is_reversal_trade and sweep_extreme > 0 and (sweep_extreme - entry) <= (1.60 * atr_15m):
                     sl = max(sl, sweep_extreme + (0.15 * atr_15m))
 
@@ -719,8 +719,8 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "INVALID_SL_VETO")
             return None
 
-        # Tight SL Cap: keep SL low (<= min(1.30 * ATR, 0.90% of entry)) for maximum risk efficiency
-        max_sl_dist = min(1.30 * atr_15m, entry * 0.0090) if (atr_15m > 0 and entry > 0) else (entry * 0.0090)
+        # Tight SL Cap: keep SL low (<= min(1.30 * ATR, 0.95% of entry)) for maximum risk efficiency
+        max_sl_dist = min(1.30 * atr_15m, entry * 0.0095) if (atr_15m > 0 and entry > 0) else (entry * 0.0095)
         if entry > 0 and max_sl_dist > 0 and abs(entry - sl) > max_sl_dist:
             sl = round(entry - max_sl_dist, 4) if side == "buy" else round(entry + max_sl_dist, 4)
 

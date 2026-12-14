@@ -19,6 +19,54 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def account_error(response):
+    """Short, Telegram-safe diagnostics without gateway HTML or credential context."""
+    response = response if isinstance(response, dict) else {}
+    status = response.get("status_code")
+    error = response.get("error")
+    code = error.get("code") if isinstance(error, dict) else error
+    if isinstance(status, int) and status >= 500:
+        return f"Delta account service unavailable (HTTP {status})"
+    if status == 429:
+        return "Delta rate limit reached (HTTP 429)"
+    if code == "ip_not_whitelisted":
+        return "Delta rejected the server IP. Check the allowed outbound IPs for this key"
+    if code in ("invalid_api_key", "MISSING_API_CREDENTIALS"):
+        return "Check the Delta API key and account environment"
+    if code in ("SignatureExpired", "signature_expired"):
+        return "Delta signature expired. Check server clock and network delay"
+    if code == "NETWORK_ERROR":
+        return "Delta account connection failed"
+    if isinstance(status, int) and status >= 400:
+        return f"Delta account request failed (HTTP {status})"
+    return "Delta account response missing or invalid"
+
+
+def verified_positions(response):
+    """Return active rows or None. Only a valid empty snapshot means flat."""
+    if not isinstance(response, dict) or response.get("success") is not True:
+        return None
+    rows = response.get("result")
+    if not isinstance(rows, list):
+        return None
+    active = []
+    for row in rows:
+        if not isinstance(row, dict) or isinstance(row.get("size"), bool):
+            return None
+        try:
+            size = float(row.get("size"))
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not math.isfinite(size):
+            return None
+        if size:
+            symbol = row.get("product_symbol") or row.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                return None
+            active.append(row)
+    return active
+
+
 class DeltaExchangeClient:
     """
     Authenticated client for Delta Exchange REST API v2.
@@ -122,13 +170,14 @@ class DeltaExchangeClient:
                         "message": "Delta Exchange API Key and API Secret must be set in .env or passed to client."
                     }
                 }
-            timestamp = str(int(time.time()))
-            signature = self._generate_signature(method, timestamp, path, query_string, body)
             headers["api-key"] = self.api_key
-            headers["timestamp"] = timestamp
-            headers["signature"] = signature
 
         for attempt in range(2):
+            if authenticated:
+                # Delta expires signed requests after five seconds. Sign each attempt.
+                timestamp = str(int(time.time()))
+                headers = {**headers, "timestamp": timestamp,
+                           "signature": self._generate_signature(method, timestamp, path, query_string, body)}
             try:
                 response = self.session.request(
                     method=method,
@@ -138,6 +187,9 @@ class DeltaExchangeClient:
                     timeout=self.timeout
                 )
 
+                if method == "GET" and response.status_code in (502, 503, 504) and attempt == 0:
+                    time.sleep(1.0)
+                    continue
                 if response.status_code == 429 and attempt == 0:
                     time.sleep(1.5)
                     continue
@@ -148,8 +200,12 @@ class DeltaExchangeClient:
                     return {
                         "success": False,
                         "status_code": response.status_code,
-                        "error": {"code": "INVALID_JSON", "message": response.text}
+                        "error": {"code": "INVALID_JSON", "message": f"Non-JSON exchange response (HTTP {response.status_code})"}
                     }
+
+                if not isinstance(data, dict):
+                    return {"success": False, "status_code": response.status_code,
+                            "error": {"code": "INVALID_RESPONSE"}}
 
                 if response.status_code >= 400:
                     return {
@@ -161,7 +217,8 @@ class DeltaExchangeClient:
                 return data
 
             except requests.exceptions.RequestException as e:
-                if attempt == 0:
+                # A timed-out order may already have been accepted by the venue.
+                if method == "GET" and attempt == 0:
                     time.sleep(1.0)
                     continue
                 return {
@@ -354,12 +411,12 @@ class DeltaExchangeClient:
         
         if self.api_key and self.api_secret:
             auth_res = self._request("GET", "/v2/wallet/balances", authenticated=True)
-            if auth_res.get("success"):
+            if auth_res.get("success") and isinstance(auth_res.get("result"), list):
                 auth_ok = True
                 auth_msg = "Authenticated successfully with Delta Exchange."
                 account_data = auth_res.get("result")
             else:
-                auth_msg = str(auth_res.get("error", "Authentication failed"))
+                auth_msg = account_error(auth_res)
         else:
             auth_msg = "API credentials not configured yet."
 

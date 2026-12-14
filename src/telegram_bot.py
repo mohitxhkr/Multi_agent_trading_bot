@@ -15,6 +15,7 @@ import json
 import hashlib
 import logging
 from src.telegram_transport import telegram_request
+from src.delta_client import account_error, verified_positions
 # pyrefly: ignore[missing-import]
 from dotenv import load_dotenv
 
@@ -1526,44 +1527,41 @@ class TelegramConfirmationBot:
 
             try:
                 wallet = client.get_wallet_balances()
-                avail_usd = 0.0
-                if isinstance(wallet, dict) and wallet.get("result"):
-                    for a in wallet["result"]:
-                        if a.get("asset_symbol") in ["USD", "USDT", "USDC"]:
-                            avail_usd += float(a.get("available_balance", "0") or 0.0)
-                elif isinstance(wallet, dict) and wallet.get("meta", {}).get("net_equity"):
-                    avail_usd = float(wallet["meta"]["net_equity"])
-
                 pos_res = client.get_positions()
-                active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0] if pos_res.get("success") else []
+                active_pos = verified_positions(pos_res)
                 orders_res = client.get_open_orders()
-                open_orders = orders_res.get("result", []) if orders_res.get("success") else []
+                orders = orders_res.get("result") if orders_res.get("success") else None
+                balances = wallet.get("result") if wallet.get("success") else None
+                cash = "Unknown"
+                if isinstance(balances, list):
+                    values = [float(a["available_balance"]) for a in balances
+                              if a.get("asset_symbol") in ("USD", "USDT", "USDC")
+                              and a.get("available_balance") is not None]
+                    if values and math.isfinite(sum(values)):
+                        cash = f"${sum(values):,.2f} USD"
 
                 status_lines = [
-                    "🤖 <b>[DELTA 24/7 CLOUD BOT STATUS]</b>",
-                    "━━━━━━━━━━━━━━━━━━━━━━",
-                    "• <b>Cloud Status:</b> 🟢 <b>SCANNING 24/7 (SILENT MODE)</b>",
-                    f"• <b>Available Cash:</b> <code>${avail_usd:,.2f} USD</code>",
-                    f"• <b>Active Positions:</b> <b>{len(active_pos)}</b> | <b>Open Orders:</b> <b>{len(open_orders)}</b>",
-                    "• <b>Notifications:</b> ⚡ <b>Only on Trade Signals & Exits</b>",
-                    "• <b>Core Focus:</b> 🌟 <b>BTC, ETH, XAU (Gold)</b>"
+                    "<b>Delta bot status</b>",
+                    f"Available cash: <code>{cash}</code>",
+                    f"Active positions: {len(active_pos) if active_pos is not None else 'Unknown'}",
+                    f"Open orders: {len(orders) if isinstance(orders, list) else 'Unknown'}",
                 ]
-
-                if not pos_res.get("success"):
-                    err = pos_res.get("error", {})
-                    err_code = err.get("code") if isinstance(err, dict) else str(err)
-                    if "ip_not_whitelisted" in err_code:
-                        client_ip = err.get("context", {}).get("client_ip", "") if isinstance(err, dict) else ""
-                        status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-                        status_lines.append(f"⚠️ <b>DELTA API WARNING:</b> IP Whitelisting active on your key.")
-                        status_lines.append(f"  <i>Please edit your key on Delta Exchange and leave Allowed IPs blank so cloud IP <code>{client_ip}</code> is permitted.</i>")
+                if cash == "Unknown":
+                    status_lines.append(f"Wallet: {account_error(wallet)}")
+                if active_pos is None:
+                    status_lines.append(f"Positions: {account_error(pos_res)}")
+                if not isinstance(orders, list):
+                    status_lines.append(f"Orders: {account_error(orders_res)}")
+                if active_pos is None or cash == "Unknown":
+                    status_lines.append("New proposals paused until the account can be verified.")
+                status_lines.append(orchestrator.system_monitor.scan_summary())
 
                 if active_pos:
                     status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
                     status_lines.append("📊 <b>ACTIVE RUNNING POSITION:</b>")
                     for p in active_pos:
-                        sym = p.get("product_symbol")
-                        raw_size = int(p.get("size", 0))
+                        sym = p.get("product_symbol") or p.get("symbol")
+                        raw_size = float(p["size"])
                         dir_tag = "🟢 LONG" if raw_size > 0 else "🔴 SHORT"
                         ent = float(p.get("entry_price", 0))
                         mark = float(p.get("mark_price", 0))
@@ -1576,7 +1574,7 @@ class TelegramConfirmationBot:
                 status_lines.append("⚡ <i>Type /positions for active trades, /trade to propose, or /levels for chart.</i>")
                 reply("\n".join(status_lines))
             except Exception as e:
-                reply(f"⚠️ Error fetching status: {e}")
+                reply("Could not verify account status. Check Delta directly.")
 
         elif cmd in ["/scan", "/market"]:
             # Route to breakout levels which gives clear, structured market plans and candlestick chart
@@ -1594,34 +1592,24 @@ class TelegramConfirmationBot:
 
             try:
                 pos_res = client.get_positions()
-                if not pos_res.get("success"):
-                    err = pos_res.get("error", "Failed to query Delta Exchange API")
-                    err_code = err.get("code") if isinstance(err, dict) else str(err)
-                    if "ip_not_whitelisted" in err_code:
-                        client_ip = err.get("context", {}).get("client_ip", "") if isinstance(err, dict) else ""
-                        reply(
-                            f"🔒 <b>[DELTA EXCHANGE IP RESTRICTION DETECTED]</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                            f"• <b>Issue:</b> Your Delta API Key has IP Whitelisting enabled.\n"
-                            f"• <b>Cloud Server IP:</b> <code>{client_ip}</code>\n"
-                            f"• <b>Quick Fix:</b> Log into Delta Exchange (Settings → API Keys), edit your key and <b>leave the Allowed IPs / IP Whitelist field completely blank</b> (or allow all IPs).\n"
-                            f"• Once saved, your cloud bot will instantly access positions and execute trades 24/7!"
-                        )
-                    else:
-                        reply(f"⚠️ <b>Could not fetch positions from Delta Exchange:</b>\n<code>{err}</code>")
+                active_pos = verified_positions(pos_res)
+                if active_pos is None:
+                    reply(f"<b>Open positions unknown.</b> {account_error(pos_res)}. "
+                          "Check positions and protective orders directly on Delta.")
                     return
-
-                active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0]
-                orders_res = client.get_open_orders()
-                open_orders = orders_res.get("result", []) if orders_res.get("success") else []
-
                 if not active_pos:
-                    reply("📊 <b>No open positions.</b> Capital is 100% in cash USD.")
+                    reply("<b>No open positions.</b>")
                 else:
-                    lines = ["📊 <b>[ACTIVE OPEN POSITIONS]</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
+                    orders_res = client.get_open_orders()
+                    open_orders = orders_res.get("result") if orders_res.get("success") else None
+                    orders_known = isinstance(open_orders, list)
+                    lines = ["<b>Active open positions</b>"]
+                    if not orders_known:
+                        lines.append(f"Protective orders unknown. {account_error(orders_res)}")
+                        open_orders = []
                     for p in active_pos:
-                        sym = p.get("product_symbol")
-                        raw_size = int(p.get("size", 0))
+                        sym = p.get("product_symbol") or p.get("symbol")
+                        raw_size = float(p["size"])
                         dir_str = "🟢 LONG" if raw_size > 0 else "🔴 SHORT"
                         contracts = abs(raw_size)
                         ent = float(p.get("entry_price", 0))
@@ -1630,8 +1618,7 @@ class TelegramConfirmationBot:
 
                         # Look up active bracket SL and TP orders
                         pid = p.get("product_id")
-                        sl_price = "None"
-                        tp_price = "None"
+                        sl_price = tp_price = "None" if orders_known else "Unknown"
                         for o in open_orders:
                             if o.get("product_id") == pid:
                                 s_type = o.get("stop_order_type")
@@ -1657,7 +1644,7 @@ class TelegramConfirmationBot:
                     lines.append("🛡️ <i>Actively monitored by Trailing Stop Manager (+0.50R BE Shield).</i>")
                     reply("\n".join(lines))
             except Exception as e:
-                reply(f"⚠️ Error fetching positions: {e}")
+                reply("Could not verify positions. Check Delta directly.")
 
         elif cmd in ["/trade", "/proposal", "/propose", "/scalp", "/findtrade", "/find_trade"]:
             if not is_admin:

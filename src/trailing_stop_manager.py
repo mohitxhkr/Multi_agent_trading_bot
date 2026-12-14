@@ -16,7 +16,7 @@ import logging
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from src.delta_client import DeltaExchangeClient
+from src.delta_client import DeltaExchangeClient, verified_positions
 from src.telegram_notifier import TelegramNotifier
 from src.technical_analysis import round_price
 
@@ -239,13 +239,11 @@ class TrailingStopManager:
         Detects order fills, Take Profit hits, and Stop Loss exits automatically.
         """
         positions_res = self.client.get_positions()
-        if not positions_res.get("success") or not isinstance(positions_res.get("result"), list):
+        active_positions = verified_positions(positions_res)
+        if active_positions is None:
             return []
 
-        active_positions = [p for p in positions_res.get("result", []) if int(p.get("size", 0)) != 0]
         active_symbols = {p.get("product_symbol") or p.get("symbol") for p in active_positions}
-        if None in active_symbols:
-            return []
 
         # -----------------------------------------------------------------
         # STEP 1: DETECT CLOSED POSITIONS (Target Hit / Stop Loss Hit)

@@ -45,7 +45,7 @@ scanner_status = {
         "authenticated": None,
         "auth_message": "Initializing background diagnostics",
         "positions_success": None,
-        "active_positions_count": 0,
+        "active_positions_count": None,
         "active_symbols": [],
         "positions_error": None,
         "updated_at": None,
@@ -58,6 +58,7 @@ _HEALTH_PATHS = frozenset(["/", "/health", "/status", "/ping", "/healthz"])
 
 def _fetch_exchange_diagnostics(client=None) -> dict:
     """Query Delta Exchange API for authentication and active positions diagnostics."""
+    from src.delta_client import account_error, verified_positions
     conn_auth = False
     conn_msg = "Not tested"
     pos_success = False
@@ -77,22 +78,21 @@ def _fetch_exchange_diagnostics(client=None) -> dict:
         conn_msg = conn.get("message", "")
 
         pos = api_client.get_positions()
-        pos_success = pos.get("success", False)
-        if pos_success:
-            raw_pos = pos.get("result", [])
-            active = [p for p in raw_pos if abs(float(p.get("size", 0.0) or 0.0)) > 0]
-        else:
-            pos_error = str(pos.get("error"))
-    except Exception as e:
-        conn_msg = f"Diagnostics error: {str(e)}"
-        pos_error = str(e)
+        active = verified_positions(pos)
+        pos_success = active is not None
+        if not pos_success:
+            pos_error = account_error(pos)
+    except Exception:
+        if not conn_auth:
+            conn_msg = "Delta account diagnostics unavailable"
+        pos_error = "Delta position diagnostics unavailable"
 
     return {
         "authenticated": conn_auth,
         "auth_message": conn_msg,
         "positions_success": pos_success,
-        "active_positions_count": len(active),
-        "active_symbols": [p.get("product_symbol") or p.get("symbol") for p in active],
+        "active_positions_count": len(active) if pos_success else None,
+        "active_symbols": [p.get("product_symbol") or p.get("symbol") for p in active] if pos_success else None,
         "positions_error": pos_error,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     }
@@ -201,7 +201,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "auth_message": diag.get("auth_message"),
                 "news_sentiment": _read_cached_sentiment(),
                 "positions_success": diag.get("positions_success"),
-                "active_positions_count": diag.get("active_positions_count", 0),
+                "active_positions_count": diag.get("active_positions_count"),
                 "active_symbols": diag.get("active_symbols", []),
                 "positions_error": diag.get("positions_error"),
             }

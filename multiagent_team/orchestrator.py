@@ -21,7 +21,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-from src.delta_client import DeltaExchangeClient
+from src.delta_client import DeltaExchangeClient, account_error, verified_positions
 from src.risk_manager import RiskManager
 from src.state_manager import StateManager
 from src.emergency_controller import EmergencyController
@@ -148,15 +148,16 @@ class MultiAgentTradingOrchestrator:
 
         symbols_data = scan_results.get("symbols_data", {})
         pos_res = self.client.get_positions()
-        active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0] if pos_res.get("success") else []
+        active_pos = verified_positions(pos_res)
         orders_res = self.client.get_open_orders()
-        open_orders = orders_res.get("result", []) if orders_res.get("success") else []
+        open_orders = orders_res.get("result") if orders_res.get("success") else None
 
         lines = [
             "📡 <b>[DELTA 24/7 LIVE SCANNER PULSE]</b>",
             "━━━━━━━━━━━━━━━━━━━━━━",
             "• <b>Status:</b> 🟢 <b>SCANNING 24/7 ON CLOUD</b>",
-            f"• <b>Active Positions:</b> <b>{len(active_pos)}</b> | <b>Open Orders:</b> <b>{len(open_orders)}</b>"
+            f"• <b>Active Positions:</b> <b>{len(active_pos) if active_pos is not None else 'Unknown'}</b> | "
+            f"<b>Open Orders:</b> <b>{len(open_orders) if isinstance(open_orders, list) else 'Unknown'}</b>"
         ]
 
         posture_state = self.exposure_coach.load_cached_posture() or {}
@@ -810,14 +811,11 @@ class MultiAgentTradingOrchestrator:
             symbol = trade["symbol"]
             pos = self.client.get_positions()
             wallet = self.client.get_wallet_balances()
-            if not pos.get("success") or not isinstance(pos.get("result"), list) or not wallet.get("success"):
+            positions = verified_positions(pos)
+            if positions is None or not wallet.get("success"):
                 return veto("Unable to verify positions or balance")
             if self.emergency_controller.is_halted()[0]:
                 return veto("Emergency halt active")
-            positions = [p for p in pos["result"] if float(p["size"]) != 0]
-            if any(not math.isfinite(float(p["size"])) or not (p.get("product_symbol") or p.get("symbol"))
-                   for p in positions):
-                return veto("Invalid position snapshot")
             balances = [b for b in wallet["result"] if b.get("asset_symbol") in ("USD", "USDT")]
             if not balances:
                 return veto("No collateral balance reported")
@@ -1086,15 +1084,24 @@ class MultiAgentTradingOrchestrator:
         pos_summary = self.portfolio_monitor.monitor_positions()
         active_cnt = pos_summary.get("active_count", 0)
         unrealized_pnl = pos_summary.get("total_unrealized_pnl_usd", 0.0)
-        print(f"   Active Positions: {active_cnt} | Total Unrealized PnL: ${unrealized_pnl:.2f}")
+        portfolio_unknown = pos_summary.get("exchange_sync_status") == "UNKNOWN"
+        if portfolio_unknown:
+            logger.warning("Portfolio snapshot unavailable. Continuing market analysis only.")
+        else:
+            print(f"   Active Positions: {active_cnt} | Total Unrealized PnL: ${unrealized_pnl:.2f}")
 
         # Reconcile local state with exchange positions
         raw_pos_res = self.client.get_positions()
-        active_pos_list = []
-        if raw_pos_res.get("success"):
-            raw_pos_list = raw_pos_res.get("result", [])
-            self.state_manager.reconcile_positions_with_exchange(raw_pos_list)
-            active_pos_list = [p for p in raw_pos_list if abs(float(p.get("size", 0.0) or 0.0)) > 0]
+        active_pos_list = verified_positions(raw_pos_res)
+        account_block = None
+        if active_pos_list is None:
+            account_block = ("POSITIONS_UNAVAILABLE", account_error(raw_pos_res))
+        else:
+            self.state_manager.reconcile_positions_with_exchange(raw_pos_res["result"])
+            if portfolio_unknown:
+                account_block = ("PORTFOLIO_UNAVAILABLE", "Could not verify portfolio snapshot")
+        if account_block:
+            self.system_monitor.record_trade_rejection(account_block[0], "ACCOUNT", account_block[1])
 
         # Check and update Trailing Stops
         trailing_updates = self.trailing_stop_manager.check_and_update_trailing_stops()
@@ -1186,11 +1193,12 @@ class MultiAgentTradingOrchestrator:
 
         # Check and dispatch pre-trade key level breakout/breakdown radar alerts with full posture & sentiment context
         try:
-            self.check_and_dispatch_level_breakout_alerts(
-                scan_results.get("symbols_data", {}),
-                posture_data=posture_data,
-                sentiment_report=sentiment_report,
-            )
+            if not account_block:
+                self.check_and_dispatch_level_breakout_alerts(
+                    scan_results.get("symbols_data", {}),
+                    posture_data=posture_data,
+                    sentiment_report=sentiment_report,
+                )
         except Exception as le:
             logger.debug(f"Pre-trade level alert check skipped: {le}")
 
@@ -1249,7 +1257,7 @@ class MultiAgentTradingOrchestrator:
             self.system_monitor.record_trade_rejection("POSTURE_FILTER", removed, direction_bias)
         # Automated Scale-In ("Adding to Winner") Detection:
         # If an active position is currently in profit, prioritize scale-in proposal!
-        for pos in active_pos_list:
+        for pos in ([] if account_block else active_pos_list):
             pos_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
             if pos_pnl > 0.0:
                 scale_cand = self._build_scale_in_candidate(pos, scan_results, posture_data)
@@ -1278,6 +1286,7 @@ class MultiAgentTradingOrchestrator:
             candles_1h = raw_data.get("_raw_candles_1h")
 
             tm_res = self._screen_history(c, candles_15m, candles_1h)
+            self.system_monitor.record_history_screen(tm_res)
             c["time_machine"] = tm_res
 
             if tm_res.get("passed"):
@@ -1296,8 +1305,9 @@ class MultiAgentTradingOrchestrator:
             ) or f"No setup met >= {self.time_machine.min_win_rate_pct:.0f}% win rate edge with positive EV."
             print(f"\n   All setups rejected by Time Machine Simulation ({best_veto_reason}). Capital protected.")
             return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": best_veto_reason}
-        else:
-            candidates = tm_qualified
+        if account_block:
+            return {"status": "REJECTED", "code": account_block[0], "reason": account_block[1]}
+        candidates = tm_qualified
 
         # -----------------------------------------------------------------
         # Layer 3: Risk & Authorization (Agent 5 + Agent 6)
@@ -1639,17 +1649,16 @@ class MultiAgentTradingOrchestrator:
         # Check existing active positions to prevent Delta Exchange duplicate bracket collision
         try:
             pos_res = self.client.get_positions()
-            if not pos_res.get("success") or not isinstance(pos_res.get("result"), list):
-                raise ValueError("Positions unavailable")
-            raw_positions = [p for p in pos_res["result"] if float(p["size"]) != 0]
-            active_pos_symbols = {str(p.get("product_symbol") or p.get("symbol") or "").upper()
-                                  for p in raw_positions}
-            if "" in active_pos_symbols or any(not math.isfinite(float(p["size"])) for p in raw_positions):
-                raise ValueError("Malformed positions")
         except Exception:
-            reason = "Cannot verify open positions. Please retry after the exchange responds."
+            pos_res = {"error": {"code": "NETWORK_ERROR"}}
+        raw_positions = verified_positions(pos_res)
+        if raw_positions is None:
+            reason = (f"Cannot verify open positions. {account_error(pos_res)}. "
+                      "New proposals paused. Use /positions to check recovery.\n"
+                      f"{self.system_monitor.scan_summary()}")
             self.notify_telegram_rejection(symbol or "PORTFOLIO", reason, "POSITIONS_UNAVAILABLE", chat_id=chat_id)
             return {"status": "REJECTED", "code": "POSITIONS_UNAVAILABLE", "reason": reason, "notified": True}
+        active_pos_symbols = {(p.get("product_symbol") or p["symbol"]).strip().upper() for p in raw_positions}
         is_scale_in = False
 
         sentiment_report = self._collect_news_sentiment_safe()

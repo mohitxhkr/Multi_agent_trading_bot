@@ -59,6 +59,29 @@ class SystemMonitor:
             self._roll_day()
             return deepcopy(self._daily)
 
+    def record_history_screen(self, result):
+        """Count evaluations separately from scans (one scan can test several setups)."""
+        with self._lock:
+            self._roll_day()
+            counts = self._daily.setdefault("history", {"tested": 0, "passed": 0,
+                                                        "negative_ev": 0, "insufficient_sample": 0})
+            counts["tested"] += 1
+            counts["passed"] += int(bool(result.get("passed")))
+            counts["negative_ev"] += int((result.get("expected_value_r") or 0) < 0)
+            counts["insufficient_sample"] += int(result.get("verdict") == "INSUFFICIENT_SAMPLE")
+
+    def scan_summary(self):
+        report = self.daily_report()
+        results = report["results"]
+        history = report.get("history", {})
+        summary = (f"Recorded today (IST): {report['completed']} automatic scans, "
+                   f"{results.get('NO_SETUPS_FOUND', 0)} without a qualifying setup, "
+                   f"{results.get('TIME_MACHINE_VETO', 0)} blocked by historical validation.")
+        if history:
+            summary += (f" Time Machine passed {history['passed']}/{history['tested']} evaluations. "
+                        f"{history['negative_ev']} had negative net expectancy.")
+        return summary
+
     def finish_cycle(self, result=None):
         with self._lock:
             self._roll_day()

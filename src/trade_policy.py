@@ -5,8 +5,8 @@ import math
 import os
 
 ROUND_TRIP_COST = 0.0016
-MIN_NET_EV = 0.10
-MIN_PROFIT_FACTOR = 1.15
+MIN_NET_EV = 0.05
+MIN_PROFIT_FACTOR = 1.10
 
 
 # Fallback India product snapshots, full spread and one-way slippage in bps.

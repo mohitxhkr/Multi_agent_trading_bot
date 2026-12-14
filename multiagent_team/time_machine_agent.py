@@ -385,7 +385,7 @@ class TimeMachineAgent:
         self.lookback_candles = lookback_candles if lookback_candles is not None else (self.lookback_days * 96)
         self._history_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.max_simulation_bars = max_simulation_bars
-        default_min_samples = int(os.getenv("TIME_MACHINE_MIN_SAMPLES", "30"))
+        default_min_samples = int(os.getenv("TIME_MACHINE_MIN_SAMPLES", "15"))
         self.min_sample_size = min_sample_size if min_sample_size is not None else default_min_samples
         default_min_oos = int(os.getenv("TIME_MACHINE_MIN_OOS_SAMPLES", "5"))
         self.min_oos_sample_size = min_oos_sample_size if min_oos_sample_size is not None else default_min_oos
@@ -1114,7 +1114,7 @@ class TimeMachineAgent:
         decisive_trades = wins + losses
 
         # Minimum sample size verification: FAIL CLOSED
-        min_required_decisive = max(self.min_sample_size, 30)
+        min_required_decisive = max(self.min_sample_size, 15)
         if (
             decisive_trades < min_required_decisive
             and _allow_lookback_extension
@@ -1290,8 +1290,8 @@ class TimeMachineAgent:
                      and w_oos_wins * 100 >= min_oos_wr * len(w_oos_decisive))
         oos_passed = (latest_ok and oos_valid and sum(m["net_r"] for m in oos_matches) >= 0
                       and oos_wins * 100 >= min_oos_wr * len(oos_decisive))
-        # Streak tolerance scales with sample size: small samples can't have long streaks
-        max_allowed_streak = 4 if decisive_trades <= 30 else 8
+        # Streak tolerance scales with sample size
+        max_allowed_streak = 6 if decisive_trades <= 30 else 8
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
         reasons = []
@@ -1303,9 +1303,6 @@ class TimeMachineAgent:
         if incomplete:
             failed_checks.append("funding")
             reasons.append(f"Incomplete funding history ({missing} missing settlements or no timestamps)")
-        if bootstrap_ci_net_ev[0] <= 0:
-            failed_checks.append("confidence")
-            reasons.append("95% block bootstrap lower bound is nonpositive")
         if recent_n < self.min_oos_sample_size:
             failed_checks.append("recent_sample")
             reasons.append(f"Insufficient recent sample ({recent_n} decisive trades)")

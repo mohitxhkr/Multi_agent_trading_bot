@@ -61,7 +61,41 @@ def replay_regime(closes, i):
     return "UP" if move > 0 else "DOWN"
 
 
-def funding_cost(rates, interval, entered, last_open, opens, entry_index, sign):
+class ReplayBracket:
+    """Shared event order for historical matches and post-decision paper checks."""
+
+    def __init__(self, entry, stop, target, volatile, reserve):
+        self.entry, self.stop, self.target = entry, stop, target
+        self.risk = abs(entry - stop)
+        self.sign = 1 if entry > stop else -1
+        self.volatile, self.reserve = volatile, reserve
+        self.stage = 0
+        self.ambiguous = False
+        self.max_adverse = 0.0
+
+    def step(self, op, high, low, close):
+        """Only orders active at the open can fill. Apply trailing changes after close."""
+        sign = self.sign
+        adverse, favorable = (low, high) if sign > 0 else (high, low)
+        self.max_adverse = max(self.max_adverse, sign * (self.entry - adverse) / self.entry)
+        stop_hit = sign * (adverse - self.stop) <= 0
+        target_hit = sign * (favorable - self.target) >= 0
+        if stop_hit or target_hit:
+            self.ambiguous = stop_hit and target_hit
+            if stop_hit and sign * (op - self.target) < 0:
+                return op if sign * (op - self.stop) < 0 else self.stop
+            return self.target
+        current_r = sign * (close - self.entry) / self.risk
+        self.stage, lock, target = trailing_levels(
+            current_r, self.stage, self.entry, self.risk, self.volatile, self.reserve)
+        if lock is not None:
+            self.stop = sign * max(sign * self.stop, sign * self.entry + lock * self.risk)
+        if target is not None:
+            self.target = sign * max(sign * self.target, sign * self.entry + target * self.risk)
+        return None
+
+
+def funding_cost(rates, interval, entered, last_open, opens, entry_index, sign, *, step_seconds=900):
     """Charge positions already open at settlement, before intrabar fills.
 
     Rates are percentage points. Approximate settlement notional with the
@@ -74,7 +108,7 @@ def funding_cost(rates, interval, entered, last_open, opens, entry_index, sign):
         if rate is None:
             missing += 1
             continue
-        price = opens[entry_index + (ts - entered) // 900]
+        price = opens[entry_index + (ts - entered) // step_seconds]
         cost += sign * rate / 100 * price / opens[entry_index]
     return cost, events, missing
 
@@ -373,6 +407,11 @@ class TimeMachineAgent:
         if all(ts in rates for ts in range(first, last + 1, interval)):
             self._funding_cache[key] = rates
         return rates
+
+    def paper_inputs(self, symbol, interval):
+        """Read previously fetched public data without adding scanner requests."""
+        cached = self._history_cache.get(f"{symbol}:1:2")
+        return (cached[1] if cached else None), self._funding_cache.get((symbol, interval), {})
 
     def paper_windows(self, setup, candles_15m, candles_1h, **inputs):
         """Evaluate fixed research windows on data available at the decision."""
@@ -998,13 +1037,10 @@ class TimeMachineAgent:
                 outcome = "TIMEOUT"
                 exit_price = sim_entry
                 bars_held = 0
-                max_adverse = 0.0
-                trailing_stage = 0
-                ambiguity = False
-
                 unit_risk = abs(sim_entry - initial_sl)
                 sign = 1 if side == "buy" else -1
                 volatile = bool(setup.get("is_high_volatility"))
+                bracket = ReplayBracket(sim_entry, sim_sl, sim_tp, volatile, reserve)
                 for step in range(1, sim_bars + 1):
                     bar_idx = i + step
                     bars_held = step
@@ -1022,32 +1058,16 @@ class TimeMachineAgent:
                             path = zip(*(minutes[k][start:stop] for k in "ohlc"))
 
                     for op, high, low, close in path:
-                        adverse, favorable = (low, high) if sign > 0 else (high, low)
-                        max_adverse = max(max_adverse, sign * (sim_entry - adverse) / sim_entry)
-                        sl_hit = sign * (adverse - sim_sl) <= 0
-                        tp_hit = sign * (favorable - sim_tp) >= 0
-                        # Only orders active at the interval open may fill. A gap
-                        # through a stop is filled at the worse opening price.
-                        if sl_hit or tp_hit:
-                            ambiguity = sl_hit and tp_hit
-                            if sl_hit and sign * (op - sim_tp) < 0:
-                                exit_price = op if sign * (op - sim_sl) < 0 else sim_sl
-                            else:
-                                exit_price = sim_tp
+                        fill = bracket.step(op, high, low, close)
+                        if fill is not None:
+                            exit_price = fill
                             outcome = "FILLED"
                             break
                         exit_price = close
-                        current_r = sign * (close - sim_entry) / unit_risk
-                        trailing_stage, lock, target = trailing_levels(
-                            current_r, trailing_stage, sim_entry, unit_risk, volatile, reserve)
-                        if lock is not None:
-                            sim_sl = sign * max(sign * sim_sl, sign * sim_entry + lock * unit_risk)
-                        if target is not None:
-                            sim_tp = sign * max(sign * sim_tp, sign * sim_entry + target * unit_risk)
                     if outcome != "TIMEOUT":
                         break
 
-                if ambiguity:
+                if bracket.ambiguous:
                     ambiguous_cases += 1
 
                 funding = 0.0
@@ -1071,14 +1091,14 @@ class TimeMachineAgent:
                     "exit_price": exit_price,
                     "outcome": outcome,
                     "bars_held": bars_held,
-                    "max_adverse_pct": max_adverse * 100.0,
+                    "max_adverse_pct": bracket.max_adverse * 100.0,
                     "gross_return_pct": gross_return_pct,
                     "net_return_pct": net_return_pct,
                     "execution": execution,
                     "funding": funding,
                     "gross_r": gross_r,
                     "net_r": net_r,
-                    "ambiguity_resolved": ambiguity
+                    "ambiguity_resolved": bracket.ambiguous
                 })
 
                 # Embargo step: skip forward past the holding duration to eliminate overlapping trade leakage
@@ -1123,6 +1143,7 @@ class TimeMachineAgent:
                 extended_result["lookback_extended"] = True
                 if extended_result.get("passed") and matches and sum(m["net_r"] for m in matches) < 0:
                     extended_result.update(passed=False, verdict="REJECTED",
+                                           failed_checks=["primary_ev"],
                                            reason="Negative primary-window net EV before extension.")
                 if extended_result.get("verdict") == "INSUFFICIENT_SAMPLE":
                     extended_result["reason"] += f" Still insufficient after {extended_days} days."
@@ -1274,28 +1295,40 @@ class TimeMachineAgent:
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
         reasons = []
+        failed_checks = []
         if decisive_trades < min_required_decisive:
+            failed_checks.append("sample")
             reasons.append(f"INSUFFICIENT_SAMPLE: {decisive_trades} decisive matches, need {min_required_decisive}")
         incomplete = missing > 0 or (total_matches > 0 and (not timestamps or timestamps[0] % 900 != 0))
         if incomplete:
+            failed_checks.append("funding")
             reasons.append(f"Incomplete funding history ({missing} missing settlements or no timestamps)")
         if bootstrap_ci_net_ev[0] <= 0:
+            failed_checks.append("confidence")
             reasons.append("95% block bootstrap lower bound is nonpositive")
         if recent_n < self.min_oos_sample_size:
+            failed_checks.append("recent_sample")
             reasons.append(f"Insufficient recent sample ({recent_n} decisive trades)")
         elif recent_ev < 0:
+            failed_checks.append("recent_ev")
             reasons.append(f"Recent {_recent_days}-day net EV negative ({recent_ev:+.3f}R)")
         if not edge_passed:
+            failed_checks.append("win_rate")
             reasons.append(f"Win rate {win_rate}% below required {required_wr}%")
         if not ev_passed:
+            failed_checks.append("net_ev")
             reasons.append(f"Realized Net EV {net_ev_r:+.2f}R (Decisive {decisive_ev_r:+.2f}R) below minimum {self.min_expected_value_r}R")
         if not pf_passed:
+            failed_checks.append("profit_factor")
             reasons.append(f"Profit factor {profit_factor}x (Decisive {decisive_profit_factor}x) below {MIN_PROFIT_FACTOR}x")
         if not latest_ok:
+            failed_checks.append("latest_holdout")
             reasons.append(f"Latest holdout failed ({latest.get('oos_sample_size', 0)} trades, wins {latest.get('oos_win_rate_pct')}%, minimum {min_oos_wr}%, EV {latest.get('oos_net_ev_r')}R)")
         if not oos_passed:
+            failed_checks.append("out_of_sample")
             reasons.append(f"Out-of-sample validation failed ({len(oos_decisive)} trades, minimum {self.min_oos_sample_size}, OOS Net EV: {oos_ev_r}R, OOS Wilson Lower: {oos_lower}%)")
         if not streak_passed:
+            failed_checks.append("loss_streak")
             reasons.append(f"Max consecutive losses ({max_consecutive_losses}) exceeded safety threshold")
 
         passed = not reasons
@@ -1318,6 +1351,7 @@ class TimeMachineAgent:
         return {
             "passed": passed,
             "verdict": verdict,
+            "failed_checks": failed_checks,
             "sample_size": decisive_trades,
             "total_matches": total_matches,
             "sideways_market_pct": sideways_market_pct,

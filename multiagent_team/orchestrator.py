@@ -1297,6 +1297,7 @@ class MultiAgentTradingOrchestrator:
                 self.system_monitor.record_trade_rejection("TIME_MACHINE_VETO", sym, tm_res.get("reason", ""))
 
         self.system_monitor.record_agent_duration("Agent4_TimeMachine", (time.time() - t4) * 1000)
+        self.system_monitor.review_rejected(candidates, self.time_machine)
 
         if not tm_qualified:
             best_veto_reason = (

@@ -39,9 +39,12 @@ class SystemMonitor:
 
         self._lock = threading.RLock()
         self._daily = {}
+        self._paper = {}
         try:
             with open(self.metrics_file, encoding="utf-8") as f:
-                self._daily = json.load(f).get("daily", {})
+                saved = json.load(f)
+                self._daily = saved.get("daily", {})
+                self._paper = saved.get("paper_review", {})
         except (OSError, ValueError, AttributeError):
             pass
         self._roll_day()
@@ -69,6 +72,22 @@ class SystemMonitor:
             counts["passed"] += int(bool(result.get("passed")))
             counts["negative_ev"] += int((result.get("expected_value_r") or 0) < 0)
             counts["insufficient_sample"] += int(result.get("verdict") == "INSUFFICIENT_SAMPLE")
+            for check in result.get("failed_checks", []):
+                failures = counts.setdefault("failed_checks", {})
+                failures[check] = failures.get(check, 0) + 1
+
+    def review_rejected(self, candidates, machine):
+        """Evaluate paper selections using cached data. Failures cannot affect approval."""
+        try:
+            from multiagent_team.paper_review import observe
+            with self._lock:
+                self._roll_day()
+                state = deepcopy(self._paper)
+                summary = observe(state, candidates, machine, int(time.time()))
+                self._paper = state
+                self._daily["paper_since_start"] = summary
+        except Exception as exc:
+            logger.warning("Skipped paper comparison (%s)", type(exc).__name__)
 
     def scan_summary(self):
         report = self.daily_report()
@@ -80,6 +99,20 @@ class SystemMonitor:
         if history:
             summary += (f" Time Machine passed {history['passed']}/{history['tested']} evaluations. "
                         f"{history['negative_ev']} had negative net expectancy.")
+            checks = history.get("failed_checks", {})
+            if checks:
+                summary += (f" Failed checks may overlap. Net EV {checks.get('net_ev', 0)}, "
+                            f"out of sample {checks.get('out_of_sample', 0)}, "
+                            f"confidence {checks.get('confidence', 0)}.")
+        paper = report.get("paper_since_start", {})
+        if paper.get("reviewed") or paper.get("pending") or paper.get("unresolved"):
+            summary += (f" Paper review of rejected setups (6h, cumulative): {paper['positive']} positive, "
+                        f"{paper['negative']} negative, {paper['pending']} pending, "
+                        f"{paper['unresolved']} incomplete.")
+        if paper.get("completed"):
+            summary += (f" Across {paper['completed']} paired checks, EV / cost-aware rank had "
+                        f"{paper['ev_losses']} / {paper['rank_losses']} losses, "
+                        f"net {paper['ev_total_r']:+.2f}R / {paper['rank_total_r']:+.2f}R.")
         return summary
 
     def finish_cycle(self, result=None):
@@ -207,6 +240,7 @@ class SystemMonitor:
         try:
             with self._lock:
                 report = self.get_health_report()
+                report["paper_review"] = self._paper
                 temp = str(self.metrics_file) + ".tmp"
                 with open(temp, "w", encoding="utf-8") as f:
                     json.dump(report, f, indent=2)

@@ -188,6 +188,14 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
         # Mock request_trade_confirmation so it does not block
         orch.telegram_bot.request_trade_confirmation = MagicMock(return_value=False)
 
+        orig_eval = orch.strategy_agent.evaluate_setup
+
+        def _breakout_eval(*args, **kwargs):
+            out = orig_eval(*args, **kwargs)
+            if isinstance(out, dict):
+                out["strategy_name"] = "Institutional_Bullish_Breakout_Long"
+            return out
+
         with patch.object(
             orch.time_machine,
             "simulate_setup",
@@ -201,7 +209,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
                 "expected_value_r": 0.65,
                 "profit_factor": 2.4,
             },
-        ), patch("multiagent_team.strategy_agent.StrategyAgent.evaluate_setup", wraps=orch.strategy_agent.evaluate_setup), patch(
+        ), patch.object(orch.strategy_agent, "evaluate_setup", side_effect=_breakout_eval), patch(
             "src.technical_analysis.detect_news_or_abnormal_volatility", return_value=(False, "")
         ):
             res = orch.propose_on_demand_trade(symbol="BTCUSD")

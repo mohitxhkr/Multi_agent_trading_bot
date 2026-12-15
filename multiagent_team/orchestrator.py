@@ -179,22 +179,23 @@ class MultiAgentTradingOrchestrator:
             h1_reg_c = str(sym_scan.get("regime") or "").upper()
             h1_dir_c = str(sym_scan.get("directional_bias") or h1_reg_c).upper()
             macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
-            is_tier1 = sym_c in ("BTCUSD", "ETHUSD", "XAUUSD")
-            is_sweep_c = "SWEEP" in str(c.get("strategy_name") or "").upper()
+            is_tier1 = sym_c in ("BTCUSD", "ETHUSD")
+            strat_upper_c = str(c.get("strategy_name") or "").upper()
+            is_excluded_strat_c = any(k in strat_upper_c for k in ("SWEEP", "IMPULSE_SCALP", "FVG"))
             htf_ok = (
                 (sd_c == "buy" and ("BULLISH" in h1_dir_c or "UP" in h1_reg_c))
                 or (sd_c == "sell" and ("BEARISH" in h1_dir_c or "DOWN" in h1_reg_c))
             )
             fp_ok = (sd_c == "buy" and fp_bias_c == "BULLISH") or (sd_c == "sell" and fp_bias_c == "BEARISH")
             macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
-            min_sc_ed = 93 if is_tier1 else 96
+            min_sc_ed = 93
 
-            if htf_ok and fp_ok and macd_ok and not is_sweep_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
+            if is_tier1 and htf_ok and fp_ok and macd_ok and not is_excluded_strat_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
                 ed_qualified.append(c)
             else:
                 reason_msg = (
-                    f"E+D gate rejected {sym_c} {sd_c.upper()} (Tier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
-                    f"HTF={htf_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, Sweep={is_sweep_c})"
+                    f"E+D gate rejected {sym_c} {sd_c.upper()} (CryptoTier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
+                    f"HTF={htf_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, ExcludedStrat={is_excluded_strat_c})"
                 )
                 self._ed_rejections[sym_c] = {"gate": "ED_QUALITY_VETO", "reason": reason_msg}
                 self.system_monitor.record_trade_rejection("ED_QUALITY_VETO", sym_c, reason_msg)

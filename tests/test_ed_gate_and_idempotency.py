@@ -117,28 +117,28 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         orch = self._make_orch()
         scan_results = {
             "symbols_data": {
-                "BTCUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
                 "ETHUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
-                "XAUUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "SOLUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "BTCUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
             }
         }
         cands = [
             {
-                "symbol": "BTCUSD",
+                "symbol": "ETHUSD",
                 "side": "sell",
                 "score": "not-a-number",
                 "strategy_name": "Institutional_Bearish_Breakdown_Short",
                 "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2},
             },
             {
-                "symbol": "ETHUSD",
+                "symbol": "SOLUSD",
                 "side": "sell",
                 "score": float("inf"),
                 "strategy_name": "Institutional_Bearish_Breakdown_Short",
                 "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2},
             },
             {
-                "symbol": "XAUUSD",
+                "symbol": "BTCUSD",
                 "side": "sell",
                 "score": 95,
                 "strategy_name": "Institutional_Bearish_Breakdown_Short",
@@ -146,9 +146,30 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             },
         ]
         filtered = orch._apply_ed_quality_filter(cands, scan_results)
-        self.assertEqual([c["symbol"] for c in filtered], ["XAUUSD"])
-        self.assertEqual(orch._ed_rejections["BTCUSD"]["gate"], "ED_INVALID_INPUT")
+        self.assertEqual([c["symbol"] for c in filtered], ["BTCUSD"])
         self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_INVALID_INPUT")
+        self.assertEqual(orch._ed_rejections["SOLUSD"]["gate"], "ED_INVALID_INPUT")
+
+    def test_ed_filter_excludes_scalp_fvg_and_non_crypto_tier1(self):
+        orch = self._make_orch()
+        scan_results = {
+            "symbols_data": {
+                "BTCUSD": {"regime": "TRENDING_DOWN", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "ETHUSD": {"regime": "TRENDING_DOWN", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "XAUUSD": {"regime": "TRENDING_DOWN", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+            }
+        }
+        cands = [
+            {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+            {"symbol": "ETHUSD", "side": "sell", "score": 95, "strategy_name": "High_Volume_Momentum_Impulse_Scalp_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+            {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_SMC_Bearish_FVG_Retest", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+            {"symbol": "XAUUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+        ]
+        filtered = orch._apply_ed_quality_filter(cands, scan_results, allow_scale_in=False)
+        self.assertEqual([c["symbol"] for c in filtered], ["BTCUSD"])
+        self.assertEqual(filtered[0]["strategy_name"], "Institutional_Bearish_Breakdown_Short")
+        self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_QUALITY_VETO")
+        self.assertEqual(orch._ed_rejections["XAUUSD"]["gate"], "ED_QUALITY_VETO")
 
 
 if __name__ == "__main__":

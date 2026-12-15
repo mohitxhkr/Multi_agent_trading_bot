@@ -1735,6 +1735,8 @@ class TelegramConfirmationBot:
                 try:
                     if hasattr(orchestrator, "propose_on_demand_trade"):
                         res = orchestrator.propose_on_demand_trade(symbol=target_sym, side=requested_side, chat_id=target_chat)
+                        if not isinstance(res, dict):
+                            res = {"status": "FAILED", "reason": "No trade response returned."}
                         status = res.get("status", "")
                         code = res.get("code", "")
                         if res.get("notified"):

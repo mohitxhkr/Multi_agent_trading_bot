@@ -1783,7 +1783,11 @@ class MultiAgentTradingOrchestrator:
                       f"{self.system_monitor.scan_summary()}")
             self.notify_telegram_rejection(symbol or "PORTFOLIO", reason, "POSITIONS_UNAVAILABLE", chat_id=chat_id)
             return {"status": "REJECTED", "code": "POSITIONS_UNAVAILABLE", "reason": reason, "notified": True}
-        active_pos_symbols = {(p.get("product_symbol") or p["symbol"]).strip().upper() for p in raw_positions}
+        active_pos_symbols = {
+            (p.get("product_symbol") or p.get("symbol") or "").strip().upper()
+            for p in raw_positions
+            if isinstance(p, dict) and (p.get("product_symbol") or p.get("symbol"))
+        }
         is_scale_in = False
 
         sentiment_report = self._collect_news_sentiment_safe()
@@ -1850,17 +1854,18 @@ class MultiAgentTradingOrchestrator:
                 scan_targets = fresh_available if fresh_available else available
 
                 logger.info(f"Orchestrator: Running full multi-agent trend & edge scan across {scan_targets} for /trade...")
-                scan_results = self.regime_analyst.scan_universe(scan_targets, resolution="15")
+                scan_results = self.regime_analyst.scan_universe(scan_targets, resolution="15") or {}
+                direction_bias = "BOTH"
                 if hasattr(self, "exposure_coach"):
                     try:
                         posture_data = self.exposure_coach.evaluate_market_posture(
                             scan_results=scan_results,
                             active_positions_count=len(active_pos_symbols),
                             sentiment_report=sentiment_report,
-                        )
+                        ) or {}
                         direction_bias = posture_data.get("direction_bias", "BOTH")
                     except Exception:
-                        pass
+                        posture_data = {}
 
                 if posture_data.get("cash_priority"):
                     reason = posture_data.get("rationale") or "Market breadth broken / choppy (Cash Priority active)."
@@ -1899,11 +1904,11 @@ class MultiAgentTradingOrchestrator:
                 advisory_fallback = None
                 for cand in candidates:
                     c_sym = cand.get("symbol", "")
-                    sym_raw = scan_results.get("symbols_data", {}).get(c_sym, {})
+                    sym_raw = (scan_results.get("symbols_data") or {}).get(c_sym) or {}
                     c15 = sym_raw.get("_raw_candles_15m")
                     c1h = sym_raw.get("_raw_candles_1h")
                     c5m = sym_raw.get("_raw_candles_5m")
-                    tm_res = self._screen_history(cand, c15, c1h, candles_5m=c5m)
+                    tm_res = self._screen_history(cand, c15, c1h, candles_5m=c5m) or {}
                     if not cand.get("is_scale_in"):
                         tm_res = dict(tm_res, advisory=True)
                     cand["time_machine"] = tm_res
@@ -2158,7 +2163,7 @@ class MultiAgentTradingOrchestrator:
             return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
 
         candidate["is_scale_in"] = is_scale_in
-        decision = self._evaluate_risk(candidate, posture_data)
+        decision = self._evaluate_risk(candidate, posture_data) or {}
         for k, v in candidate.items():
             if k not in decision or decision[k] is None:
                 decision[k] = v
@@ -2193,7 +2198,7 @@ class MultiAgentTradingOrchestrator:
             decision["is_scale_in"] = True
 
         # 5. Background Pre-Validation by Safety Controller BEFORE Telegram Proposal
-        pre_safety = self._fresh_safety(decision)
+        pre_safety = self._fresh_safety(decision) or {}
         if not pre_safety.get("passed"):
             code = pre_safety.get("failure_code", "SAFETY_VETO")
             reason = pre_safety.get("reason", "Safety criteria failed")
@@ -2291,7 +2296,7 @@ class MultiAgentTradingOrchestrator:
             return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": decision}
 
         # 7. Post-Approval Final Token Issuance & Execution on Delta Exchange
-        safety_res = self._fresh_safety(decision, approved=True)
+        safety_res = self._fresh_safety(decision, approved=True) or {}
 
         if not safety_res.get("passed"):
             code = safety_res.get("failure_code", "SAFETY_VETO")
@@ -2309,7 +2314,7 @@ class MultiAgentTradingOrchestrator:
             decision,
             order_type="market_order",
             execution_token=token
-        )
+        ) or {}
 
         if exec_res.get("success"):
             if self.telegram_bot and self.telegram_bot.is_configured:
@@ -2321,9 +2326,9 @@ class MultiAgentTradingOrchestrator:
                             f"Order #{exec_res.get('order_id')} | {decision['contracts']} contracts @ {exec_res.get('leverage') or decision.get('leverage') or 25}x Isolated",
                             chat_id=chat_id
                         )
-            trade_atr = decision.get("atr_profile", {}).get("atr_14") or decision.get("atr_14") or 0.0
+            trade_atr = (decision.get("atr_profile") or {}).get("atr_14") or decision.get("atr_14") or 0.0
             if trade_atr <= 0 and candidate:
-                trade_atr = candidate.get("atr_profile", {}).get("atr_14") or candidate.get("atr_14") or 0.0
+                trade_atr = (candidate.get("atr_profile") or {}).get("atr_14") or candidate.get("atr_14") or 0.0
             if trade_atr <= 0:
                 trade_atr = cur_mark * 0.006
 

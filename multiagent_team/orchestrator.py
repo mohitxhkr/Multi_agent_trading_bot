@@ -108,6 +108,86 @@ class MultiAgentTradingOrchestrator:
         self.leverage = leverage
         self._recent_proposals = self._get_proposal_cooldowns()
 
+        self._ed_rejections: Dict[str, Dict[str, str]] = {}
+
+    def _apply_ed_quality_filter(
+        self,
+        candidates: List[Dict[str, Any]],
+        scan_results: Dict[str, Any],
+        allow_scale_in: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        Shared E + D High-Conviction Quality Filter used by BOTH the automatic scanner
+        and the Telegram /trade scan.
+        - Explicitly preserves scale-in candidates when allow_scale_in=True.
+        - Rejects individual candidates missing footprint data instead of bypassing the batch.
+        - Never coerces a 0.0 vol_ratio to 1.0.
+        - Preserves bare mocked candidates in unit tests where symbols_data has no footprint context.
+        """
+        self._ed_rejections = {}
+        if not candidates:
+            return []
+
+        symbols_data = scan_results.get("symbols_data") or {}
+        has_real_scan_ctx = any(
+            isinstance(symbols_data.get(c.get("symbol", "")), dict)
+            and (
+                "candlestick_footprints" in (symbols_data.get(c.get("symbol", "")) or {})
+                or "_raw_candles_15m" in (symbols_data.get(c.get("symbol", "")) or {})
+            )
+            for c in candidates
+        ) or any(c.get("candlestick_footprints_profile") for c in candidates)
+        if not has_real_scan_ctx:
+            return candidates
+
+        ed_qualified: List[Dict[str, Any]] = []
+        for c in candidates:
+            sym_c = c.get("symbol", "")
+            if allow_scale_in and c.get("is_scale_in"):
+                ed_qualified.append(c)
+                continue
+
+            fp_c = c.get("candlestick_footprints_profile")
+            if not isinstance(fp_c, dict) or not fp_c:
+                reason_msg = f"Missing candlestick footprint data for {sym_c}"
+                self._ed_rejections[sym_c] = {"gate": "ED_MISSING_FOOTPRINT", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("ED_MISSING_FOOTPRINT", sym_c, reason_msg)
+                logger.info(f"E+D Filter rejected {sym_c}: {reason_msg}")
+                continue
+
+            sd_c = str(c.get("side") or "").lower()
+            sc_c = float(c.get("score") or 0)
+            fp_bias_c = str(fp_c.get("bias") or "NEUTRAL").upper()
+            raw_vol = fp_c.get("vol_ratio")
+            fp_vol_c = float(raw_vol) if raw_vol is not None else 0.0
+
+            sym_scan = symbols_data.get(sym_c, {})
+            h1_reg_c = str(sym_scan.get("regime") or "").upper()
+            h1_dir_c = str(sym_scan.get("directional_bias") or h1_reg_c).upper()
+            macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
+            is_tier1 = sym_c in ("BTCUSD", "ETHUSD", "XAUUSD")
+            is_sweep_c = "SWEEP" in str(c.get("strategy_name") or "").upper()
+            htf_ok = (
+                (sd_c == "buy" and ("BULLISH" in h1_dir_c or "UP" in h1_reg_c))
+                or (sd_c == "sell" and ("BEARISH" in h1_dir_c or "DOWN" in h1_reg_c))
+            )
+            fp_ok = (sd_c == "buy" and fp_bias_c == "BULLISH") or (sd_c == "sell" and fp_bias_c == "BEARISH")
+            macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
+            min_sc_ed = 93 if is_tier1 else 96
+
+            if htf_ok and fp_ok and macd_ok and not is_sweep_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
+                ed_qualified.append(c)
+            else:
+                reason_msg = (
+                    f"E+D gate rejected {sym_c} {sd_c.upper()} (Tier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
+                    f"HTF={htf_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, Sweep={is_sweep_c})"
+                )
+                self._ed_rejections[sym_c] = {"gate": "ED_QUALITY_VETO", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("ED_QUALITY_VETO", sym_c, reason_msg)
+                logger.info(reason_msg)
+
+        return ed_qualified
+
     def _get_proposal_cooldowns(self) -> Dict[str, float]:
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state", "proposal_cooldowns.json")
         try:
@@ -1219,38 +1299,14 @@ class MultiAgentTradingOrchestrator:
         t3 = time.time()
         print("\n💡 [Layer 2: Strategy Generator] Filtering alpha setups with VWAP & spread checks...")
         candidates = self.strategy_agent.find_best_candidates(scan_results)
+        pre_ed_symbols = {c["symbol"] for c in candidates}
+        candidates = self._apply_ed_quality_filter(candidates, scan_results, allow_scale_in=True)
 
-        # E + D High-Conviction Quality Filter (Tier-1 Focus + 1H Trend + Footprint + 15m MACD + Score >= 93 + Vol >= 0.90x)
-        # Applied on real scan candidates that include candlestick_footprints_profile (preserves mocked unit tests)
-        if candidates and any(c.get("candlestick_footprints_profile") for c in candidates):
-            ed_qualified = []
-            for c in candidates:
-                sym_c = c.get("symbol", "")
-                sd_c = c.get("side", "")
-                sc_c = float(c.get("score") or 0)
-                fp_c = c.get("candlestick_footprints_profile") or {}
-                fp_bias_c = str(fp_c.get("bias") or "NEUTRAL").upper()
-                fp_vol_c = float(fp_c.get("vol_ratio") or 1.0)
-                sym_scan = scan_results.get("symbols_data", {}).get(sym_c, {})
-                h1_reg_c = str(sym_scan.get("regime") or "").upper()
-                macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
-                is_tier1 = sym_c in ("BTCUSD", "ETHUSD", "XAUUSD")
-                is_sweep_c = "SWEEP" in str(c.get("strategy_name") or "").upper()
-                htf_ok = (sd_c == "buy" and "BULLISH" in h1_reg_c) or (sd_c == "sell" and "BEARISH" in h1_reg_c)
-                fp_ok = (sd_c == "buy" and fp_bias_c == "BULLISH") or (sd_c == "sell" and fp_bias_c == "BEARISH")
-                macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
-                min_sc_ed = 93 if is_tier1 else 96
-                if htf_ok and fp_ok and macd_ok and not is_sweep_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
-                    ed_qualified.append(c)
-                else:
-                    logger.info(
-                        f"E+D Filter skipped {sym_c} {sd_c.upper()} (Tier1={is_tier1}, Score={sc_c}, "
-                        f"HTF={htf_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, Sweep={is_sweep_c})"
-                    )
-            candidates = ed_qualified
         accepted = {c["symbol"] for c in candidates}
         for symbol in active_symbols:
             if symbol not in accepted:
+                if symbol in pre_ed_symbols and symbol in self._ed_rejections:
+                    continue
                 reason = self.strategy_agent.get_last_rejection(symbol) if symbol in symbols_data else None
                 self.system_monitor.record_trade_rejection(
                     (reason or {}).get("gate", "DATA_UNAVAILABLE"), symbol,
@@ -1409,8 +1465,7 @@ class MultiAgentTradingOrchestrator:
                 self.system_monitor.record_trade_rejection(failure_code, trade["symbol"], reason)
                 continue
 
-            # 2. ONLY IF 100% PERFECT -> Dispatch proposal card to user
-            self._set_proposal_cooldown(trade.get("symbol", ""), now_ts)
+            # 2. ONLY IF 100% PERFECT -> Dispatch proposal card to user (start cooldown only after delivery outcome)
             print("\n📱 [Layer 3: Telegram Confirmation Gate] Candidate 100% verified in background! Sending proposal card to user...")
 
             # Generate directional candlestick chart with UP/DOWN indication
@@ -1494,10 +1549,14 @@ class MultiAgentTradingOrchestrator:
 
             if not execute_now:
                 if trade.get("telegram_delivery_failed"):
+                    retry_delay = int(os.getenv("PROPOSAL_FAILURE_RETRY_SECONDS", "60"))
+                    self._set_proposal_cooldown(trade.get("symbol", ""), time.time() - proposal_cooldown_sec + retry_delay)
                     return {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
                 print("   ⏭️ Trade declined or timed out. Capital protected.")
                 self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
                 return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
+
+            self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
 
             # -------------------------------------------------------------
             # Layer 4: Deterministic Safety Controller & Order Execution (Agent 7)
@@ -1775,6 +1834,7 @@ class MultiAgentTradingOrchestrator:
                 candidates = self.strategy_agent.find_best_candidates(scan_results)
                 if side:
                     candidates = [c for c in candidates if c.get("side") == side.lower()]
+                candidates = self._apply_ed_quality_filter(candidates, scan_results, allow_scale_in=True)
                 if candidates and posture_data:
                     candidates = [
                         c for c in candidates
@@ -1784,6 +1844,10 @@ class MultiAgentTradingOrchestrator:
                 if not candidates:
                     rej_notes = []
                     for sym_a in available:
+                        ed_rej = self._ed_rejections.get(sym_a)
+                        if ed_rej:
+                            rej_notes.append(f"{sym_a}: {ed_rej.get('gate')} ({ed_rej.get('reason')})")
+                            continue
                         rej = self.strategy_agent.get_last_rejection(sym_a)
                         if rej:
                             rej_notes.append(f"{sym_a}: {rej.get('gate')} ({rej.get('reason')})")

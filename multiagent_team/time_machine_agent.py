@@ -1293,7 +1293,9 @@ class TimeMachineAgent:
         max_allowed_streak = 6 if decisive_trades <= 30 else 8
         streak_passed = max_consecutive_losses <= max_allowed_streak
 
-        effective_min_decisive = 10 if (win_rate >= 45.0 and net_ev_r >= 0.08 and min_required_decisive == 15) else min_required_decisive
+        raw_win_rate = (wins * 100.0 / decisive_trades) if decisive_trades > 0 else 0.0
+        raw_net_ev = (sum(all_net_r) / len(all_net_r)) if all_net_r else 0.0
+        effective_min_decisive = 10 if (raw_win_rate >= 45.0 and raw_net_ev >= 0.08 and min_required_decisive == 15) else min_required_decisive
         reasons = []
         failed_checks = []
         if decisive_trades < effective_min_decisive:
@@ -1423,7 +1425,8 @@ class TimeMachineAgent:
         target_rr = float(candidate_params.get("target_rr_ratio") or candidate_params.get("rr_ratio") or 2.0)
         atr_mult = float(candidate_params.get("atr_multiplier") or candidate_params.get("sl_atr_mult") or 1.5)
 
-        sl_dist = calculate_atr(candles_15m["h"], candles_15m["l"], closes, 14)[-1] * atr_mult
+        current_atr = calculate_atr(candles_15m["h"], candles_15m["l"], closes, 14)[-1]
+        sl_dist = current_atr * atr_mult
         tp_dist = sl_dist * target_rr
 
         if side.lower() == "buy":
@@ -1441,7 +1444,8 @@ class TimeMachineAgent:
             "strategy_name": strategy_name,
             "entry_price": sim_entry,
             "stop_loss_price": sim_sl,
-            "take_profit_price": sim_tp
+            "take_profit_price": sim_tp,
+            "atr_14": current_atr,
         }
 
         trial = copy(self)

@@ -1,0 +1,118 @@
+import unittest
+from unittest.mock import MagicMock
+
+from multiagent_team.orchestrator import MultiAgentTradingOrchestrator
+
+
+class TestSharedEDGateAndCooldown(unittest.TestCase):
+    def _make_orch(self):
+        client = MagicMock()
+        client.get_wallet_balances.return_value = {
+            "success": True,
+            "result": [{"asset_symbol": "USDT", "balance": 1000.0, "available_balance": 900.0}],
+        }
+        client.get_positions.return_value = {"success": True, "result": []}
+        orch = MultiAgentTradingOrchestrator(client=client, symbols=["BTCUSD", "ETHUSD"], interactive=False)
+        orch.system_monitor.record_trade_rejection = MagicMock()
+        return orch
+
+    def test_ed_filter_rejects_missing_footprint_and_zero_vol_ratio_without_bypass(self):
+        orch = self._make_orch()
+        scan_results = {
+            "symbols_data": {
+                "BTCUSD": {
+                    "regime": "TRENDING_DOWN",
+                    "macro_15m": {"macd": {"bias": "BEARISH"}},
+                    "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 1.2},
+                },
+                "ETHUSD": {
+                    "regime": "TRENDING_DOWN",
+                    "macro_15m": {"macd": {"bias": "BEARISH"}},
+                    "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 0.0},
+                },
+                "XAUUSD": {
+                    "regime": "TRENDING_DOWN",
+                    "macro_15m": {"macd": {"bias": "BEARISH"}},
+                    "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 1.1},
+                },
+            }
+        }
+        cands = [
+            # Valid BTCUSD E+D candidate
+            {
+                "symbol": "BTCUSD",
+                "side": "sell",
+                "score": 95,
+                "strategy_name": "Institutional_Bearish_Breakdown_Short",
+                "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2},
+            },
+            # ETHUSD has vol_ratio == 0.0 (must NOT be coerced to 1.0!)
+            {
+                "symbol": "ETHUSD",
+                "side": "sell",
+                "score": 95,
+                "strategy_name": "Institutional_Bearish_Breakdown_Short",
+                "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 0.0},
+            },
+            # XAUUSD is missing candlestick_footprints_profile (must be rejected individually)
+            {
+                "symbol": "XAUUSD",
+                "side": "sell",
+                "score": 95,
+                "strategy_name": "Institutional_Bearish_Breakdown_Short",
+            },
+            # Explicit scale-in is preserved
+            {
+                "symbol": "SOLUSD",
+                "side": "sell",
+                "score": 80,
+                "is_scale_in": True,
+                "strategy_name": "ScaleIn_Pyramid_SELL",
+            },
+        ]
+
+        filtered = orch._apply_ed_quality_filter(cands, scan_results, allow_scale_in=True)
+        syms = [c["symbol"] for c in filtered]
+        self.assertEqual(syms, ["BTCUSD", "SOLUSD"])
+        self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_QUALITY_VETO")
+        self.assertEqual(orch._ed_rejections["XAUUSD"]["gate"], "ED_MISSING_FOOTPRINT")
+
+    def test_duplicate_telegram_approval_is_rejected_idempotently(self):
+        import threading
+        import time
+        from src.telegram_bot import TelegramConfirmationBot
+
+        bot = TelegramConfirmationBot(bot_token="fake_token", chat_id="123456")
+        ev = threading.Event()
+        res_holder = {"confirmed": False}
+        bot._active_trade_confirmations["prop_dup"] = {
+            "symbol": "BTCUSD",
+            "entry": 50000.0,
+            "nonce": "nonce123",
+            "expiry_timestamp": time.time() + 300,
+            "event": ev,
+            "result": res_holder,
+            "trade_spec": {"symbol": "BTCUSD", "side": "sell", "entry_price": 50000.0, "stop_loss_price": 50400.0, "take_profit_price": 49200.0},
+            "msg_id": 101,
+            "target_chat": "123456",
+            "proposal_text": "test",
+            "param_signature": "BTCUSD:sell:50000:50400:49200",
+            "client": None,
+        }
+        bot.answer_callback = MagicMock()
+        bot.edit_message_text = MagicMock(return_value=True)
+        bot.send_message = MagicMock(return_value=True)
+
+        ok1 = bot._process_trade_confirmation_callback("cb_1", "confirm_prop_dup", {"id": 123456}, chat_id="123456")
+        self.assertTrue(ok1)
+        self.assertTrue(res_holder["confirmed"])
+        self.assertIn("prop_dup", bot._confirmed_trade_ids)
+
+        # Second tap on the same button must NOT re-approve or trigger a second execution
+        ok2 = bot._process_trade_confirmation_callback("cb_2", "confirm_prop_dup", {"id": 123456}, chat_id="123456")
+        self.assertFalse(ok2)
+        self.assertIn("already been processed", bot.answer_callback.call_args[0][1].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

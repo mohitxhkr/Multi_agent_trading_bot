@@ -71,11 +71,11 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             },
         ]
 
-        filtered = orch._apply_ed_quality_filter(cands, scan_results, allow_scale_in=True)
+        filtered = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=True)
         syms = [c["symbol"] for c in filtered]
         self.assertEqual(syms, ["BTCUSD", "SOLUSD"])
-        self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_QUALITY_VETO")
-        self.assertEqual(orch._ed_rejections["XAUUSD"]["gate"], "ED_MISSING_FOOTPRINT")
+        self.assertEqual(orch._trend_orderflow_rejections["ETHUSD"]["gate"], "TREND_ORDERFLOW_VETO")
+        self.assertEqual(orch._trend_orderflow_rejections["XAUUSD"]["gate"], "MISSING_FOOTPRINT_DATA")
 
     def test_duplicate_telegram_approval_is_rejected_idempotently(self):
         import threading
@@ -145,10 +145,10 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
                 "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2},
             },
         ]
-        filtered = orch._apply_ed_quality_filter(cands, scan_results)
+        filtered = orch._apply_trend_orderflow_gate(cands, scan_results)
         self.assertEqual([c["symbol"] for c in filtered], ["BTCUSD"])
-        self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_INVALID_INPUT")
-        self.assertEqual(orch._ed_rejections["SOLUSD"]["gate"], "ED_INVALID_INPUT")
+        self.assertEqual(orch._trend_orderflow_rejections["ETHUSD"]["gate"], "INVALID_SETUP_METRICS")
+        self.assertEqual(orch._trend_orderflow_rejections["SOLUSD"]["gate"], "INVALID_SETUP_METRICS")
 
     def test_ed_filter_excludes_scalp_fvg_and_non_crypto_tier1(self):
         orch = self._make_orch()
@@ -165,11 +165,11 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_SMC_Bearish_FVG_Retest", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
             {"symbol": "XAUUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
         ]
-        filtered = orch._apply_ed_quality_filter(cands, scan_results, allow_scale_in=False)
+        filtered = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=False)
         self.assertEqual([c["symbol"] for c in filtered], ["BTCUSD"])
         self.assertEqual(filtered[0]["strategy_name"], "Institutional_Bearish_Breakdown_Short")
-        self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_QUALITY_VETO")
-        self.assertEqual(orch._ed_rejections["XAUUSD"]["gate"], "ED_QUALITY_VETO")
+        self.assertEqual(orch._trend_orderflow_rejections["ETHUSD"]["gate"], "TREND_ORDERFLOW_VETO")
+        self.assertEqual(orch._trend_orderflow_rejections["XAUUSD"]["gate"], "TREND_ORDERFLOW_VETO")
 
     def test_ed_filter_enforces_4h_macro_alignment(self):
         orch = self._make_orch()
@@ -183,9 +183,9 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
             {"symbol": "ETHUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
         ]
-        filtered = orch._apply_ed_quality_filter(cands, scan_results, allow_scale_in=False)
+        filtered = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=False)
         self.assertEqual([c["symbol"] for c in filtered], ["ETHUSD"])
-        self.assertEqual(orch._ed_rejections["BTCUSD"]["gate"], "ED_QUALITY_VETO")
+        self.assertEqual(orch._trend_orderflow_rejections["BTCUSD"]["gate"], "TREND_ORDERFLOW_VETO")
 
     def test_tuned_normal_and_volatility_buffer_trailing_levels(self):
         from src.trade_policy import trailing_levels

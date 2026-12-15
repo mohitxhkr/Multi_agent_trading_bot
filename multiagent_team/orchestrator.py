@@ -108,23 +108,24 @@ class MultiAgentTradingOrchestrator:
         self.leverage = leverage
         self._recent_proposals = self._get_proposal_cooldowns()
 
-        self._ed_rejections: Dict[str, Dict[str, str]] = {}
+        self._trend_orderflow_rejections: Dict[str, Dict[str, str]] = {}
 
-    def _apply_ed_quality_filter(
+    def _apply_trend_orderflow_gate(
         self,
         candidates: List[Dict[str, Any]],
         scan_results: Dict[str, Any],
         allow_scale_in: bool = True,
     ) -> List[Dict[str, Any]]:
         """
-        Shared E + D High-Conviction Quality Filter used by BOTH the automatic scanner
-        and the Telegram /trade scan.
+        Shared Multi-Timeframe Trend & Order-Flow Quality Gate used by BOTH the automatic scanner
+        and the Telegram /trade scan to ensure setups align with 1H+4H trend, 15m MACD,
+        candlestick footprint order flow, volume (>= 0.90x), and confluence score (>= 93).
         - Explicitly preserves scale-in candidates when allow_scale_in=True.
         - Rejects individual candidates missing footprint data instead of bypassing the batch.
         - Never coerces a 0.0 vol_ratio to 1.0.
         - Preserves bare mocked candidates in unit tests where symbols_data has no footprint context.
         """
-        self._ed_rejections = {}
+        self._trend_orderflow_rejections = {}
         if not candidates:
             return []
 
@@ -150,9 +151,9 @@ class MultiAgentTradingOrchestrator:
             fp_c = c.get("candlestick_footprints_profile")
             if not isinstance(fp_c, dict) or not fp_c:
                 reason_msg = f"Missing candlestick footprint data for {sym_c}"
-                self._ed_rejections[sym_c] = {"gate": "ED_MISSING_FOOTPRINT", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("ED_MISSING_FOOTPRINT", sym_c, reason_msg)
-                logger.info(f"E+D Filter rejected {sym_c}: {reason_msg}")
+                self._trend_orderflow_rejections[sym_c] = {"gate": "MISSING_FOOTPRINT_DATA", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("MISSING_FOOTPRINT_DATA", sym_c, reason_msg)
+                logger.info(f"Trend & Order-Flow Gate rejected {sym_c}: {reason_msg}")
                 continue
 
             sd_c = str(c.get("side") or "").lower()
@@ -164,15 +165,15 @@ class MultiAgentTradingOrchestrator:
                 fp_vol_c = float(raw_vol) if raw_vol is not None else 0.0
             except (TypeError, ValueError):
                 reason_msg = f"Malformed numeric score or vol_ratio for {sym_c}"
-                self._ed_rejections[sym_c] = {"gate": "ED_INVALID_INPUT", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("ED_INVALID_INPUT", sym_c, reason_msg)
-                logger.info(f"E+D Filter rejected {sym_c}: {reason_msg}")
+                self._trend_orderflow_rejections[sym_c] = {"gate": "INVALID_SETUP_METRICS", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("INVALID_SETUP_METRICS", sym_c, reason_msg)
+                logger.info(f"Trend & Order-Flow Gate rejected {sym_c}: {reason_msg}")
                 continue
             if not (math.isfinite(sc_c) and math.isfinite(fp_vol_c)):
                 reason_msg = f"Non-finite score or vol_ratio for {sym_c}"
-                self._ed_rejections[sym_c] = {"gate": "ED_INVALID_INPUT", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("ED_INVALID_INPUT", sym_c, reason_msg)
-                logger.info(f"E+D Filter rejected {sym_c}: {reason_msg}")
+                self._trend_orderflow_rejections[sym_c] = {"gate": "INVALID_SETUP_METRICS", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("INVALID_SETUP_METRICS", sym_c, reason_msg)
+                logger.info(f"Trend & Order-Flow Gate rejected {sym_c}: {reason_msg}")
                 continue
 
             sym_scan = symbols_data.get(sym_c, {})
@@ -200,11 +201,11 @@ class MultiAgentTradingOrchestrator:
                 ed_qualified.append(c)
             else:
                 reason_msg = (
-                    f"E+D gate rejected {sym_c} {sd_c.upper()} (CryptoTier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
-                    f"HTF={htf_ok}, 4H={h4_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, ExcludedStrat={is_excluded_strat_c})"
+                    f"Trend & Order-Flow Gate rejected {sym_c} {sd_c.upper()} (CryptoTier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
+                    f"1H={htf_ok}, 4H={h4_ok}, Footprint={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, ExcludedStrat={is_excluded_strat_c})"
                 )
-                self._ed_rejections[sym_c] = {"gate": "ED_QUALITY_VETO", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("ED_QUALITY_VETO", sym_c, reason_msg)
+                self._trend_orderflow_rejections[sym_c] = {"gate": "TREND_ORDERFLOW_VETO", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("TREND_ORDERFLOW_VETO", sym_c, reason_msg)
                 logger.info(reason_msg)
 
         return ed_qualified
@@ -1324,12 +1325,12 @@ class MultiAgentTradingOrchestrator:
         print("\n💡 [Layer 2: Strategy Generator] Filtering alpha setups with VWAP & spread checks...")
         candidates = self.strategy_agent.find_best_candidates(scan_results)
         pre_ed_symbols = {c["symbol"] for c in candidates}
-        candidates = self._apply_ed_quality_filter(candidates, scan_results, allow_scale_in=True)
+        candidates = self._apply_trend_orderflow_gate(candidates, scan_results, allow_scale_in=True)
 
         accepted = {c["symbol"] for c in candidates}
         for symbol in active_symbols:
             if symbol not in accepted:
-                if symbol in pre_ed_symbols and symbol in self._ed_rejections:
+                if symbol in pre_ed_symbols and symbol in self._trend_orderflow_rejections:
                     continue
                 reason = self.strategy_agent.get_last_rejection(symbol) if symbol in symbols_data else None
                 self.system_monitor.record_trade_rejection(
@@ -1405,7 +1406,7 @@ class MultiAgentTradingOrchestrator:
                 print(f"   🟢 [TIME MACHINE APPROVED] {sym} {c['side'].upper()}: {tm_res['win_rate_pct']}% Win Rate (Wilson 95% Lower: {tm_res.get('wilson_ci_lower_pct')}%) | EV: +{tm_res['expected_value_r']}R | PF: {tm_res['profit_factor']}x")
                 tm_qualified.append(c)
             elif not c.get("is_scale_in"):
-                print(f"   🟡 [TIME MACHINE ADVISORY] {sym} {c['side'].upper()} E+D qualified; TM advisory: {tm_res.get('reason')}")
+                print(f"   🟡 [TIME MACHINE ADVISORY] {sym} {c['side'].upper()} passed Trend & Order-Flow Gate; TM advisory: {tm_res.get('reason')}")
                 tm_qualified.append(c)
             else:
                 print(f"   🔴 [TIME MACHINE VETO] {sym} {c['side'].upper()}: {tm_res.get('reason')}")
@@ -1864,7 +1865,7 @@ class MultiAgentTradingOrchestrator:
                 candidates = self.strategy_agent.find_best_candidates(scan_results)
                 if side:
                     candidates = [c for c in candidates if c.get("side") == side.lower()]
-                candidates = self._apply_ed_quality_filter(candidates, scan_results, allow_scale_in=True)
+                candidates = self._apply_trend_orderflow_gate(candidates, scan_results, allow_scale_in=True)
                 if candidates and posture_data:
                     candidates = [
                         c for c in candidates
@@ -1874,7 +1875,7 @@ class MultiAgentTradingOrchestrator:
                 if not candidates:
                     rej_notes = []
                     for sym_a in available:
-                        ed_rej = self._ed_rejections.get(sym_a)
+                        ed_rej = self._trend_orderflow_rejections.get(sym_a)
                         if ed_rej:
                             rej_notes.append(f"{sym_a}: {ed_rej.get('gate')} ({ed_rej.get('reason')})")
                             continue
@@ -2088,13 +2089,13 @@ class MultiAgentTradingOrchestrator:
                     return {"status": "REJECTED", "code": "COUNTER_TREND_VETO", "reason": reason, "notified": True}
 
                 side = candidate["side"]
-                ed_checked = self._apply_ed_quality_filter(
+                ed_checked = self._apply_trend_orderflow_gate(
                     [candidate], {"symbols_data": {symbol: analysis}}, allow_scale_in=True
                 )
                 if not ed_checked:
-                    ed_rej = self._ed_rejections.get(symbol) or {
-                        "gate": "ED_QUALITY_VETO",
-                        "reason": f"{symbol} {side.upper()} did not pass E+D quality filter.",
+                    ed_rej = self._trend_orderflow_rejections.get(symbol) or {
+                        "gate": "TREND_ORDERFLOW_VETO",
+                        "reason": f"{symbol} {side.upper()} did not pass Trend & Order-Flow quality gate.",
                     }
                     self.notify_telegram_rejection(symbol, ed_rej["reason"], ed_rej["gate"], chat_id=chat_id)
                     return {"status": "REJECTED", "code": ed_rej["gate"], "reason": ed_rej["reason"], "notified": True}

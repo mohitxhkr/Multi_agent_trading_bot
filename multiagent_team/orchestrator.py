@@ -995,13 +995,12 @@ class MultiAgentTradingOrchestrator:
         try:
             sym = trade.get("symbol", "")
 
-            # 0. Defense-in-depth Time Machine Win-Rate Guard (blocks low win-rate automatic/scale-in proposals)
+            # 0. Advisory Time Machine check (non-blocking for both fresh and scale-in setups)
             tm_meta = trade.get("time_machine")
-            if isinstance(tm_meta, dict) and tm_meta:
-                if not tm_meta.get("passed"):
-                    tm_reason = tm_meta.get("reason") or "Time Machine historical simulation rejected setup."
-                    logger.info(f"Orchestrator: Candidate {sym} vetoed in background by Time Machine guard ({tm_reason}). Proposal suppressed.")
-                    return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": tm_reason}
+            if isinstance(tm_meta, dict) and tm_meta and not tm_meta.get("passed"):
+                tm_meta = dict(tm_meta, advisory=True)
+                trade["time_machine"] = tm_meta
+                logger.info(f"Orchestrator: Candidate {sym} TM advisory (non-blocking): {tm_meta.get('reason')}")
 
             # 1. Background Pre-Validation by Safety Controller & Agents BEFORE Telegram proposal
             pre_safety = self._fresh_safety(trade)
@@ -1403,19 +1402,15 @@ class MultiAgentTradingOrchestrator:
 
             tm_res = self._screen_history(c, candles_15m, candles_1h, candles_5m=candles_5m)
             self.system_monitor.record_history_screen(tm_res)
-            if not c.get("is_scale_in"):
-                tm_res = dict(tm_res, advisory=True)
+            tm_res = dict(tm_res, advisory=True)
             c["time_machine"] = tm_res
 
             if tm_res.get("passed"):
                 print(f"   🟢 [TIME MACHINE APPROVED] {sym} {c['side'].upper()}: {tm_res['win_rate_pct']}% Win Rate (Wilson 95% Lower: {tm_res.get('wilson_ci_lower_pct')}%) | EV: +{tm_res['expected_value_r']}R | PF: {tm_res['profit_factor']}x")
                 tm_qualified.append(c)
-            elif not c.get("is_scale_in"):
-                print(f"   🟡 [TIME MACHINE ADVISORY] {sym} {c['side'].upper()} passed Trend & Order-Flow Gate; TM advisory: {tm_res.get('reason')}")
-                tm_qualified.append(c)
             else:
-                print(f"   🔴 [TIME MACHINE VETO] {sym} {c['side'].upper()}: {tm_res.get('reason')}")
-                self.system_monitor.record_trade_rejection("TIME_MACHINE_VETO", sym, tm_res.get("reason", ""))
+                print(f"   🟡 [TIME MACHINE ADVISORY] {sym} {c['side'].upper()} ({'Scale-In' if c.get('is_scale_in') else 'Fresh'}) TM advisory: {tm_res.get('reason')}")
+                tm_qualified.append(c)
 
         self.system_monitor.record_agent_duration("Agent4_TimeMachine", (time.time() - t4) * 1000)
         self.system_monitor.review_rejected(candidates, self.time_machine)
@@ -1909,8 +1904,7 @@ class MultiAgentTradingOrchestrator:
                     c1h = sym_raw.get("_raw_candles_1h")
                     c5m = sym_raw.get("_raw_candles_5m")
                     tm_res = self._screen_history(cand, c15, c1h, candles_5m=c5m) or {}
-                    if not cand.get("is_scale_in"):
-                        tm_res = dict(tm_res, advisory=True)
+                    tm_res = dict(tm_res, advisory=True)
                     cand["time_machine"] = tm_res
                     if tm_res.get("passed"):
                         candidate = cand
@@ -1918,11 +1912,8 @@ class MultiAgentTradingOrchestrator:
                         symbol = c_sym
                         side = cand.get("side")
                         break
-                    elif not cand.get("is_scale_in"):
-                        if advisory_fallback is None:
-                            advisory_fallback = (cand, c15 or {}, c_sym, cand.get("side"))
-                    else:
-                        tm_reject_reasons.append(f"{c_sym} {cand.get('side', '').upper()}: {tm_res.get('reason')}")
+                    elif advisory_fallback is None:
+                        advisory_fallback = (cand, c15 or {}, c_sym, cand.get("side"))
 
                 if not candidate and advisory_fallback is not None:
                     candidate, candles_15m, symbol, side = advisory_fallback
@@ -2073,13 +2064,10 @@ class MultiAgentTradingOrchestrator:
                         "macd_detail": f"15m {side.upper()} Continuation"
                     },
                 }
-                tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m"))
-                candidate["time_machine"] = tm_res
+                tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m")) or {}
+                candidate["time_machine"] = dict(tm_res, advisory=True)
                 if not tm_res.get("passed"):
-                    reason = tm_res.get("reason") or f"Time Machine rejected scale-in on {symbol} {side.upper()}."
-                    logger.info(f"Orchestrator: Scale-in {symbol} {side.upper()} rejected in background by Time Machine: {reason}")
-                    self.notify_telegram_rejection(symbol, reason, "TIME_MACHINE_VETO", chat_id=chat_id)
-                    return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
+                    logger.info(f"Orchestrator: Scale-in {symbol} {side.upper()} TM advisory (non-blocking): {tm_res.get('reason')}")
             else:
                 # Fresh trade: MUST pass ExposureCoach, StrategyAgent (trend + confluence), and TimeMachine (>= 60%)
                 if side and self._is_counter_trend_direction(side, analysis):
@@ -2150,17 +2138,12 @@ class MultiAgentTradingOrchestrator:
                         "side": side
                     }
 
-        # 4. Final Time Machine Win-Rate Invariant + Risk Gatekeeper evaluation
+        # 4. Final Time Machine Advisory + Risk Gatekeeper evaluation
         tm_check = candidate.get("time_machine")
         if not isinstance(tm_check, dict) or not tm_check:
-            tm_check = self._screen_history(candidate, candles_15m, candles_1h)
-            if not is_scale_in:
-                tm_check = dict(tm_check, advisory=True)
+            tm_check = self._screen_history(candidate, candles_15m, candles_1h) or {}
+            tm_check = dict(tm_check, advisory=True)
             candidate["time_machine"] = tm_check
-        if is_scale_in and not tm_check.get("passed"):
-            reason = tm_check.get("reason") or f"Time Machine rejected {symbol} {str(candidate.get('side', side or '')).upper()}."
-            self.notify_telegram_rejection(candidate.get("symbol", symbol), reason, "TIME_MACHINE_VETO", chat_id=chat_id)
-            return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
 
         candidate["is_scale_in"] = is_scale_in
         decision = self._evaluate_risk(candidate, posture_data) or {}

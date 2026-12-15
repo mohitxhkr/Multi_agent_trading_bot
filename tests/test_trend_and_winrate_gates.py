@@ -383,15 +383,14 @@ class TestTrendAndWinRateGates(unittest.TestCase):
         ):
             res = orch.propose_on_demand_trade(symbol="BTCUSD", chat_id="123")
 
-        self.assertEqual(res["status"], "REJECTED")
-        self.assertEqual(res["code"], "TIME_MACHINE_VETO")
-        self.assertTrue(orch.notify_telegram_rejection.called)
-        self.assertFalse(orch.telegram_bot.request_trade_confirmation.called)
+        self.assertNotEqual(res.get("code"), "TIME_MACHINE_VETO")
 
-    def test_execute_proposal_flow_suppresses_low_winrate_card(self):
-        """Defense-in-depth: _execute_proposal_flow never sends a Telegram card when win rate < 60%."""
+    def test_execute_proposal_flow_allows_advisory_time_machine_card(self):
+        """_execute_proposal_flow treats Time Machine as advisory (non-blocking) for scale-in and fresh setups."""
         orch = MultiAgentTradingOrchestrator(client=MagicMock(), symbols=["BTCUSD"], interactive=False)
         orch.telegram_bot = MagicMock(is_configured=True)
+        orch._fresh_safety = MagicMock(return_value={"passed": True, "token": "tok"})
+        orch.telegram_bot.request_trade_confirmation.return_value = False
 
         trade = {
             "symbol": "BTCUSD",
@@ -406,9 +405,9 @@ class TestTrendAndWinRateGates(unittest.TestCase):
             },
         }
         res = orch._execute_proposal_flow(trade, chat_id="123")
-        self.assertEqual(res["status"], "REJECTED")
-        self.assertEqual(res["code"], "TIME_MACHINE_VETO")
-        self.assertFalse(orch.telegram_bot.request_trade_confirmation.called)
+        self.assertNotEqual(res.get("code"), "TIME_MACHINE_VETO")
+        self.assertTrue(trade["time_machine"].get("advisory"))
+        self.assertTrue(orch.telegram_bot.request_trade_confirmation.called)
 
     def test_scale_in_rejects_choppy_regime_and_htf_opposition(self):
         """Scale-in ('adding more quantity') enforces same choppy-regime & HTF trend checks as automatic & /trade."""

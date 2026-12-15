@@ -171,6 +171,39 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_QUALITY_VETO")
         self.assertEqual(orch._ed_rejections["XAUUSD"]["gate"], "ED_QUALITY_VETO")
 
+    def test_ed_filter_enforces_4h_macro_alignment(self):
+        orch = self._make_orch()
+        scan_results = {
+            "symbols_data": {
+                "BTCUSD": {"regime": "TRENDING_DOWN", "macro_4h": {"regime": "MACRO_BULLISH"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "ETHUSD": {"regime": "TRENDING_DOWN", "macro_4h": {"regime": "MACRO_BEARISH"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
+            }
+        }
+        cands = [
+            {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+            {"symbol": "ETHUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+        ]
+        filtered = orch._apply_ed_quality_filter(cands, scan_results, allow_scale_in=False)
+        self.assertEqual([c["symbol"] for c in filtered], ["ETHUSD"])
+        self.assertEqual(orch._ed_rejections["BTCUSD"]["gate"], "ED_QUALITY_VETO")
+
+    def test_tuned_normal_and_volatility_buffer_trailing_levels(self):
+        from src.trade_policy import trailing_levels
+
+        # Below 1.2R: no trail in either mode
+        self.assertEqual(trailing_levels(1.10, 0, 100.0, 1.0, volatile=False), (0, None, None))
+        self.assertEqual(trailing_levels(1.10, 0, 100.0, 1.0, volatile=True), (0, None, None))
+
+        # Stage 1 at >= 1.2R: Normal -> fee-adjusted BE, Volatile -> -0.15R
+        s1_norm = trailing_levels(1.25, 0, 100.0, 1.0, volatile=False)
+        self.assertEqual(s1_norm[0], 1)
+        self.assertGreater(s1_norm[1], 0.0)
+        self.assertEqual(trailing_levels(1.25, 0, 100.0, 1.0, volatile=True), (1, -0.15, None))
+
+        # Stage 2 at >= 1.6R: Normal -> +0.60R, Volatile -> +0.40R (no TP extension at 1:2)
+        self.assertEqual(trailing_levels(1.65, 1, 100.0, 1.0, volatile=False), (2, 0.60, None))
+        self.assertEqual(trailing_levels(1.65, 1, 100.0, 1.0, volatile=True), (2, 0.40, None))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -178,6 +178,7 @@ class MultiAgentTradingOrchestrator:
             sym_scan = symbols_data.get(sym_c, {})
             h1_reg_c = str(sym_scan.get("regime") or "").upper()
             h1_dir_c = str(sym_scan.get("directional_bias") or h1_reg_c).upper()
+            h4_reg_c = str(((sym_scan.get("macro_4h") or {}).get("regime")) or "").upper()
             macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
             is_tier1 = sym_c in ("BTCUSD", "ETHUSD")
             strat_upper_c = str(c.get("strategy_name") or "").upper()
@@ -186,16 +187,21 @@ class MultiAgentTradingOrchestrator:
                 (sd_c == "buy" and ("BULLISH" in h1_dir_c or "UP" in h1_reg_c))
                 or (sd_c == "sell" and ("BEARISH" in h1_dir_c or "DOWN" in h1_reg_c))
             )
+            h4_ok = (
+                (not h4_reg_c or h4_reg_c == "UNKNOWN")
+                or (sd_c == "buy" and ("BULLISH" in h4_reg_c or "UP" in h4_reg_c))
+                or (sd_c == "sell" and ("BEARISH" in h4_reg_c or "DOWN" in h4_reg_c))
+            )
             fp_ok = (sd_c == "buy" and fp_bias_c == "BULLISH") or (sd_c == "sell" and fp_bias_c == "BEARISH")
             macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
             min_sc_ed = 93
 
-            if is_tier1 and htf_ok and fp_ok and macd_ok and not is_excluded_strat_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
+            if is_tier1 and htf_ok and h4_ok and fp_ok and macd_ok and not is_excluded_strat_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
                 ed_qualified.append(c)
             else:
                 reason_msg = (
                     f"E+D gate rejected {sym_c} {sd_c.upper()} (CryptoTier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
-                    f"HTF={htf_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, ExcludedStrat={is_excluded_strat_c})"
+                    f"HTF={htf_ok}, 4H={h4_ok}, FP={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, ExcludedStrat={is_excluded_strat_c})"
                 )
                 self._ed_rejections[sym_c] = {"gate": "ED_QUALITY_VETO", "reason": reason_msg}
                 self.system_monitor.record_trade_rejection("ED_QUALITY_VETO", sym_c, reason_msg)
@@ -1391,10 +1397,15 @@ class MultiAgentTradingOrchestrator:
 
             tm_res = self._screen_history(c, candles_15m, candles_1h, candles_5m=candles_5m)
             self.system_monitor.record_history_screen(tm_res)
+            if not c.get("is_scale_in"):
+                tm_res = dict(tm_res, advisory=True)
             c["time_machine"] = tm_res
 
             if tm_res.get("passed"):
                 print(f"   🟢 [TIME MACHINE APPROVED] {sym} {c['side'].upper()}: {tm_res['win_rate_pct']}% Win Rate (Wilson 95% Lower: {tm_res.get('wilson_ci_lower_pct')}%) | EV: +{tm_res['expected_value_r']}R | PF: {tm_res['profit_factor']}x")
+                tm_qualified.append(c)
+            elif not c.get("is_scale_in"):
+                print(f"   🟡 [TIME MACHINE ADVISORY] {sym} {c['side'].upper()} E+D qualified; TM advisory: {tm_res.get('reason')}")
                 tm_qualified.append(c)
             else:
                 print(f"   🔴 [TIME MACHINE VETO] {sym} {c['side'].upper()}: {tm_res.get('reason')}")
@@ -2092,11 +2103,7 @@ class MultiAgentTradingOrchestrator:
                     self.notify_telegram_rejection(symbol, post_posture_veto[1], post_posture_veto[0], chat_id=chat_id)
                     return {"status": "REJECTED", "code": post_posture_veto[0], "reason": post_posture_veto[1], "notified": True}
                 tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m"))
-                candidate["time_machine"] = tm_res
-                if not tm_res.get("passed"):
-                    reason = tm_res.get("reason") or f"Time Machine rejected {symbol} {side.upper()}."
-                    self.notify_telegram_rejection(symbol, reason, "TIME_MACHINE_VETO", chat_id=chat_id)
-                    return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
+                candidate["time_machine"] = dict(tm_res, advisory=True)
         else:
             if cur_mark <= 0 and candles_15m.get("c"):
                 cur_mark = float(candles_15m["c"][-1])
@@ -2123,8 +2130,10 @@ class MultiAgentTradingOrchestrator:
         tm_check = candidate.get("time_machine")
         if not isinstance(tm_check, dict) or not tm_check:
             tm_check = self._screen_history(candidate, candles_15m, candles_1h)
+            if not is_scale_in:
+                tm_check = dict(tm_check, advisory=True)
             candidate["time_machine"] = tm_check
-        if not tm_check.get("passed"):
+        if is_scale_in and not tm_check.get("passed"):
             reason = tm_check.get("reason") or f"Time Machine rejected {symbol} {str(candidate.get('side', side or '')).upper()}."
             self.notify_telegram_rejection(candidate.get("symbol", symbol), reason, "TIME_MACHINE_VETO", chat_id=chat_id)
             return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}

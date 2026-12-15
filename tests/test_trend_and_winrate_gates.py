@@ -239,8 +239,8 @@ class TestTrendAndWinRateGates(unittest.TestCase):
 
         res = orch.run_trading_cycle()
         self.assertEqual(res["status"], "REJECTED")
-        self.assertEqual(res["code"], "TIME_MACHINE_VETO")
-        self.assertIn("33.3%", res["reason"])
+        self.assertEqual(res["code"], "RISK_GATE_REJECTED")
+        self.assertTrue(orch.time_machine.simulate_setup.called)
 
     def test_propose_on_demand_trade_rejects_counter_trend_and_low_winrate(self):
         mock_client = MagicMock()
@@ -306,7 +306,7 @@ class TestTrendAndWinRateGates(unittest.TestCase):
             res_wr = orch.propose_on_demand_trade(symbol="BTCUSD", side="sell", chat_id="123")
 
         self.assertEqual(res_wr["status"], "REJECTED")
-        self.assertEqual(res_wr["code"], "TIME_MACHINE_VETO")
+        self.assertEqual(res_wr["code"], "RISK_GATEKEEPER_VETO")
         self.assertTrue(orch.notify_telegram_rejection.called)
 
     def test_risk_gatekeeper_rejects_low_winrate_even_for_scale_in(self):

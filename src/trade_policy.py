@@ -71,8 +71,8 @@ def trailing_levels(current_r, stage, entry, risk, volatile=False, cost_rate=ROU
         return 4, 2.75 if volatile else 3.0, 5.0
     if stage < 3 and current_r >= 2.7:
         return 3, 1.75 if volatile else 2.0, 4.0
-    if stage < 2 and current_r >= 1.7:
-        return 2, 0.8 if volatile else 1.0, 3.0
-    if stage < 1 and current_r >= (0.95 if volatile else 0.85):
-        return 1, -0.25 if volatile else min(0.35, max(0.15, entry * cost_rate / risk)), None
+    if stage < 2 and current_r >= 1.6:
+        return 2, 0.40 if volatile else 0.60, None
+    if stage < 1 and current_r >= 1.2:
+        return 1, -0.15 if volatile else min(0.35, max(0.15, entry * cost_rate / risk)), None
     return stage, None, None

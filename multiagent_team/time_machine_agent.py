@@ -1073,10 +1073,12 @@ class TimeMachineAgent:
                 bracket = ReplayBracket(sim_entry, sim_sl, sim_tp, volatile, reserve)
                 if confirmed_5m is not None:
                     five_m_confirmed_matches += 1
+                exit_bar_idx = i + 1
                 for step in range(1, trade_sim_bars + 1):
                     bar_idx = i + step
                     if bar_idx >= total_bars:
                         break
+                    exit_bar_idx = bar_idx
                     bars_held = step
                     simulated_bars += 1
                     path = [(opens[bar_idx], highs[bar_idx], lows[bar_idx], closes[bar_idx])]
@@ -1107,7 +1109,7 @@ class TimeMachineAgent:
                 funding = 0.0
                 if timestamps:
                     funding, count, absent = funding_cost(
-                        rates, costs.interval, timestamps[i + 1], timestamps[bar_idx], opens, i + 1, sign)
+                        rates, costs.interval, timestamps[i + 1], timestamps[exit_bar_idx], opens, i + 1, sign)
                     events += count
                     missing += absent
                 execution = costs.round_trip(sim_entry, exit_price)

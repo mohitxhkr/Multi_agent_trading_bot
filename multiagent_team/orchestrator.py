@@ -1896,6 +1896,7 @@ class MultiAgentTradingOrchestrator:
                     return {"status": "REJECTED", "code": "NO_SETUPS_FOUND", "reason": reason, "notified": True}
 
                 tm_reject_reasons = []
+                advisory_fallback = None
                 for cand in candidates:
                     c_sym = cand.get("symbol", "")
                     sym_raw = scan_results.get("symbols_data", {}).get(c_sym, {})
@@ -1903,6 +1904,8 @@ class MultiAgentTradingOrchestrator:
                     c1h = sym_raw.get("_raw_candles_1h")
                     c5m = sym_raw.get("_raw_candles_5m")
                     tm_res = self._screen_history(cand, c15, c1h, candles_5m=c5m)
+                    if not cand.get("is_scale_in"):
+                        tm_res = dict(tm_res, advisory=True)
                     cand["time_machine"] = tm_res
                     if tm_res.get("passed"):
                         candidate = cand
@@ -1910,8 +1913,18 @@ class MultiAgentTradingOrchestrator:
                         symbol = c_sym
                         side = cand.get("side")
                         break
+                    elif not cand.get("is_scale_in"):
+                        if advisory_fallback is None:
+                            advisory_fallback = (cand, c15 or {}, c_sym, cand.get("side"))
                     else:
                         tm_reject_reasons.append(f"{c_sym} {cand.get('side', '').upper()}: {tm_res.get('reason')}")
+
+                if not candidate and advisory_fallback is not None:
+                    candidate, candles_15m, symbol, side = advisory_fallback
+                    logger.info(
+                        f"Telegram /trade ALL: {symbol} {str(side).upper()} passed Trend & Order-Flow Gate; "
+                        f"TM advisory (non-blocking): {(candidate.get('time_machine') or {}).get('reason')}"
+                    )
 
                 if not candidate:
                     reason = tm_reject_reasons[0] if tm_reject_reasons else f"All setups rejected by Time Machine (< {self.time_machine.min_win_rate_pct:.0f}% win rate)."

@@ -156,10 +156,24 @@ class MultiAgentTradingOrchestrator:
                 continue
 
             sd_c = str(c.get("side") or "").lower()
-            sc_c = float(c.get("score") or 0)
             fp_bias_c = str(fp_c.get("bias") or "NEUTRAL").upper()
-            raw_vol = fp_c.get("vol_ratio")
-            fp_vol_c = float(raw_vol) if raw_vol is not None else 0.0
+            try:
+                raw_score = c.get("score")
+                sc_c = float(raw_score) if raw_score is not None else 0.0
+                raw_vol = fp_c.get("vol_ratio")
+                fp_vol_c = float(raw_vol) if raw_vol is not None else 0.0
+            except (TypeError, ValueError):
+                reason_msg = f"Malformed numeric score or vol_ratio for {sym_c}"
+                self._ed_rejections[sym_c] = {"gate": "ED_INVALID_INPUT", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("ED_INVALID_INPUT", sym_c, reason_msg)
+                logger.info(f"E+D Filter rejected {sym_c}: {reason_msg}")
+                continue
+            if not (math.isfinite(sc_c) and math.isfinite(fp_vol_c)):
+                reason_msg = f"Non-finite score or vol_ratio for {sym_c}"
+                self._ed_rejections[sym_c] = {"gate": "ED_INVALID_INPUT", "reason": reason_msg}
+                self.system_monitor.record_trade_rejection("ED_INVALID_INPUT", sym_c, reason_msg)
+                logger.info(f"E+D Filter rejected {sym_c}: {reason_msg}")
+                continue
 
             sym_scan = symbols_data.get(sym_c, {})
             h1_reg_c = str(sym_scan.get("regime") or "").upper()

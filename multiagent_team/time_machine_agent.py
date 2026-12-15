@@ -353,9 +353,19 @@ def align_htf_1h_to_15m(
         if idx >= 0 and t + 900 - ends[idx] >= 3600:
             idx = -1
         if idx >= 0:
-            aligned["h1_closes"].append(prices[idx])
-            aligned["h1_ema21"].append(ema[idx] if idx >= 20 else None)
-            aligned["h1_rsi"].append(rsi[idx] if idx >= 14 else None)
+            h1_c_val = prices[idx]
+            h1_e_val = ema[idx] if idx >= 20 else None
+            h1_r_val = rsi[idx] if idx >= 14 else None
+            if source == "aligned_1h_feed" and agg_ends and (h1_e_val is None or h1_r_val is None):
+                a_idx = bisect.bisect_right(agg_ends, t + 900) - 1
+                if a_idx >= 0 and t + 900 - agg_ends[a_idx] < 3600:
+                    if h1_e_val is None and a_idx >= 20:
+                        h1_e_val = agg_ema[a_idx]
+                    if h1_r_val is None and a_idx >= 14:
+                        h1_r_val = agg_rsi[a_idx]
+            aligned["h1_closes"].append(h1_c_val)
+            aligned["h1_ema21"].append(h1_e_val)
+            aligned["h1_rsi"].append(h1_r_val)
         elif source == "aligned_1h_feed" and agg_ends:
             a_idx = bisect.bisect_right(agg_ends, t + 900) - 1
             if a_idx >= 0 and t + 900 - agg_ends[a_idx] >= 3600:
@@ -995,6 +1005,7 @@ class TimeMachineAgent:
         ambiguous_cases = 0
         sideways_bars_count = 0
         scanned_bars_count = 0
+        five_m_confirmed_matches = 0
 
         while i < end_idx:
             scanned_bars_count += 1
@@ -1047,6 +1058,7 @@ class TimeMachineAgent:
                     if tp_dist_pct < 0.0045:
                         i += 1
                         continue
+                trade_sim_bars = max(1, min(self.max_simulation_bars, 24 if sl_dist_pct <= 0.005 else 96))
                 sim_sl = sim_entry * (1.0 - sl_dist_pct) if side == "buy" else sim_entry * (1.0 + sl_dist_pct)
                 sim_tp = sim_entry * (1.0 + tp_dist_pct) if side == "buy" else sim_entry * (1.0 - tp_dist_pct)
                 initial_sl = sim_sl
@@ -1059,8 +1071,12 @@ class TimeMachineAgent:
                 sign = 1 if side == "buy" else -1
                 volatile = bool(setup.get("is_high_volatility"))
                 bracket = ReplayBracket(sim_entry, sim_sl, sim_tp, volatile, reserve)
-                for step in range(1, sim_bars + 1):
+                if confirmed_5m is not None:
+                    five_m_confirmed_matches += 1
+                for step in range(1, trade_sim_bars + 1):
                     bar_idx = i + step
+                    if bar_idx >= total_bars:
+                        break
                     bars_held = step
                     simulated_bars += 1
                     path = [(opens[bar_idx], highs[bar_idx], lows[bar_idx], closes[bar_idx])]
@@ -1412,6 +1428,7 @@ class TimeMachineAgent:
             "friction_deducted_pct": 100 * sum(
                 m["execution"] + m["funding"] for m in matches) / max(total_matches, 1),
             "minute_bars_used": minute_count, "parent_bars_used": simulated_bars - minute_count,
+            "five_m_coverage_pct": round((five_m_confirmed_matches / max(1, total_matches)) * 100.0, 1) if total_matches > 0 else 0.0,
             "ambiguous_cases": ambiguous_cases,
             "reason": reason_str
         }

@@ -113,6 +113,43 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertIn("already been processed", bot.answer_callback.call_args[0][1].lower())
 
+    def test_ed_filter_handles_malformed_and_infinite_inputs_without_crashing_batch(self):
+        orch = self._make_orch()
+        scan_results = {
+            "symbols_data": {
+                "BTCUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "ETHUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "XAUUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+            }
+        }
+        cands = [
+            {
+                "symbol": "BTCUSD",
+                "side": "sell",
+                "score": "not-a-number",
+                "strategy_name": "Institutional_Bearish_Breakdown_Short",
+                "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2},
+            },
+            {
+                "symbol": "ETHUSD",
+                "side": "sell",
+                "score": float("inf"),
+                "strategy_name": "Institutional_Bearish_Breakdown_Short",
+                "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2},
+            },
+            {
+                "symbol": "XAUUSD",
+                "side": "sell",
+                "score": 95,
+                "strategy_name": "Institutional_Bearish_Breakdown_Short",
+                "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2},
+            },
+        ]
+        filtered = orch._apply_ed_quality_filter(cands, scan_results)
+        self.assertEqual([c["symbol"] for c in filtered], ["XAUUSD"])
+        self.assertEqual(orch._ed_rejections["BTCUSD"]["gate"], "ED_INVALID_INPUT")
+        self.assertEqual(orch._ed_rejections["ETHUSD"]["gate"], "ED_INVALID_INPUT")
+
 
 if __name__ == "__main__":
     unittest.main()

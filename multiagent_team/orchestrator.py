@@ -797,7 +797,8 @@ class MultiAgentTradingOrchestrator:
                                 }
                                 c15_lvl = sym_ctx.get("_raw_candles_15m") or candles
                                 c1h_lvl = sym_ctx.get("_raw_candles_1h")
-                                tm_res = self._screen_history(b_cand, c15_lvl, c1h_lvl)
+                                c5m_lvl = sym_ctx.get("_raw_candles_5m")
+                                tm_res = self._screen_history(b_cand, c15_lvl, c1h_lvl, candles_5m=c5m_lvl)
                                 b_cand["time_machine"] = tm_res
                                 if not tm_res.get("passed"):
                                     logger.info(f"Level breakout proposal {sym} {side_val.upper()} vetoed by Time Machine (low win rate/edge): {tm_res.get('reason')}")
@@ -861,7 +862,7 @@ class MultiAgentTradingOrchestrator:
             "tracked_positions": tracked,
         })
 
-    def _screen_history(self, candidate, candles15, hourly):
+    def _screen_history(self, candidate, candles15, hourly, candles_5m=None):
         """Freeze tick-aligned geometry before historical validation and sizing."""
         sym = candidate["symbol"]
         try:
@@ -872,7 +873,9 @@ class MultiAgentTradingOrchestrator:
                 return {"passed": False, "reason": "Missing live product tick"}
         except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
             return {"passed": False, "reason": f"Invalid market price or tick: {exc}"}
-        result = self.time_machine.simulate_setup(candidate, candles_15m=candles15, candles_1h=hourly)
+        result = self.time_machine.simulate_setup(
+            candidate, candles_15m=candles15, candles_1h=hourly, candles_5m=candles_5m
+        )
         logger.info("History %s %s %s spread_pct=%s score=%s passed=%s samples=%s net_ev=%s oos_ev=%s days=%s regime=%s recent_ev=%s ci=%s funding_missing=%s minute_bars=%s",
                     sym, candidate.get("side"), candidate.get("strategy_id") or candidate.get("strategy_name"),
                     candidate.get("spread_pct"), candidate.get("score"), result.get("passed"),
@@ -1369,8 +1372,9 @@ class MultiAgentTradingOrchestrator:
             raw_data = scan_results.get("symbols_data", {}).get(sym, {})
             candles_15m = raw_data.get("_raw_candles_15m")
             candles_1h = raw_data.get("_raw_candles_1h")
+            candles_5m = raw_data.get("_raw_candles_5m")
 
-            tm_res = self._screen_history(c, candles_15m, candles_1h)
+            tm_res = self._screen_history(c, candles_15m, candles_1h, candles_5m=candles_5m)
             self.system_monitor.record_history_screen(tm_res)
             c["time_machine"] = tm_res
 
@@ -1865,7 +1869,8 @@ class MultiAgentTradingOrchestrator:
                     sym_raw = scan_results.get("symbols_data", {}).get(c_sym, {})
                     c15 = sym_raw.get("_raw_candles_15m")
                     c1h = sym_raw.get("_raw_candles_1h")
-                    tm_res = self._screen_history(cand, c15, c1h)
+                    c5m = sym_raw.get("_raw_candles_5m")
+                    tm_res = self._screen_history(cand, c15, c1h, candles_5m=c5m)
                     cand["time_machine"] = tm_res
                     if tm_res.get("passed"):
                         candidate = cand
@@ -2018,7 +2023,7 @@ class MultiAgentTradingOrchestrator:
                         "macd_detail": f"15m {side.upper()} Continuation"
                     },
                 }
-                tm_res = self._screen_history(candidate, candles_15m, candles_1h)
+                tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m"))
                 candidate["time_machine"] = tm_res
                 if not tm_res.get("passed"):
                     reason = tm_res.get("reason") or f"Time Machine rejected scale-in on {symbol} {side.upper()}."
@@ -2057,11 +2062,21 @@ class MultiAgentTradingOrchestrator:
                     return {"status": "REJECTED", "code": "COUNTER_TREND_VETO", "reason": reason, "notified": True}
 
                 side = candidate["side"]
+                ed_checked = self._apply_ed_quality_filter(
+                    [candidate], {"symbols_data": {symbol: analysis}}, allow_scale_in=True
+                )
+                if not ed_checked:
+                    ed_rej = self._ed_rejections.get(symbol) or {
+                        "gate": "ED_QUALITY_VETO",
+                        "reason": f"{symbol} {side.upper()} did not pass E+D quality filter.",
+                    }
+                    self.notify_telegram_rejection(symbol, ed_rej["reason"], ed_rej["gate"], chat_id=chat_id)
+                    return {"status": "REJECTED", "code": ed_rej["gate"], "reason": ed_rej["reason"], "notified": True}
                 post_posture_veto = self._check_exposure_posture_gate(posture_data, symbol=symbol, side=side)
                 if post_posture_veto:
                     self.notify_telegram_rejection(symbol, post_posture_veto[1], post_posture_veto[0], chat_id=chat_id)
                     return {"status": "REJECTED", "code": post_posture_veto[0], "reason": post_posture_veto[1], "notified": True}
-                tm_res = self._screen_history(candidate, candles_15m, candles_1h)
+                tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m"))
                 candidate["time_machine"] = tm_res
                 if not tm_res.get("passed"):
                     reason = tm_res.get("reason") or f"Time Machine rejected {symbol} {side.upper()}."

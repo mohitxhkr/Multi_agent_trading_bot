@@ -292,7 +292,7 @@ def calculate_session_anchored_vwap(
 
     for i in range(total):
         typ_price = (highs[i] + lows[i] + closes[i]) / 3.0
-        vol = volumes[i] if i < len(volumes) and volumes[i] > 0 else 1.0
+        vol = float(volumes[i]) if i < len(volumes) and volumes[i] > 0 else 0.0
 
         # Check for daily session reset
         reset = False
@@ -330,17 +330,21 @@ def align_htf_1h_to_15m(
     """
     closes = candles_15m["c"]
     times = candles_15m.get("t") or [i * 900 for i in range(len(closes))]
+    # Always prepare 15m-aggregated 1H fallback for any pre-feed or gapped timestamps
+    agg_indices = [i for i in range(3, len(times)) if (times[i] + 900) % 3600 == 0
+                   and times[i] - times[i - 3] == 2700]
+    agg_prices = [closes[i] for i in agg_indices]
+    agg_ends = [times[i] + 900 for i in agg_indices]
+    agg_ema, agg_rsi = calculate_ema(agg_prices, 21), calculate_rsi(agg_prices, 14)
+
     valid, _, hourly = validate_candle_data(candles_1h, min_bars=2, interval=3600)
     if valid and bool(hourly["t"]) == bool(candles_15m.get("t")):
         prices = hourly["c"]
         ends = [t + 3600 for t in hourly["t"]] or [(i + 1) * 3600 for i in range(len(prices))]
         source = "aligned_1h_feed"
     else:
-        # An hour exists only after all four of its quarter-hours are complete.
-        indices = [i for i in range(3, len(times)) if (times[i] + 900) % 3600 == 0
-                   and times[i] - times[i - 3] == 2700]
-        prices = [closes[i] for i in indices]
-        ends = [times[i] + 900 for i in indices]
+        prices = agg_prices
+        ends = agg_ends
         source = "aggregated_15m"
     ema, rsi = calculate_ema(prices, 21), calculate_rsi(prices, 14)
     aligned = {"h1_closes": [], "h1_ema21": [], "h1_rsi": [], "source": source}
@@ -348,9 +352,21 @@ def align_htf_1h_to_15m(
         idx = bisect.bisect_right(ends, t + 900) - 1
         if idx >= 0 and t + 900 - ends[idx] >= 3600:
             idx = -1
-        aligned["h1_closes"].append(prices[idx] if idx >= 0 else None)
-        aligned["h1_ema21"].append(ema[idx] if idx >= 20 else None)
-        aligned["h1_rsi"].append(rsi[idx] if idx >= 14 else None)
+        if idx >= 0:
+            aligned["h1_closes"].append(prices[idx])
+            aligned["h1_ema21"].append(ema[idx] if idx >= 20 else None)
+            aligned["h1_rsi"].append(rsi[idx] if idx >= 14 else None)
+        elif source == "aligned_1h_feed" and agg_ends:
+            a_idx = bisect.bisect_right(agg_ends, t + 900) - 1
+            if a_idx >= 0 and t + 900 - agg_ends[a_idx] >= 3600:
+                a_idx = -1
+            aligned["h1_closes"].append(agg_prices[a_idx] if a_idx >= 0 else None)
+            aligned["h1_ema21"].append(agg_ema[a_idx] if a_idx >= 20 else None)
+            aligned["h1_rsi"].append(agg_rsi[a_idx] if a_idx >= 14 else None)
+        else:
+            aligned["h1_closes"].append(None)
+            aligned["h1_ema21"].append(None)
+            aligned["h1_rsi"].append(None)
     return aligned
 
 
@@ -1115,10 +1131,13 @@ class TimeMachineAgent:
         timeouts = sum(1 for m in matches if m["outcome"] == "TIMEOUT")
         decisive_trades = wins + losses
 
-        # Minimum sample size verification: FAIL CLOSED
+        # Minimum sample size verification: check 10-trade high-edge exception before 180-day extension
         min_required_decisive = max(self.min_sample_size, 15)
+        pre_raw_wr = (wins * 100.0 / decisive_trades) if decisive_trades > 0 else 0.0
+        pre_raw_ev = (sum(m["net_r"] for m in matches) / len(matches)) if matches else 0.0
+        pre_effective_min = 10 if (pre_raw_wr >= 45.0 and pre_raw_ev >= 0.08 and min_required_decisive == 15) else min_required_decisive
         if (
-            decisive_trades < min_required_decisive
+            decisive_trades < pre_effective_min
             and _allow_lookback_extension
             and self.lookback_days < 180
             and self.client

@@ -183,7 +183,8 @@ class MultiAgentTradingOrchestrator:
             macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
             is_tier1 = sym_c in ("BTCUSD", "ETHUSD")
             strat_upper_c = str(c.get("strategy_name") or "").upper()
-            is_excluded_strat_c = any(k in strat_upper_c for k in ("SWEEP", "IMPULSE_SCALP", "FVG"))
+            is_sweep_c = "SWEEP" in strat_upper_c
+            is_excluded_strat_c = any(k in strat_upper_c for k in ("IMPULSE_SCALP", "FVG"))
             htf_ok = (
                 (sd_c == "buy" and ("BULLISH" in h1_dir_c or "UP" in h1_reg_c))
                 or (sd_c == "sell" and ("BEARISH" in h1_dir_c or "DOWN" in h1_reg_c))
@@ -193,16 +194,20 @@ class MultiAgentTradingOrchestrator:
                 or (sd_c == "buy" and ("BULLISH" in h4_reg_c or "UP" in h4_reg_c))
                 or (sd_c == "sell" and ("BEARISH" in h4_reg_c or "DOWN" in h4_reg_c))
             )
-            fp_ok = (sd_c == "buy" and fp_bias_c == "BULLISH") or (sd_c == "sell" and fp_bias_c == "BEARISH")
+            fp_delta_c = float(fp_c.get("delta_pct") or 0.0)
+            fp_ok = (
+                (sd_c == "buy" and (fp_bias_c == "BULLISH" or (fp_bias_c == "NEUTRAL" and fp_delta_c >= 20.0)))
+                or (sd_c == "sell" and (fp_bias_c == "BEARISH" or (fp_bias_c == "NEUTRAL" and fp_delta_c <= -20.0)))
+            )
             macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
-            min_sc_ed = 93
+            min_sc_ed = 96 if is_sweep_c else 93
 
             if is_tier1 and htf_ok and h4_ok and fp_ok and macd_ok and not is_excluded_strat_c and sc_c >= min_sc_ed and fp_vol_c >= 0.90:
                 ed_qualified.append(c)
             else:
                 reason_msg = (
                     f"Trend & Order-Flow Gate rejected {sym_c} {sd_c.upper()} (CryptoTier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
-                    f"1H={htf_ok}, 4H={h4_ok}, Footprint={fp_bias_c}, MACD={macd15_c}, Vol={fp_vol_c:.2f}x, ExcludedStrat={is_excluded_strat_c})"
+                    f"1H={htf_ok}, 4H={h4_ok}, Footprint={fp_bias_c}(Delta={fp_delta_c:+.1f}%), MACD={macd15_c}, Vol={fp_vol_c:.2f}x, ExcludedStrat={is_excluded_strat_c})"
                 )
                 self._trend_orderflow_rejections[sym_c] = {"gate": "TREND_ORDERFLOW_VETO", "reason": reason_msg}
                 self.system_monitor.record_trade_rejection("TREND_ORDERFLOW_VETO", sym_c, reason_msg)
@@ -821,10 +826,10 @@ class MultiAgentTradingOrchestrator:
                                 c1h_lvl = sym_ctx.get("_raw_candles_1h")
                                 c5m_lvl = sym_ctx.get("_raw_candles_5m")
                                 tm_res = self._screen_history(b_cand, c15_lvl, c1h_lvl, candles_5m=c5m_lvl)
+                                tm_res = dict(tm_res, advisory=True)
                                 b_cand["time_machine"] = tm_res
                                 if not tm_res.get("passed"):
-                                    logger.info(f"Level breakout proposal {sym} {side_val.upper()} vetoed by Time Machine (low win rate/edge): {tm_res.get('reason')}")
-                                    continue
+                                    logger.info(f"Level breakout proposal {sym} {side_val.upper()} TM advisory (non-blocking): {tm_res.get('reason')}")
 
                                 decision = self._evaluate_risk(b_cand, posture_data)
                                 for k, v in b_cand.items():

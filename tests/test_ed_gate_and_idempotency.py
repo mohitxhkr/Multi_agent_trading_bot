@@ -222,6 +222,52 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         self.assertEqual([c["symbol"] for c in filtered], ["ETHUSD"])
         self.assertEqual(orch._trend_orderflow_rejections["BTCUSD"]["gate"], "TREND_ORDERFLOW_VETO")
 
+    def test_no_two_position_concurrency_block_in_risk_and_safety(self):
+        from multiagent_team.risk_gatekeeper import RiskGatekeeperAgent
+        from multiagent_team.deterministic_safety_controller import DeterministicSafetyController
+        from src.risk_manager import RiskManager
+
+        mock_client = MagicMock()
+        mock_client.get_wallet_balance.return_value = {
+            "success": True,
+            "result": [{"asset_symbol": "USDT", "balance": "500.0", "available_balance": "400.0"}],
+        }
+        mock_client.get_positions.return_value = {
+            "success": True,
+            "result": [
+                {"symbol": "BTCUSD", "size": -2, "margin": "10.0", "unrealized_pnl": "1.0"},
+                {"symbol": "ETHUSD", "size": -10, "margin": "10.0", "unrealized_pnl": "1.0"},
+            ],
+        }
+        mock_client.get_product_info.return_value = {"contract_value": "1.0", "lot_size": 1}
+
+        gate = RiskGatekeeperAgent(client=mock_client, risk_manager=RiskManager())
+        gate.risk_manager.check_circuit_breaker = MagicMock(return_value={"can_trade": True})
+        res = gate.evaluate_candidate(
+            {"symbol": "SOLUSD", "side": "sell", "entry_price": 100.0, "stop_loss_price": 102.0, "take_profit_price": 96.0},
+            {"posture": "AGGRESSIVE_SELECTIVE", "max_allowed_positions": 2},
+        )
+        self.assertNotIn("concurrency", str(res.get("reason", "")).lower())
+        self.assertNotIn("correlated", str(res.get("reason", "")).lower())
+
+        safety = DeterministicSafetyController()
+        sres = safety.validate_and_issue_token(
+            trade_setup={
+                "symbol": "SOLUSD",
+                "side": "sell",
+                "entry_price": 100.0,
+                "stop_loss_price": 102.0,
+                "take_profit_price": 96.0,
+                "contracts": 1,
+                "leverage": 5,
+                "required_margin_usd": 20.0,
+                "dollar_risk_usd": 2.0,
+            },
+            account_equity=500.0,
+            active_positions=mock_client.get_positions()["result"],
+        )
+        self.assertNotIn("CRITERION_3_PORTFOLIO_CONCURRENCY_EXCEEDED", str(sres.get("failure_code", "")))
+
 
 if __name__ == "__main__":
     unittest.main()

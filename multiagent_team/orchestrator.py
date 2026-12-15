@@ -944,8 +944,6 @@ class MultiAgentTradingOrchestrator:
             if not approved:
                 trade["_positions_at_proposal"] = snapshot
             posture = trade.get("exposure_posture") or {}
-            if len(positions) >= int(posture.get("max_allowed_positions", system_config.max_portfolio_concurrency)) and not trade.get("is_scale_in"):
-                return veto("Exposure coach position cap reached")
             if "exposure_ceiling_pct" in posture:
                 margin = sum(abs(float(p["margin"])) for p in positions) + float(trade["required_margin_usd"])
                 if margin > equity * float(posture["exposure_ceiling_pct"]) / 100 + 0.005:
@@ -1926,18 +1924,6 @@ class MultiAgentTradingOrchestrator:
                     reason = tm_reject_reasons[0] if tm_reject_reasons else f"All setups rejected by Time Machine (< {self.time_machine.min_win_rate_pct:.0f}% win rate)."
                     self.notify_telegram_rejection("PORTFOLIO", reason, "TIME_MACHINE_VETO", chat_id=chat_id)
                     return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
-
-        # Check portfolio concurrency limit (scale-in does not consume a new asset slot)
-        if not is_scale_in and len(active_pos_symbols) >= system_config.max_portfolio_concurrency:
-            reason = f"Maximum concurrent positions reached ({len(active_pos_symbols)}/{system_config.max_portfolio_concurrency} active: {', '.join(active_pos_symbols)}). Use /close <symbol> to close a position first."
-            code = "PORTFOLIO_CONCURRENCY_LIMIT"
-            self.notify_telegram_rejection(symbol or "PORTFOLIO", reason, code, chat_id=chat_id)
-            return {
-                "status": "REJECTED",
-                "code": code,
-                "reason": reason,
-                "notified": True
-            }
 
         if not symbol:
             symbol = "BTCUSD"

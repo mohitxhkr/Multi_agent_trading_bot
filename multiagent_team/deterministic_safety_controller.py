@@ -85,19 +85,6 @@ class DeterministicSafetyController:
         # ---------------------------------------------------------------------
         # 3. Total portfolio exposure within limit & duplicate/scale-in position check
         # ---------------------------------------------------------------------
-        distinct_active_symbols = {
-            str(p.get("symbol") or p.get("product_symbol") or "").upper()
-            for p in active_positions
-            if abs(float(p.get("size", 0))) > 0
-        }
-
-        # Concurrency limit applies to distinct assets
-        if symbol not in distinct_active_symbols and len(distinct_active_symbols) >= system_config.max_portfolio_concurrency:
-            failures.append((
-                "CRITERION_3_PORTFOLIO_CONCURRENCY_EXCEEDED",
-                f"Active distinct asset positions ({len(distinct_active_symbols)}) >= max allowed ({system_config.max_portfolio_concurrency})"
-            ))
-
         # Check if an active position already exists for this symbol
         existing_pos = None
         for pos in active_positions:

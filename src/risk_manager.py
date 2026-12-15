@@ -360,26 +360,6 @@ class RiskManager:
             state["state"] = "TRADING_ALLOWED"
             state["halt_reason"] = ""
 
-        # 5. Portfolio Concurrency Limit
-        if open_positions_count >= self.max_concurrent_positions:
-            save_circuit_breaker_state(state)
-            return {
-                "decision": "MAX_CONCURRENT_POSITIONS_REACHED",
-                "state": state.get("state", "TRADING_ALLOWED"),
-                "can_trade": False,
-                "reason": f"Active positions count ({open_positions_count}) has reached maximum limit ({self.max_concurrent_positions}).",
-                "drawdown_warnings": drawdown_warnings,
-                "daily_limit_reached": daily_limit_reached,
-                "weekly_limit_reached": weekly_limit_reached,
-                "monthly_limit_reached": monthly_limit_reached,
-                "daily_drawdown_pct": round(daily_dd_pct * 100, 2),
-                "weekly_drawdown_pct": round(weekly_dd_pct * 100, 2),
-                "monthly_drawdown_pct": round(monthly_dd_pct * 100, 2),
-                "peak_drawdown_pct": round(peak_dd_pct * 100, 2),
-                "current_equity": current_equity,
-                "open_positions": open_positions_count
-            }
-
         state["state"] = "TRADING_ALLOWED"
         state["halted"] = False
         save_circuit_breaker_state(state)

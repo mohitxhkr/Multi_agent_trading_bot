@@ -180,10 +180,9 @@ class RiskGatekeeperAgent:
                 "reason": "Account USD/USDT balance is zero or depleted."
             }
 
-        # 1.4. Time Machine Win-Rate & Expectancy Gate (Never pass low win-rate trades, including scale-ins)
+        # 1.4. Time Machine Win-Rate & Expectancy Gate (Respect advisory=True for all trades including scale-ins)
         tm_meta = setup.get("time_machine")
-        is_scale_in = bool(setup.get("is_scale_in"))
-        tm_advisory = bool(isinstance(tm_meta, dict) and tm_meta.get("advisory")) and not is_scale_in
+        tm_advisory = bool(isinstance(tm_meta, dict) and tm_meta.get("advisory"))
         if isinstance(tm_meta, dict) and tm_meta and not tm_advisory:
             if tm_meta.get("paper_only") or tm_meta.get("passed") is False:
                 return {
@@ -280,7 +279,7 @@ class RiskGatekeeperAgent:
         # 4. Product Specs & Precision
         pinfo = self.client.get_product_info(symbol)
         contract_value = float((pinfo or {}).get("contract_value") or 0)
-        lot_size = int((pinfo or {}).get("lot_size", 1))
+        lot_size = int((pinfo or {}).get("lot_size") or 1)
         if not math.isfinite(contract_value) or contract_value <= 0 or lot_size <= 0:
             return {"gate_decision": "REJECTED", "reason": "Missing or invalid product specifications"}
 

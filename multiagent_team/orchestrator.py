@@ -746,6 +746,7 @@ class MultiAgentTradingOrchestrator:
 
             try:
                 sent = False
+                candles = None
                 # Attach live candlestick chart with clear UP/DOWN for LONG/SHORT indication
                 try:
                     from src.candlestick_chart import generate_candlestick_chart
@@ -945,7 +946,7 @@ class MultiAgentTradingOrchestrator:
                 trade["_positions_at_proposal"] = snapshot
             posture = trade.get("exposure_posture") or {}
             if "exposure_ceiling_pct" in posture:
-                margin = sum(abs(float(p["margin"])) for p in positions) + float(trade["required_margin_usd"])
+                margin = sum(abs(float(p.get("margin") or 0.0)) for p in positions) + float(trade["required_margin_usd"])
                 if margin > equity * float(posture["exposure_ceiling_pct"]) / 100 + 0.005:
                     return veto("Exposure coach margin cap exceeded")
             try:
@@ -1484,6 +1485,7 @@ class MultiAgentTradingOrchestrator:
 
         # Agent 6: Telegram 2-Way Human Authorization Gate
         executed_records = []
+        last_outcome = None
         for trade in eligible_trades:
             # 1. Background Pre-Validation by Safety Controller & Agents BEFORE Telegram proposal
             pre_safety = self._fresh_safety(trade)
@@ -1580,10 +1582,12 @@ class MultiAgentTradingOrchestrator:
                 if trade.get("telegram_delivery_failed"):
                     retry_delay = int(os.getenv("PROPOSAL_FAILURE_RETRY_SECONDS", "60"))
                     self._set_proposal_cooldown(trade.get("symbol", ""), time.time() - proposal_cooldown_sec + retry_delay)
-                    return {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
+                    last_outcome = {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
+                    continue
                 print("   ⏭️ Trade declined or timed out. Capital protected.")
                 self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
-                return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
+                last_outcome = {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
+                continue
 
             self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
 
@@ -1604,7 +1608,8 @@ class MultiAgentTradingOrchestrator:
                     if tid and hasattr(self.telegram_bot, "update_proposal_card_status"):
                         self.telegram_bot.update_proposal_card_status(tid, "BLOCKED", f"{failure_code}: {reason}")
                 self.system_monitor.record_trade_rejection(failure_code, trade["symbol"], reason)
-                return {"status": "REJECTED", "code": failure_code, "reason": reason}
+                last_outcome = {"status": "REJECTED", "code": failure_code, "reason": reason}
+                continue
 
             token = safety_token_res.get("token")
             print("   🚀 Safety Checks PASSED! Token issued. Submitting bracket order on Delta Exchange...")
@@ -1691,12 +1696,15 @@ class MultiAgentTradingOrchestrator:
                     tid = trade.get("trade_id") or exec_res.get("trade_id")
                     if tid and hasattr(self.telegram_bot, "update_proposal_card_status"):
                         self.telegram_bot.update_proposal_card_status(tid, "FAILED", f"{exec_res.get('error')}")
-                return {
+                last_outcome = {
                     "status": "FAILED",
                     "code": "EXCHANGE_ORDER_ERROR",
                     "error": exec_res.get("error")
                 }
+                continue
 
+        if last_outcome is not None:
+            return last_outcome
         return {"status": "REJECTED", "code": "PREFLIGHT_VETO", "cycles_elapsed": round(time.time() - cycle_start, 2)}
 
     def notify_telegram_rejection(

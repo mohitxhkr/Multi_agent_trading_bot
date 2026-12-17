@@ -195,6 +195,11 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         self.assertEqual([c["symbol"] for c in filtered], ["ETHUSD"])
         self.assertEqual(orch._trend_orderflow_rejections["BTCUSD"]["gate"], "TREND_ORDERFLOW_VETO")
 
+        # MACRO_NEUTRAL on 4H is allowed (only opposing 4H blocks)
+        scan_results["symbols_data"]["ETHUSD"]["macro_4h"]["regime"] = "MACRO_NEUTRAL"
+        filtered_neut = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=False)
+        self.assertEqual([c["symbol"] for c in filtered_neut], ["ETHUSD"])
+
     def test_tuned_normal_and_volatility_buffer_trailing_levels(self):
         from src.trade_policy import trailing_levels
 
@@ -229,6 +234,11 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         filtered = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=False)
         self.assertEqual([c["symbol"] for c in filtered], ["ETHUSD"])
         self.assertEqual(orch._trend_orderflow_rejections["BTCUSD"]["gate"], "TREND_ORDERFLOW_VETO")
+
+        # MACRO_NEUTRAL on 4H is allowed (only opposing 4H blocks)
+        scan_results["symbols_data"]["ETHUSD"]["macro_4h"]["regime"] = "MACRO_NEUTRAL"
+        filtered_neut = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=False)
+        self.assertEqual([c["symbol"] for c in filtered_neut], ["ETHUSD"])
 
     def test_no_two_position_concurrency_block_in_risk_and_safety(self):
         from multiagent_team.risk_gatekeeper import RiskGatekeeperAgent

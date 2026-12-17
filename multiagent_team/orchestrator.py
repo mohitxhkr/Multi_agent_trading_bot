@@ -191,7 +191,7 @@ class MultiAgentTradingOrchestrator:
                 or (sd_c == "sell" and ("BEARISH" in h1_dir_c or "DOWN" in h1_reg_c))
             )
             h4_ok = (
-                (not h4_reg_c or h4_reg_c == "UNKNOWN")
+                (not h4_reg_c or h4_reg_c == "UNKNOWN" or "NEUTRAL" in h4_reg_c)
                 or (sd_c == "buy" and ("BULLISH" in h4_reg_c or "UP" in h4_reg_c))
                 or (sd_c == "sell" and ("BEARISH" in h4_reg_c or "DOWN" in h4_reg_c))
             )

@@ -422,8 +422,7 @@ class RiskGatekeeperAgent:
 
         contracts = aligned_contracts
 
-        # 6. Instrument-Specific Dynamic Leverage & Liquidation Buffer Calculation
-        # Dynamically compute optimal leverage per trade within [10x, 50x] (respecting product & safety ceilings)
+        # 6. Fixed 25x Leverage (clamped only by product/config max & liquidation safety buffer)
         prod_max_lev = 50
         if self.client and hasattr(self.client, "get_max_leverage"):
             try:
@@ -436,12 +435,8 @@ class RiskGatekeeperAgent:
                 prod_max_lev = 50
         max_lev_ceiling = min(50, config.max_allowed_leverage, self.risk_manager.max_allowed_leverage, prod_max_lev)
         min_lev_floor = 10 if max_lev_ceiling >= 10 else max_lev_ceiling
-        notional_total = contracts * per_contract_notional
-        target_margin = max(usable_capital * 0.55, 1e-6)
         if leverage is None or int(leverage) <= 0:
-            # Dynamic leverage per trade: deploy ~55% capital margin for the 2% risk-capped notional
-            dynamic_lev = int(round(notional_total / target_margin))
-            leverage = max(min_lev_floor, min(dynamic_lev, max_lev_ceiling))
+            leverage = min(25, max_lev_ceiling)
         else:
             leverage = max(min_lev_floor, min(int(leverage), max_lev_ceiling))
         
@@ -498,20 +493,6 @@ class RiskGatekeeperAgent:
                 }
             contracts = capped_contracts
             req_margin = (contracts * per_contract_notional) / leverage
-        elif 0 < usable_capital <= 300.0 and leverage > min_lev_floor and req_margin < (usable_capital * min_margin_pct):
-            # Tune leverage within [25x, 50x] floor/ceiling to deploy higher margin while keeping SL risk at 5%
-            notional_total = contracts * per_contract_notional
-            optimal_lev = max(min_lev_floor, min(leverage, int(round(notional_total / max(target_margin, 1e-6)))))
-            if optimal_lev < leverage and notional_total / optimal_lev <= max_allowed_margin:
-                leverage = optimal_lev
-                req_margin = notional_total / leverage
-                imr = 1.0 / leverage
-                if side == "buy":
-                    est_liq_price = entry * (1.0 - imr) / max(0.001, 1.0 - mmr)
-                    est_liq_distance = max(0.0, entry - est_liq_price)
-                else:
-                    est_liq_price = entry * (1.0 + imr) / max(0.001, 1.0 + mmr)
-                    est_liq_distance = max(0.0, est_liq_price - entry)
 
         if req_margin > max_allowed_margin:
             return {

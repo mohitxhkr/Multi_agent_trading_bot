@@ -150,7 +150,7 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         self.assertEqual(orch._trend_orderflow_rejections["ETHUSD"]["gate"], "INVALID_SETUP_METRICS")
         self.assertEqual(orch._trend_orderflow_rejections["SOLUSD"]["gate"], "INVALID_SETUP_METRICS")
 
-    def test_ed_filter_excludes_scalp_fvg_and_non_crypto_tier1(self):
+    def test_ed_filter_enforces_strict_impulse_fvg_and_non_crypto_tier1(self):
         orch = self._make_orch()
         scan_results = {
             "symbols_data": {
@@ -161,14 +161,22 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         }
         cands = [
             {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+            # IMPULSE_SCALP with vol < 1.50x rejected; vol >= 1.50x and score >= 95 passes
             {"symbol": "ETHUSD", "side": "sell", "score": 95, "strategy_name": "High_Volume_Momentum_Impulse_Scalp_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
-            {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_SMC_Bearish_FVG_Retest", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
+            {"symbol": "ETHUSD", "side": "sell", "score": 95, "strategy_name": "High_Volume_Momentum_Impulse_Scalp_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.6}},
+            # FVG requires score >= 95
+            {"symbol": "BTCUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_SMC_Bearish_FVG_Retest", "candlestick_footprints_profile": {"bias": "NEUTRAL", "delta_pct": -5.0, "vol_ratio": 1.2}},
             {"symbol": "XAUUSD", "side": "sell", "score": 95, "strategy_name": "Institutional_Bearish_Breakdown_Short", "candlestick_footprints_profile": {"bias": "BEARISH", "vol_ratio": 1.2}},
         ]
         filtered = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=False)
-        self.assertEqual([c["symbol"] for c in filtered], ["BTCUSD"])
-        self.assertEqual(filtered[0]["strategy_name"], "Institutional_Bearish_Breakdown_Short")
-        self.assertEqual(orch._trend_orderflow_rejections["ETHUSD"]["gate"], "TREND_ORDERFLOW_VETO")
+        self.assertEqual(
+            [(c["symbol"], c["strategy_name"]) for c in filtered],
+            [
+                ("BTCUSD", "Institutional_Bearish_Breakdown_Short"),
+                ("ETHUSD", "High_Volume_Momentum_Impulse_Scalp_Short"),
+                ("BTCUSD", "Institutional_SMC_Bearish_FVG_Retest"),
+            ],
+        )
         self.assertEqual(orch._trend_orderflow_rejections["XAUUSD"]["gate"], "TREND_ORDERFLOW_VETO")
 
     def test_ed_filter_enforces_4h_macro_alignment(self):
@@ -204,7 +212,7 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         self.assertEqual(trailing_levels(1.65, 1, 100.0, 1.0, volatile=False), (2, 0.60, None))
         self.assertEqual(trailing_levels(1.65, 1, 100.0, 1.0, volatile=True), (2, 0.40, None))
 
-    def test_gate_allows_neutral_footprint_with_strong_delta_and_trend_aligned_sweep_96(self):
+    def test_gate_allows_neutral_footprint_and_sweep_93(self):
         orch = self._make_orch()
         scan_results = {
             "symbols_data": {
@@ -213,10 +221,10 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             }
         }
         cands = [
-            # Strong delta (-30.2%) with NEUTRAL bias + trend-aligned sweep >= 96 passes
-            {"symbol": "ETHUSD", "side": "sell", "score": 97.09, "strategy_name": "Institutional_BSL_Sweep_15m", "candlestick_footprints_profile": {"bias": "NEUTRAL", "delta_pct": -30.2, "vol_ratio": 2.30}},
-            # Sweep with score < 96 still rejected
-            {"symbol": "BTCUSD", "side": "sell", "score": 94.0, "strategy_name": "Institutional_BSL_Sweep_15m", "candlestick_footprints_profile": {"bias": "BEARISH", "delta_pct": -40.0, "vol_ratio": 1.50}},
+            # Strong delta (-30.2%) with NEUTRAL bias + trend-aligned sweep >= 93 passes
+            {"symbol": "ETHUSD", "side": "sell", "score": 93.5, "strategy_name": "Institutional_BSL_Sweep_15m", "candlestick_footprints_profile": {"bias": "NEUTRAL", "delta_pct": -10.0, "vol_ratio": 2.30}},
+            # Sweep with score < 93 still rejected
+            {"symbol": "BTCUSD", "side": "sell", "score": 92.0, "strategy_name": "Institutional_BSL_Sweep_15m", "candlestick_footprints_profile": {"bias": "BEARISH", "delta_pct": -40.0, "vol_ratio": 1.50}},
         ]
         filtered = orch._apply_trend_orderflow_gate(cands, scan_results, allow_scale_in=False)
         self.assertEqual([c["symbol"] for c in filtered], ["ETHUSD"])

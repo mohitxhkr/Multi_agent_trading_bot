@@ -145,17 +145,23 @@ def delayed_limit(symbol,s,close,volume):
     return sign*math.floor((sign*close-retrace*s["atr"])/tick)*tick
 
 
-def manage(d,symbol,s,passive,entry,first):
-    """Score only known bars. None means a filled trade is still pending."""
-    sign=s["sign"]
+def distances(symbol,s,entry):
     tick=TICK[symbol]
-    slip,floor=PROFILES[symbol][3:]
+    floor=PROFILES[symbol][4]
     risk=max(floor*entry,1.25*s["atr"])
     risk=math.ceil(risk/tick)*tick
     range_target=s["kind"]=="range_short" or (
         s["kind"]=="regime_short" and s["sideways"] and symbol=="BTCUSD")
     reward=1.25 if "sweep" in s["kind"] or range_target else 1.6
     target=math.ceil(reward*risk/tick)*tick
+    return risk,target
+
+
+def manage(d,symbol,s,passive,entry,first):
+    """Score only known bars. None means a filled trade is still pending."""
+    sign=s["sign"]
+    slip=PROFILES[symbol][3]
+    risk,target=distances(symbol,s,entry)
     last=first+28
     for j in range(first,min(len(d["t"]),last+1)):
         op=sign*(d["o"][j]-entry)

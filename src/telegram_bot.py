@@ -1347,6 +1347,12 @@ class TelegramConfirmationBot:
 
                 is_admin = self._is_user_authorized(from_user, chat_id=cb_chat_id)
 
+                if cb_data.startswith("sc29:"):
+                    handler = getattr(self, "demo_scalp_callback", None)
+                    answer = handler(cb) if handler and is_admin else "Expired or unauthorized"
+                    self.answer_callback(cb_id, answer)
+                    continue
+
                 if cb_data.startswith("confirm_") or cb_data.startswith("reject_"):
                     if not is_admin:
                         # pyrefly: ignore[unexpected-keyword]

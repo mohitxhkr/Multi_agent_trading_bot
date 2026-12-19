@@ -193,10 +193,11 @@ class DeterministicSafetyController:
         if stop_dist > 0:
             profit_dist = abs(take_profit - entry_price)
             rr_ratio = profit_dist / stop_dist
-            if rr_ratio < (system_config.min_reward_to_risk - 0.05):
+            minimum_rr = self.minimum_rr()
+            if rr_ratio < (minimum_rr - 0.05):
                 failures.append((
                     "CRITERION_7_RR_INSUFFICIENT",
-                    f"R:R ratio ({rr_ratio:.2f}) below minimum {system_config.min_reward_to_risk:.1f}:1"
+                    f"R:R ratio ({rr_ratio:.2f}) below minimum {minimum_rr:.1f}:1"
                 ))
         else:
             failures.append(("CRITERION_7_ZERO_STOP_DISTANCE", "Stop distance is zero"))
@@ -351,4 +352,7 @@ class DeterministicSafetyController:
             "passed": True,
             "token": token
         }
+
+    def minimum_rr(self):
+        return system_config.min_reward_to_risk
 

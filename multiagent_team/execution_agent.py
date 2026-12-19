@@ -27,6 +27,39 @@ class ExecutionAgent:
         self.state_manager = state_manager or StateManager()
         self.telegram = telegram or TelegramNotifier()
 
+    def submit_demo_scalp(self, trade, token, controller, deadline):
+        """One owner-confirmed passive contract. Never re-anchor, retry or fall back."""
+        import hmac
+        client = self.client
+        p = token["payload"]
+        symbol = trade["symbol"]
+        cid = trade["client_order_id"]
+        if (client.environment != "testnet_india"
+                or client.base_url != "https://cdn-ind.testnet.deltaex.org"
+                or trade.get("gate_decision") != "APPROVED"
+                or trade.get("owner_confirmed") is not True
+                or symbol not in ("BTCUSD", "ETHUSD") or trade["side"] != "sell"
+                or trade["contracts"] != 1 or not cid.startswith("sc29")
+                or trade["leverage"] != 10
+                or abs((trade["entry_price"] - trade["take_profit_price"])
+                       - 2*(trade["stop_loss_price"] - trade["entry_price"])) > 1e-7
+                or not 0 < trade["take_profit_price"] < trade["entry_price"] < trade["stop_loss_price"]
+                or not token["valid"]
+                or not hmac.compare_digest(token["signature"], controller._generate_token_signature(p))
+                or any(p[key] != trade[key] for key in ("symbol", "side", "contracts",
+                    "entry_price", "stop_loss_price", "take_profit_price", "client_order_id"))
+                or self.state_manager.is_client_order_id_used(cid)
+                or time.time() >= min(deadline, p["expires_at"])):
+            raise ValueError("Invalid demo authorization")
+        result = client.place_bracket_order(
+            symbol=symbol, size=1, side="sell", order_type="limit_order",
+            limit_price=trade["entry_price"], stop_loss_price=trade["stop_loss_price"],
+            take_profit_price=trade["take_profit_price"], client_order_id=cid, post_only=True)
+        if result.get("success"):
+            self.state_manager.record_order(str(result["result"]["id"]), symbol, "sell",
+                                            "limit_order", trade["entry_price"], 1, cid)
+        return result
+
     def execute_approved_trade(
         self,
         decision: Dict[str, Any],

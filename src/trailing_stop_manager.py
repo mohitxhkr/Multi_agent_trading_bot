@@ -424,6 +424,12 @@ class TrailingStopManager:
                         tp_order = ord
 
             # Retrieve or initialize state
+            # The demo monitor owns fixed 1:2 brackets only while it verifies both
+            # exchange children. Resume normal protection if that heartbeat stops.
+            fixed = getattr(self, "demo_brackets", {}).get(symbol)
+            if (fixed and size == -1 and entry_price == fixed[0]
+                    and time.monotonic() - fixed[1] < 20 and sl_order and tp_order):
+                continue
             pos_state = self.state.get(symbol)
             if not pos_state:
                 # Attempt to retrieve original trade from trade_journal.json

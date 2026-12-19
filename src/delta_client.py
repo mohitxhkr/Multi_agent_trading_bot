@@ -79,6 +79,7 @@ class DeltaExchangeClient:
         payload: Optional[Dict[str, Any]] = None,
         authenticated: bool = True,
         base_url_override: Optional[str] = None,
+        single_attempt: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute signed HTTP request to Delta Exchange API.
@@ -133,7 +134,7 @@ class DeltaExchangeClient:
                     timeout=self.timeout
                 )
 
-                if response.status_code == 429 and attempt == 0:
+                if response.status_code == 429 and attempt == 0 and not single_attempt:
                     time.sleep(1.5)
                     continue
 
@@ -156,7 +157,7 @@ class DeltaExchangeClient:
                 return data
 
             except requests.exceptions.RequestException as e:
-                if attempt == 0:
+                if attempt == 0 and not single_attempt:
                     time.sleep(1.0)
                     continue
                 return {
@@ -549,6 +550,7 @@ class DeltaExchangeClient:
         stop_loss_price: Optional[float] = None,
         take_profit_price: Optional[float] = None,
         client_order_id: Optional[str] = None,
+        post_only: bool = False,
     ) -> Dict[str, Any]:
         """
         Place order with attached protective bracket Stop-Loss and Take-Profit.
@@ -575,14 +577,19 @@ class DeltaExchangeClient:
         if stop_loss_price is not None:
             sl_tick = self.round_to_tick(symbol, stop_loss_price)
             payload["bracket_stop_loss_price"] = str(sl_tick)
-            payload["bracket_stop_loss_limit_price"] = str(sl_tick)
+            if not post_only:
+                payload["bracket_stop_loss_limit_price"] = str(sl_tick)
 
         if take_profit_price is not None:
             tp_tick = self.round_to_tick(symbol, take_profit_price)
             payload["bracket_take_profit_price"] = str(tp_tick)
-            payload["bracket_take_profit_limit_price"] = str(tp_tick)
+            if not post_only:
+                payload["bracket_take_profit_limit_price"] = str(tp_tick)
 
         payload["bracket_stop_trigger_method"] = "mark_price"
+        if post_only:
+            payload["post_only"] = True
+            return self._request("POST", "/v2/orders", payload=payload, authenticated=True, single_attempt=True)
 
         return self._request("POST", "/v2/orders", payload=payload, authenticated=True)
 

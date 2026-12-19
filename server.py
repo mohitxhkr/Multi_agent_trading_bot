@@ -52,6 +52,7 @@ scanner_status = {
     },
 }
 _active_orchestrator = None
+_paper_health = lambda: {"state": "not started"}
 
 _HEALTH_PATHS = frozenset(["/", "/health", "/status", "/ping", "/healthz"])
 
@@ -183,6 +184,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "architecture": "6-Layer 11-Agent System",
                 "status": scanner_status["status"],
                 "cycles_completed": scanner_status["cycle_count"],
+                "paper_scalp": _paper_health(),
                 "last_scan": scanner_status["last_scan_time"],
                 "uptime_started": scanner_status["uptime_started"],
                 "diagnostics_mode": diag_mode,
@@ -266,6 +268,15 @@ def run_scanner_loop():
     # are handled instantaneously even while trading cycles or order proposals are active.
     tg_thread = threading.Thread(target=run_telegram_command_listener, args=(orchestrator,), daemon=True)
     tg_thread.start()
+
+    # Separate demo-only proposals share the existing Telegram listener.
+    global _paper_health
+    try:
+        from paper_scalp.alerts import snapshot, start
+        _paper_health = snapshot
+        start(orchestrator)
+    except Exception as exc:
+        logger.warning("Paper alerts unavailable (%s)", type(exc).__name__)
 
     interval = int(os.getenv("SCAN_INTERVAL_SECONDS", "120"))
     scanner_status["status"] = "ACTIVE_SCANNING"

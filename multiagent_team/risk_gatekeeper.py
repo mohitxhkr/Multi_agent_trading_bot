@@ -135,7 +135,8 @@ class RiskGatekeeperAgent:
         self,
         setup: Dict[str, Any],
         leverage: Optional[int] = None,
-        risk_pct_override: Optional[float] = None
+        risk_pct_override: Optional[float] = None,
+        reserved_entries: Optional[list] = None,
     ) -> Dict[str, Any]:
         """
         Run setup through the mandatory Pre-Trade Discipline Gate.
@@ -242,6 +243,10 @@ class RiskGatekeeperAgent:
         pos_res = self.client.get_positions()
         raw_positions = pos_res.get("result", []) if pos_res.get("success") else []
         active_positions = [p for p in raw_positions if float(p.get("size", 0)) != 0]
+        if reserved_entries is not None:
+            if not pos_res.get("success"):
+                return {"gate_decision": "REJECTED", "reason": "Position snapshot unavailable"}
+            active_positions.extend(reserved_entries)
 
         is_scale_in = bool(setup.get("is_scale_in", False))
 

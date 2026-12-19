@@ -263,6 +263,14 @@ class RiskGatekeeperAgent:
                         "reason": f"Active position already exists for symbol {symbol}."
                     }
 
+        # Check max_allowed_positions from exposure_posture
+        max_allowed = posture.get("max_allowed_positions", float('inf'))
+        if len(active_positions) >= max_allowed:
+            return {
+                "gate_decision": "REJECTED",
+                "reason": f"Position limit reached: {len(active_positions)} active positions, max allowed is {max_allowed}."
+            }
+
         # 3. Check Account Circuit Breaker
         cb_res = self.risk_manager.check_circuit_breaker(
             current_equity=total_usdt,

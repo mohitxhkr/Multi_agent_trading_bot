@@ -23,11 +23,14 @@ def bars(ts=960, n=360):
 
 
 def test_target_first_can_lose_with_managed_exit():
+    # Bar 0 closes at +1.5R so the volatile stage-1 trail (lock -0.15 at r>=1.2)
+    # lifts the stop to 99.85; bar 1's dip hits the trailed stop while the raw
+    # barrier sequence only reaches the target on bar 2 -> managed loss.
     path = bars(900, 3)
-    path.update(o=[100, 101, 100], h=[101, 101, 102], l=[100, 100, 100], c=[101, 100, 102])
+    path.update(o=[100.0, 101.5, 100.5], h=[101.5, 101.8, 102.0],
+                l=[100.0, 99.7, 100.5], c=[101.5, 101.0, 102.0])
     row = setup()
     row["is_high_volatility"] = True
-    path["l"][1] = 99.5
     fixed, net = outcomes(row, path, {}, execution_costs("BTCUSD"), horizon=3)
     assert fixed == "target_first" and net < 0
     assert outcomes(row, path, {}, execution_costs("BTCUSD")) == ("incomplete", None)

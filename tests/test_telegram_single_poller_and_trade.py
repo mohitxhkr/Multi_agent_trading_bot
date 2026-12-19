@@ -87,9 +87,13 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
 
         t = threading.Thread(target=run_confirm)
         t.start()
-        time.sleep(0.1)
 
-        # Active confirmation registered
+        # Active confirmation registered — wait (bounded) for the confirm thread to
+        # reach registration; it happens after chart generation + message sends, so a
+        # fixed sleep races on slow machines.
+        deadline = time.time() + 5.0
+        while time.time() < deadline and "test_trade_123" not in self.bot._active_trade_confirmations:
+            time.sleep(0.02)
         self.assertIn("test_trade_123", self.bot._active_trade_confirmations)
 
         # Simulate incoming callback query via process_incoming_commands
@@ -183,6 +187,9 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
             {"o": o_arr, "h": h_arr, "l": l_arr, "c": c_arr, "v": v_arr})
 
         orch = MultiAgentTradingOrchestrator(client=mock_client, interactive=False)
+        # Isolate from persisted trailing state: a stale `pending_exit` for BTCUSD
+        # in state/trailing_stop_state.json must not veto on-demand proposals.
+        orch.trailing_stop_manager.state = {}
         orch.telegram_bot.bot_token = "test:offline"
         orch.telegram_bot.chat_id = "123"
         # Mock request_trade_confirmation so it does not block

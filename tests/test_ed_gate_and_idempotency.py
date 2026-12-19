@@ -289,6 +289,14 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
     def test_level_breakout_alert_handles_chart_failure_without_unbound_candles(self):
         from unittest.mock import patch, mock_open
 
+        # Pre-import the chart module (and transitively matplotlib) BEFORE the
+        # patch window below. matplotlib's first import must read its matplotlibrc
+        # through open(); if that first import happens inside the
+        # patch("builtins.open", mock_open()) context it fails and leaves orphaned
+        # matplotlib submodules in sys.modules, which then breaks every later
+        # matplotlib import in the suite (order-dependent failures elsewhere).
+        import src.candlestick_chart  # noqa: F401
+
         orch = self._make_orch()
         orch.telegram = MagicMock(enabled=True)
         orch.telegram.broadcast_message.return_value = 1

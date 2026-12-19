@@ -86,16 +86,32 @@ def test_market_scans_continue_but_approval_cannot_cross_missing_account(tmp_pat
     orch = MagicMock()
     orch.system_monitor = SystemMonitor(str(tmp_path / "metrics.json"))
     orch.emergency_controller.is_halted.return_value = (False, "")
+    orch.symbols = ["BTCUSD"]
     orch.client.get_positions.return_value = OUTAGE
-    orch.portfolio_monitor.monitor_positions.return_value = {"exchange_sync_status": "UNKNOWN"}
+    orch.client.get_wallet_balances.return_value = {"success": True, "result": [{"asset_symbol": "USDT", "balance": 1000.0, "available_balance": 1000.0}]}
+    orch.client.get_open_orders.return_value = {"success": True, "result": []}
+    orch.client.get_ticker.return_value = {"success": True, "result": {"mark_price": 70000.0, "bid": 69999.0, "ask": 70001.0}}
+    orch.portfolio_monitor.monitor_positions.return_value = {"exchange_sync_status": "UNKNOWN", "active_count": 0, "total_unrealized_pnl_usd": 0.0}
     orch.portfolio_monitor.cancel_stale_orders.return_value = []
+    orch.portfolio_monitor.check_portfolio_health.return_value = {"status": "HEALTHY"}
     orch.trailing_stop_manager.check_and_update_trailing_stops.return_value = []
-    orch.regime_analyst.scan_universe.return_value = {"symbols_data": {"BTCUSD": {"quote_valid": True}}}
+    orch.regime_analyst.scan_universe.return_value = {
+        "symbols_data": {"BTCUSD": {"quote_valid": True, "mark_price": 70000.0}},
+        "overall_market_regime": "STRONG_BULLISH",
+        "btc_adx": 25.0,
+        "btc_volatility_state": "NORMAL"
+    }
     orch.news_sentiment.generate_sentiment_report.return_value = None
-    orch.exposure_coach.evaluate_market_posture.return_value = {}
+    orch.exposure_coach.evaluate_market_posture.return_value = {"posture": "MODERATE_SELECTIVE", "health_score": 65, "breadth_pct": 70.0, "cash_priority": False, "direction_bias": "LONGS_ONLY"}
     orch.strategy_agent.find_best_candidates.return_value = [
         dict(symbol="BTCUSD", side="buy", strategy_name="test", score=90, planned_rr_ratio=2.2)]
+    orch._apply_trend_orderflow_gate = MagicMock(side_effect=lambda c, s, **kw: c)
     orch._screen_history.return_value = dict(passed=True, win_rate_pct=60, expected_value_r=0.3, profit_factor=2)
+    orch._evaluate_risk = MagicMock()
+    orch._execute_proposal_flow = MagicMock()
+    orch.check_and_dispatch_level_breakout_alerts = MagicMock()
+    orch._trend_orderflow_rejections = {}
+    orch.state_manager.save_market_posture = MagicMock()
     result = MultiAgentTradingOrchestrator._run_cycle(orch, ["BTCUSD"])
     assert result["code"] == "POSITIONS_UNAVAILABLE"
     orch._screen_history.assert_called_once()

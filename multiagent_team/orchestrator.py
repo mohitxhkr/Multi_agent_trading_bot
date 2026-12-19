@@ -774,7 +774,7 @@ class MultiAgentTradingOrchestrator:
                         elif hasattr(self.telegram, "send_photo"):
                             sent = self.telegram.send_photo(chart_path, caption=msg)
                 except Exception as ce:
-                    logger.debug(f"Could not attach candlestick chart to pre-trade radar alert: {ce}")
+                    logger.warning(f"Could not attach candlestick chart to pre-trade radar alert: {ce}")
 
                 if not sent:
                     if hasattr(self.telegram, "broadcast_message"):
@@ -2253,7 +2253,7 @@ class MultiAgentTradingOrchestrator:
                 chart_path = generate_candlestick_chart(candles_15m, decision["symbol"], key_levels=chart_kl, timeframe_label="15m")
                 decision["chart_path"] = chart_path
         except Exception as chart_err:
-            logger.debug(f"Could not generate candlestick chart for proposal: {chart_err}")
+            logger.warning(f"Could not generate candlestick chart for proposal: {chart_err}")
 
         if self.telegram_bot.is_configured:
             execute_now = self.telegram_bot.request_trade_confirmation(

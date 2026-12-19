@@ -181,6 +181,16 @@ class RiskGatekeeperAgent:
 
         is_scale_in = bool(setup.get("is_scale_in", False))
 
+        # SC29 has its own cost-adjusted replay. Never apply its evidence policy
+        # to the regular 15m strategies or use it to override their vetoes.
+        if "scalp_history" in setup:
+            history = setup["scalp_history"]
+            if (self.client.environment != "testnet_india"
+                    or self.client.base_url != "https://cdn-ind.testnet.deltaex.org"
+                    or not isinstance(history,dict) or history.get("passed") is not True
+                    or history.get("status") not in ("INSUFFICIENT_DATA","CAUTION","POSITIVE_SAMPLE")):
+                return {"gate_decision":"REJECTED","reason":"Invalid or negative demo replay"}
+
         # 1.4. Time Machine Win-Rate & Expectancy Gate (Never pass low win-rate trades, including scale-ins)
         tm_meta = setup.get("time_machine")
         if isinstance(tm_meta, dict) and tm_meta:

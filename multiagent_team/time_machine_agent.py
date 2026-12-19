@@ -599,6 +599,11 @@ class TimeMachineAgent:
 
         return False
 
+    def simulate_demo_scalp(self, symbol, end, sideways):
+        """Separate execution horizon for the 1:2 India demo experiment."""
+        from paper_scalp.history import evidence
+        return dict(evidence(symbol, end, sideways))
+
     def simulate_setup(
         self,
         setup: Dict[str, Any],

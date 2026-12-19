@@ -43,7 +43,26 @@ def case(monkeypatch,tmp_path):
         execution_agent=ExecutionAgent(c,state,Mock()),telegram_bot=Mock(max_price_drift_pct=1),
         demo_safety=d.DemoSafety(rm,state),emergency_controller=Mock())
     o.emergency_controller.is_halted.return_value = (False,None)
+    o.portfolio_monitor=Mock()
+    o.portfolio_monitor.monitor_positions.return_value=dict(overall_status="HEALTHY",active_count=0,
+        exchange_sync_status="SYNCHRONIZED",stale_data_status={"is_stale":False},
+        protective_order_status={"all_protected":True})
+    o.regime_analyst=Mock()
+    o.regime_analyst.scan_universe.return_value={"symbols_data":{
+        s:dict(symbol=s,status="CONFIRMED",_raw_candles_15m={},_raw_candles_1h={})
+        for s in ("BTCUSD","ETHUSD")}}
+    o._collect_news_sentiment_safe=Mock()
+    o.exposure_coach=Mock()
+    o.exposure_coach.evaluate_market_posture.return_value=dict(cash_priority=False,direction_bias="BOTH",
+        posture="MODERATE_SELECTIVE",risk_multiplier=1,max_allowed_positions=2)
+    o._check_exposure_posture_gate=Mock(return_value=None)
+    o._is_counter_trend_direction=Mock(return_value=False)
+    o.strategy_agent=Mock()
+    o.strategy_agent.evaluate_demo_scalp.return_value=None
+    o.time_machine=Mock()
+    o.time_machine.simulate_demo_scalp.return_value=dict(passed=True,status="POSITIVE_SAMPLE",sample_size=25,win_rate_pct=44.,expected_value_r=.15)
     t = d.plan(o,"BTCUSD",dict(kind="regime_short",signal=end,sideways=True,atr=100),47010)
+    a.qualify(o,t)
     return o,t
 
 
@@ -204,12 +223,12 @@ def parent(case,monkeypatch):
     c.get_fills=Mock(return_value=ok([dict(id=10,side="sell",size=1,order_id=22,
         price=47100,created_at=stamp)]))
     cid=f"sc29BTCUSD{end-500}"
-    row=dict(id=22,side="sell",size=1,product_id=84,bracket_stop_loss_price=47225,
-             bracket_take_profit_price=46850,client_order_id=cid)
+    row=dict(id=22,side="sell",size=1,product_id=84,bracket_stop_loss_price=47300,
+             bracket_take_profit_price=46700,client_order_id=cid)
     c.get_order_history=Mock(return_value=ok([row]))
     children=[dict(id=i,product_id=84,side="buy",reduce_only=True,stop_order_type=k,
                    stop_price=v,size=1)
-              for i,(k,v) in enumerate((("stop_loss_order",47225),("take_profit_order",46850)),1)]
+              for i,(k,v) in enumerate((("stop_loss_order",47300),("take_profit_order",46700)),1)]
     monkeypatch.setattr(d,"orders",lambda c:children)
     def edit(**kwargs):
         children[0]["stop_price"]=kwargs["stop_price"]
@@ -222,8 +241,8 @@ def parent(case,monkeypatch):
 def test_add_and_recover(parent):
     o,t,children,pos=parent
     c=o.client
-    assert t["entry_price"]==47000 and t["stop_loss_price"]==47075
-    assert t["take_profit_price"]==46850
+    assert t["entry_price"]==47000 and t["stop_loss_price"]==47150
+    assert t["take_profit_price"]==46700
     d.validate(o,t)
     c.edit_order.assert_not_called()
     d.submit(o,t,time.time()+60)
@@ -267,3 +286,117 @@ def test_add_blocks(parent,bad):
     with pytest.raises(d.Blocked):
         d.submit(o,t,time.time()+60)
     assert not any(x.args[0]=="POST" for x in c._request.call_args_list)
+
+
+@pytest.mark.parametrize("gate",["portfolio","news","regime","cash","direction","strategy","historical",
+                                 "data","risk_multiplier","budget"])
+def test_veto_after_confirm_cannot_mutate(case,gate):
+    o,t=case
+    if gate=="portfolio":
+        o.portfolio_monitor.monitor_positions.return_value["overall_status"]="UNKNOWN"
+    if gate=="news":
+        o.regime_analyst.scan_universe.return_value["symbols_data"]["BTCUSD"]["news_blocked"]=True
+    if gate=="regime":
+        o.regime_analyst.scan_universe.return_value["symbols_data"]["BTCUSD"]["status"]="INVALID"
+    if gate=="cash":
+        o.exposure_coach.evaluate_market_posture.return_value["cash_priority"]=True
+    if gate=="direction":
+        o._check_exposure_posture_gate.return_value=("DIRECTION_BIAS_VETO","longs only")
+    if gate=="strategy":
+        o.strategy_agent.evaluate_demo_scalp.return_value="BEAR_TRAP_VETO"
+    if gate=="historical":
+        o.time_machine.simulate_demo_scalp.return_value=dict(passed=False)
+    if gate=="data":
+        o.time_machine.simulate_demo_scalp.side_effect=ValueError("missing")
+    if gate=="risk_multiplier":
+        o.exposure_coach.evaluate_market_posture.return_value["risk_multiplier"]=0
+    if gate=="budget":
+        o.exposure_coach.evaluate_market_posture.return_value["max_allowed_positions"]=0
+    with pytest.raises(d.Blocked):
+        d.submit(o,t,time.time()+60)
+    o.client.set_leverage.assert_not_called()
+    assert not any(x.args[0]=="POST" for x in o.client._request.call_args_list)
+
+
+def test_add_veto_before_edit(parent):
+    o,t,_,_=parent
+    o.time_machine.simulate_demo_scalp.return_value={"passed":False}
+    with pytest.raises(d.Blocked):
+        d.submit(o,t,time.time()+60)
+    o.client.edit_order.assert_not_called()
+
+
+def test_history_policy():
+    from .history import assess
+    def results(values):
+        return assess([dict(normal_r=v-.1,net_r=v) for v in values])
+    assert results([])["status"]=="INSUFFICIENT_DATA"
+    assert results([-1]*4)["passed"]
+    assert not results([-1]*5)["passed"]
+    assert results([2,-1,-1,2,-1]*3)["passed"]
+    assert not results([-.8,-.8,.05]*5)["passed"]
+    with pytest.raises(ValueError):
+        results([float("nan")])
+
+
+def test_strategy_vetoes(case,monkeypatch):
+    from multiagent_team.strategy_agent import StrategyAgent
+    _,t=case
+    agent=StrategyAgent(adaptive_learner=Mock())
+    agent.adaptive_learner.get_pattern_adjustment.return_value={"can_trade":True}
+    monkeypatch.setattr("paper_scalp.worker.signal",lambda *args:dict(kind="regime_short",sign=-1,sideways=True))
+    assert agent.evaluate_demo_scalp({},t) is None
+    assert agent.evaluate_demo_scalp({"liquidity":{"bear_trap_detected":True}},t)=="BEAR_TRAP_VETO"
+    agent.adaptive_learner.get_pattern_adjustment.return_value={"can_trade":False}
+    assert agent.evaluate_demo_scalp({},t)=="ADAPTIVE_LEARNING_VETO"
+
+
+def test_closed_history_window(monkeypatch):
+    from . import history
+    from multiagent_team.time_machine_agent import TimeMachineAgent
+    end=1800000000
+    calls=[]
+    def closed(symbol,start,until):
+        calls.append((start,until))
+        times=list(range(start,until,60))
+        return dict(t=times,**{key:[v]*len(times) for key,v in
+                                dict(o=100,c=100,h=101,l=99,v=100).items()})
+    monkeypatch.setattr(history,"candles",closed)
+    history.evidence.cache_clear()
+    agent=TimeMachineAgent()
+    for _ in range(2):
+        assert agent.simulate_demo_scalp("BTCUSD",end,False)["sample_size"]==0
+    assert len(calls)==3 and calls[0][0]==end-6000*60 and calls[-1][1]==end
+    history.evidence.cache_clear()
+
+
+def test_real_detector_replay_stop_priority():
+    from .history import replay
+    d={k:[] for k in "tohlcv"}
+    for i in range(230):
+        price=50000-i*2
+        o,h,l,c,v=price,price+12,price-12,price-1,100
+        if 180<=i<185:
+            o,h,l,c,v=49640,49650,49400,49410,300
+        if i in (185,186):
+            o,h,l,c=49410,49412,49400,49410
+        if i==187:
+            o,h,l,c=49410,50000,48000,49410
+        for key,val in zip("tohlcv",(1800000000+i*60,o,h,l,c,v)):
+            d[key].append(val)
+    rows=replay("BTCUSD",d)
+    assert rows and rows[0]["reason"]=="stop"
+    assert rows[0]["normal_r"]<rows[0]["net_r"]<=-1
+
+
+def test_candidate_blocked_before_card(case,monkeypatch):
+    o,t=case
+    end=t["signal_end"]
+    monkeypatch.setattr(a,"signal",lambda *args:dict(kind="regime_short",signal=end,sign=-1,
+                         anchor=47000,atr=100,sideways=True))
+    monkeypatch.setattr(a,"candles",lambda *args:dict(c=[47000],v=[45]))
+    o.time_machine.simulate_demo_scalp.return_value=dict(passed=False,status="NEGATIVE_EDGE")
+    with pytest.raises(d.Blocked,match="TIME_MACHINE_VETO"):
+        a.candidate(o,"BTCUSD",end)
+    o.client.set_leverage.assert_not_called()
+    o.telegram_bot.send_message.assert_not_called()

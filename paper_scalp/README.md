@@ -12,6 +12,14 @@ Only the private owner can confirm a specific card before minute four after sign
 
 One new same-direction signal can prompt a separate Confirm add card on a profitable, protected SC29 demo short. Only this add has a separate cooldown. A new entry retains the usual cooldown. The bot verifies the original fill, both bracket legs and the combined risk. It tightens the stop before submitting one IOC sell limit with an ad29 ID. The add may pay a taker fee. The new stop remains even if the add fails. The add aims at 2R before costs at its limit price, with the original target and exit deadline. Combined risk and reward depend on actual fills. It checks coverage of both contracts and requests a reduce-only exit if protection is incomplete. The check, amendment and order are separate exchange calls and cannot be atomic.
 
+### Agent checks
+
+SC29-v2 runs the portfolio monitor, BTC/ETH regime scan, news and exposure checks, the Strategy Agent's five-minute detector and adaptive blacklist, Time Machine, Risk Gatekeeper and the demo safety controller before proposing and again after approval. The monitor can close an unsafe trade without waiting for a new signal. A missing sentiment report is logged. Explicit news, liquidity, exchange, cash, direction and risk vetoes remain binding.
+
+The demo Time Machine uses 6,000 closed minutes ending at the signal, equivalent to 400 fifteen-minute candles. The latest history is cached by asset, close and range/trend regime. It reconstructs the delayed passive signal and requires a trade-through after a minute for approval. Stops take priority and targets cannot fill in the entry minute. It includes estimated friction, a time exit and a 30-minute cooldown. This is a base-entry simulation. It cannot reconstruct queue position, owner response, historical news, demo prices or additional fills.
+
+The card reports standard-fee results. For demo screening, five recent consecutive losses even with a waived closing fee block a setup. Otherwise, with at least 12 same-regime fills, the mean R plus twice the sample standard error must be below zero even with the waiver for a historical veto. This heuristic does not establish profitability. Smaller samples carry a warning. Unusable market data and analysis failures stop proposals. The normal bot retains its existing 15-minute model and thresholds.
+
 ## Standalone simulator
 
 This standalone Python 3.12 program reads public Delta India market data and simulates the combined delayed short strategy. It needs no API keys, account credentials, Telegram token or third-party runtime packages. No trading, bot or deployment code from the parent project is imported.

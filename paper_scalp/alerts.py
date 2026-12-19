@@ -1,6 +1,7 @@
 """Bounded BTC/ETH demo proposals. Only the configured private Telegram owner can accept."""
 from datetime import datetime
 import logging
+import html
 import os
 import secrets
 import threading
@@ -8,6 +9,7 @@ import time
 
 from .worker import IST, TICK, candles, delayed_limit, signal, utc
 from .demo import Blocked, DemoSafety, add_plan, demo, plan, reconcile, require, submit, validate
+from .workflow import qualify
 
 LOG = logging.getLogger("demo-scalps")
 END = int(datetime(2027,1,19,4,0,tzinfo=IST).timestamp())
@@ -79,6 +81,11 @@ class Gate:
                     f"Original exit {clock(parent['deadline'])}. Close if protection fails.\n"
                     f"Approve before {clock(min(expires,parent['deadline']-60))}.")
             expires = min(expires,parent["deadline"]-60)
+        tm = trade["scalp_history"]
+        text += (f"\n{html.escape(trade['posture'])} · Time Machine · {tm['status']}\n"
+                 f"29m base replay · {tm['sample_size']} samples · standard fees")
+        if tm["sample_size"]:
+            text += f" · {tm['win_rate_pct']:.1f}% wins · {tm['expected_value_r']:+.2f}R EV"
         buttons = [[{"text":"Confirm add" if trade.get("parent") else "Confirm demo order","callback_data":"sc29:yes:"+key},
                     {"text":"Reject","callback_data":"sc29:no:"+key}]]
         mid = self.send(text, {"inline_keyboard":buttons})
@@ -106,6 +113,7 @@ def candidate(o, symbol, end):
     if price is None:
         return None
     trade = add_plan(o.client,plan(o,symbol,setup,price),end)
+    qualify(o,trade)
     validate(o,trade)
     return trade
 
@@ -158,7 +166,7 @@ def monitor(o, gate, wake, symbol):
 def run(o, gate, wake):
     today = datetime.now(IST).date()
     proposals = errors = checked = 0
-    update(state="active")
+    update(state="active",workflow="SC29-v2")
     while time.time()<END:
         end = (int(time.time())//300+1)*300
         time.sleep(max(0,min(END,end+63)-time.time()))
@@ -185,6 +193,7 @@ def run(o, gate, wake):
                     proposals += 1
             except Blocked as exc:
                 status = str(exc)
+                LOG.info("SC29 %s skipped: %s",symbol,status)
             except Exception as exc:
                 errors += 1
                 status = "data error"

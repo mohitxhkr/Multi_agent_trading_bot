@@ -96,6 +96,7 @@ def plan(o, symbol, setup, price):
             and (price-target)/(stop-price) >= rr-1e-8, "invalid ticks")
     price = c.round_to_tick(symbol,price)
     return dict(symbol=symbol, side="sell", contracts=1, leverage=10,
+                signal_end=setup["signal"],sideways=setup["sideways"],
                 entry_price=price, stop_loss_price=stop, take_profit_price=target,
                 contract_value=float(product["contract_value"]), atr_14=setup["atr"],
                 strategy_name="SC29 range" if setup["sideways"] else "SC29 trend",
@@ -110,13 +111,18 @@ def validate(o, trade, confirmed=False):
     require(not o.emergency_controller.is_halted()[0], "paused")
     parent = trade.get("parent")
     active, pending = portfolio(o,symbol,parent)
+    require(trade.get("scalp_history",{}).get("passed") is True
+            and 0<=time.time()-trade.get("checked_at",0)<60, "agent approval missing or stale")
+    require(len(active)+len(pending)+int(not parent)<=trade["allowed_positions"],"posture limit")
     wallet = result(c.get_wallet_balances())
     equity = max((float(b["balance"]) for b in wallet if b["asset_symbol"] in ("USD","USDT")), default=0)
     risk = (trade["stop_loss_price"] - entry + .002 * entry) * trade["contract_value"]
     if parent:
         risk += (max(0,trade["stop_loss_price"]-parent["price"]) + .002*parent["price"])*trade["contract_value"]
-    require(math.isfinite(equity) and 0 < risk <= min(o.risk_manager.max_dollar_risk_per_trade,
-            equity*o.risk_manager.max_risk_per_trade_pct), "risk budget")
+    multiplier = trade["risk_multiplier"]
+    require(math.isfinite(multiplier) and math.isfinite(equity) and 0 < risk <= min(1,multiplier)*
+            min(o.risk_manager.max_dollar_risk_per_trade, equity*o.risk_manager.max_risk_per_trade_pct),
+            "risk budget")
     require(risk+sum(p["dollar_risk"] for p in active+pending if p["symbol"]!=symbol)
             <= o.risk_gatekeeper.max_portfolio_open_risk_usd, "portfolio risk")
     quote, _ = market(symbol)
@@ -134,6 +140,8 @@ def validate(o, trade, confirmed=False):
             "price drift or marketable")
     stamp = min(quote["asof"],book["last_updated_at"])/1e6
     spread = max(ask-bid,quote["ask"]-quote["bid"])*100/entry
+    from multiagent_team.strategy_agent import get_asset_config
+    require(spread<=get_asset_config(symbol)["max_spread_pct"], "SPREAD_VETO")
     flow = {"order_book_imbalance":{"obi_ratio":(buys-sells)/(buys+sells)}}
     gate = o.risk_gatekeeper
     if parent:
@@ -145,7 +153,11 @@ def validate(o, trade, confirmed=False):
     decision = gate.evaluate_candidate(
         dict(trade, spread_pct=spread, order_flow_profile=flow), leverage=trade["leverage"],
         reserved_entries=pending)
-    require(decision.get("gate_decision") == "APPROVED" and decision["contracts"] >= 1
+    if decision.get("gate_decision") != "APPROVED":
+        import logging
+        logging.getLogger("demo-workflow").info("SC29 %s risk veto: %s",symbol,decision.get("reason"))
+        raise Blocked("risk gate")
+    require(decision["contracts"] >= 1
             and decision["leverage"] == trade["leverage"], "risk gate")
     require(portfolio(o,symbol,parent)==(active,pending) and abs(time.time()-stamp)<10, "stale or changed")
     if parent:
@@ -160,13 +172,16 @@ def validate(o, trade, confirmed=False):
 
 
 def submit(o, trade, deadline):
+    from .workflow import qualify
     c = o.client
     demo(c)
     require(time.time()<deadline and not o.emergency_controller.is_halted()[0], "expired or paused")
+    qualify(o,trade)
+    validate(o,trade)
+    require(time.time()<deadline and not o.emergency_controller.is_halted()[0],"expired or paused")
     parent = trade.get("parent")
     portfolio(o,trade["symbol"],parent)
     if parent:
-        validate(o,trade)
         require(time.time()<deadline and not o.emergency_controller.is_halted()[0],"expired or paused")
         require(c.edit_order(order_id=parent["sl_id"],symbol=trade["symbol"],
                              stop_price=trade["stop_loss_price"]).get("success"), "stop edit failed")

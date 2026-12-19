@@ -157,11 +157,13 @@ def distances(symbol,s,entry):
     return risk,target
 
 
-def manage(d,symbol,s,passive,entry,first):
+def manage(d,symbol,s,passive,entry,first,*,demo_rr=False):
     """Score only known bars. None means a filled trade is still pending."""
     sign=s["sign"]
     slip=PROFILES[symbol][3]
     risk,target=distances(symbol,s,entry)
+    if demo_rr:
+        target=2*risk
     last=first+28
     for j in range(first,min(len(d["t"]),last+1)):
         op=sign*(d["o"][j]-entry)

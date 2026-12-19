@@ -8,6 +8,10 @@ The service uses the short signal and delayed limit from worker.py with a fixed 
 
 Only the private owner can confirm a specific card before minute four after signal close. Rejection, timeout or restart invalidates it. After approval the bot sets 10x demo leverage, rechecks risk and liquidity and submits one post-only bracket. It requests cancellation at minute five and a reduce-only exit at the end of the 29th fill minute or if it cannot verify protection for an identified fill. Exchange state and the sc29 client order ID support recovery. Network outages, Render sleep, exchange delays and restarts can delay these actions. Check Delta if the bot reports uncertainty. Counts reset on restart. For the review export demo orders, fills and transactions including fees and funding. A proposal is not a fill.
 
+### Optional add
+
+One new same-direction signal can prompt a separate Confirm add card on a profitable, protected SC29 demo short. Only this add has a separate cooldown. A new entry retains the usual cooldown. The bot verifies the original fill, both bracket legs and the combined risk. It tightens the stop before submitting one IOC sell limit with an ad29 ID. The add may pay a taker fee. The new stop remains even if the add fails. The add aims at 2R before costs at its limit price, with the original target and exit deadline. Combined risk and reward depend on actual fills. It checks coverage of both contracts and requests a reduce-only exit if protection is incomplete. The check, amendment and order are separate exchange calls and cannot be atomic.
+
 ## Standalone simulator
 
 This standalone Python 3.12 program reads public Delta India market data and simulates the combined delayed short strategy. It needs no API keys, account credentials, Telegram token or third-party runtime packages. No trading, bot or deployment code from the parent project is imported.

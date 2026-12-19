@@ -47,7 +47,7 @@ def positions(c):
     return [p for p in rows if float(p["size"]) != 0]
 
 
-def portfolio(o, symbol):
+def portfolio(o, symbol, parent=None):
     """Reserve pending entries as exposure. Protective exits add no exposure."""
     c = o.client
     active = []
@@ -60,7 +60,8 @@ def portfolio(o, symbol):
                      in ("stop_loss_order","take_profit_order"))):
                 continue
             name = row.get("product_symbol") or row.get("symbol") or (row.get("product") or {}).get("symbol")
-            require(name and name != symbol, "same symbol or unknown exposure")
+            require(name and (name != symbol or (parent and dest is active)),
+                    "same symbol or unknown exposure")
             size = float(row["size"])
             if dest is pending:
                 require(row["side"] in ("buy","sell"), "unknown pending side")
@@ -69,6 +70,11 @@ def portfolio(o, symbol):
             risk = max(float(row.get("dollar_risk") or 0), o.risk_manager.max_dollar_risk_per_trade)
             dest.append(dict(symbol=name, size=size, side="buy" if size>0 else "sell",
                              dollar_risk=risk))
+            if name == symbol:
+                require(size == -1 and float(row["entry_price"]) == parent["price"], "parent changed")
+                dest[-1].update(entry_price=parent["price"])
+    if parent:
+        require(any(p["symbol"]==symbol for p in active), "parent closed")
     require(len(active)+len(pending)<min(2,o.risk_manager.max_concurrent_positions),
             "portfolio full")
     return active, pending
@@ -102,13 +108,16 @@ def validate(o, trade, confirmed=False):
     demo(c)
     symbol, entry = trade["symbol"], trade["entry_price"]
     require(not o.emergency_controller.is_halted()[0], "paused")
-    active, pending = portfolio(o,symbol)
+    parent = trade.get("parent")
+    active, pending = portfolio(o,symbol,parent)
     wallet = result(c.get_wallet_balances())
     equity = max((float(b["balance"]) for b in wallet if b["asset_symbol"] in ("USD","USDT")), default=0)
     risk = (trade["stop_loss_price"] - entry + .002 * entry) * trade["contract_value"]
+    if parent:
+        risk += (max(0,trade["stop_loss_price"]-parent["price"]) + .002*parent["price"])*trade["contract_value"]
     require(math.isfinite(equity) and 0 < risk <= min(o.risk_manager.max_dollar_risk_per_trade,
             equity*o.risk_manager.max_risk_per_trade_pct), "risk budget")
-    require(risk+sum(p["dollar_risk"] for p in active+pending)
+    require(risk+sum(p["dollar_risk"] for p in active+pending if p["symbol"]!=symbol)
             <= o.risk_gatekeeper.max_portfolio_open_risk_usd, "portfolio risk")
     quote, _ = market(symbol)
     book = result(c._request("GET", "/v2/l2orderbook/"+symbol, params={"depth":10},
@@ -117,18 +126,32 @@ def validate(o, trade, confirmed=False):
     buys, sells = (sum(float(x["size"]) for x in book[k]) for k in ("buy","sell"))
     mark = float(result(c.get_ticker(symbol, use_execution_venue=True))["mark_price"])
     drift = min(.15, o.telegram_bot.max_price_drift_pct)
-    require(0 < bid < ask and max(bid,quote["bid"]) < entry and min(buys,sells)>0
+    if parent:
+        require(max(mark,ask,quote["ask"]) < min(parent["price"],trade["stop_loss_price"])
+                and bid>=entry and time.time()<parent["deadline"]-60, "add stale")
+    require(0 < bid < ask and (parent or max(bid,quote["bid"]) < entry) and min(buys,sells)>0
             and all(abs(x-entry)*100/entry <= drift for x in (bid,ask,mark,quote["bid"],quote["ask"])),
             "price drift or marketable")
     stamp = min(quote["asof"],book["last_updated_at"])/1e6
     spread = max(ask-bid,quote["ask"]-quote["bid"])*100/entry
     flow = {"order_book_imbalance":{"obi_ratio":(buys-sells)/(buys+sells)}}
-    decision = o.risk_gatekeeper.evaluate_candidate(
+    gate = o.risk_gatekeeper
+    if parent:
+        # Only this separately approved, one-time add has its own cooldown namespace.
+        # Keep shared portfolio limits, circuit breaker and fresh-entry cooldown intact.
+        from copy import copy
+        gate = copy(gate)
+        gate.last_trade_time = {}
+    decision = gate.evaluate_candidate(
         dict(trade, spread_pct=spread, order_flow_profile=flow), leverage=trade["leverage"],
         reserved_entries=pending)
     require(decision.get("gate_decision") == "APPROVED" and decision["contracts"] >= 1
             and decision["leverage"] == trade["leverage"], "risk gate")
-    require(portfolio(o,symbol)==(active,pending) and abs(time.time()-stamp)<10, "stale or changed")
+    require(portfolio(o,symbol,parent)==(active,pending) and abs(time.time()-stamp)<10, "stale or changed")
+    if parent:
+        next(p for p in active if p["symbol"]==symbol)["mark_price"] = mark
+        verify_parent(c,trade,confirmed)
+        require(abs(time.time()-stamp)<10, "stale add")
     safety = o.demo_safety.validate_and_issue_token(
         dict(trade), equity, active+pending, market_data=dict(spread_pct=spread,data_timestamp=stamp),
         telegram_approval={"approved":True} if confirmed else None)
@@ -140,9 +163,16 @@ def submit(o, trade, deadline):
     c = o.client
     demo(c)
     require(time.time()<deadline and not o.emergency_controller.is_halted()[0], "expired or paused")
-    portfolio(o,trade["symbol"])
-    lev = result(c.set_leverage(trade["symbol"],trade["leverage"]))
-    require(float(lev["leverage"]) == trade["leverage"], "leverage not verified")
+    parent = trade.get("parent")
+    portfolio(o,trade["symbol"],parent)
+    if parent:
+        validate(o,trade)
+        require(time.time()<deadline and not o.emergency_controller.is_halted()[0],"expired or paused")
+        require(c.edit_order(order_id=parent["sl_id"],symbol=trade["symbol"],
+                             stop_price=trade["stop_loss_price"]).get("success"), "stop edit failed")
+    else:
+        lev = result(c.set_leverage(trade["symbol"],trade["leverage"]))
+        require(float(lev["leverage"]) == trade["leverage"], "leverage not verified")
     token = validate(o, trade, confirmed=True)
     require(not o.emergency_controller.is_halted()[0], "paused")
     order = o.execution_agent.submit_demo_scalp(
@@ -151,6 +181,100 @@ def submit(o, trade, deadline):
     require(order.get("success") and order.get("result",{}).get("id"),
             "submission unverified, check Delta demo")
     o.risk_gatekeeper.register_execution(trade["symbol"])
+    if parent:
+        return "add submitted, verifying combined protection"
+    return "submitted, awaiting exchange verification"
+
+
+def owned_position(c, pos, symbol, active):
+    """Prove ownership using entry fills and exchange client IDs, including on restart."""
+    qty = -float(pos["size"])
+    if qty not in (1,2):
+        return None
+    fills = sorted(result(c.get_fills(symbol)),key=lambda x:(x["created_at"],int(x["id"])),reverse=True)
+    require(fills, "fills unavailable")
+    history = result(c.get_order_history(symbol, page_size=50))
+    pid = c.get_product_id(symbol)
+    def match(fill):
+        row = next((r for r in history if str(r["id"])==str(fill["order_id"])),None)
+        require(row, "entry history unavailable")
+        return row
+
+    last = fills[0]
+    if last["side"]!="sell" or float(last["size"])!=1:
+        return None
+    latest = match(last)
+    tag = latest.get("client_order_id") or ""
+    if not re.fullmatch("(sc29|ad29)"+symbol+r"[0-9]{10}", tag):
+        return None
+    add = tag.startswith("ad29")
+    cid = "sc29"+tag[4:]
+    require(pid and latest["product_id"]==pid and latest["side"]=="sell"
+            and float(latest["size"])==1, "entry changed")
+    if add and qty==1:
+        require(float(pos["entry_price"])==float(last["price"]), "position changed")
+        return dict(cid=cid,qty=1,protected=False,deadline=0)
+    require(qty==1+int(add) and len(fills)>=qty, "unexpected size")
+    original = fills[int(add)]
+    row = match(original)
+    require(row["client_order_id"]==cid and original["side"]=="sell" and float(original["size"])==1
+            and row["product_id"]==pid and row["side"]=="sell" and float(row["size"])==1,
+            "parent mismatch")
+    price = float(original["price"])
+    require(math.isclose(float(pos["entry_price"]),(price+float(last["price"]))/2,abs_tol=1e-6),
+            "position changed")
+    children = [r for r in active if r["product_id"]==pid and r["side"]=="buy"
+                and (r.get("reduce_only") is True or r.get("bracket_order") is True)
+                and float(r.get("size") or 0)>=qty]
+    sl = next((r for r in children if r.get("stop_order_type")=="stop_loss_order"),{})
+    tp = next((r for r in children if r.get("stop_order_type")=="take_profit_order"),{})
+    stop = float(sl.get("stop_price") or 0)
+    target = float(tp.get("stop_price") or 0)
+    protected = (0 < target < stop <= float(row.get("bracket_stop_loss_price") or 0)
+                 and target==float(row.get("bracket_take_profit_price") or -1))
+    if add:
+        add_floor = float(latest.get("limit_price") or last["price"])
+        protected = protected and stop <= add_floor+(add_floor-target)/2+1e-8
+    filled = datetime.fromisoformat(original["created_at"].replace("Z","+00:00")).timestamp()
+    return dict(cid=cid,price=price,qty=qty,protected=protected,stop=stop,target=target,
+                sl_id=sl.get("id"),deadline=(int(filled)//60+29)*60,filled=filled,
+                attempted=any(r.get("client_order_id")=="ad29"+cid[4:] for r in history))
+
+
+def parent_info(c, symbol):
+    pos = next((p for p in positions(c) if (p.get("product_symbol") or p.get("symbol"))==symbol),None)
+    if not pos:
+        return None
+    info = owned_position(c,pos,symbol,orders(c))
+    require(info and info["protected"] and info["qty"]==1 and info["sl_id"]
+            and not info["attempted"] and time.time()<info["deadline"]-60, "not eligible to add")
+    return info
+
+
+def add_plan(c, trade, end):
+    parent = parent_info(c,trade["symbol"])
+    if not parent:
+        return trade
+    require(end>parent["filled"],"need new signal")
+    s = trade["symbol"]
+    book = result(c._request("GET","/v2/l2orderbook/"+s,params={"depth":10},authenticated=False))
+    tick = float(c.get_product_info(s)["tick_size"])
+    target = parent["target"]
+    # Marketable sell floor. Use an even number of ticks to preserve exact 2R.
+    steps = math.floor((float(book["buy"][0]["price"])-target)/(2*tick))
+    entry = c.round_to_tick(s,target+2*steps*tick)
+    stop = c.round_to_tick(s,entry+steps*tick)
+    require(0<target<entry<parent["price"] and entry<stop<parent["stop"], "not a winning add")
+    return dict(trade,parent=parent,is_scale_in=True,client_order_id="ad29"+parent["cid"][4:],
+                entry_price=entry,stop_loss_price=stop,take_profit_price=target)
+
+
+def verify_parent(c,trade,edited):
+    parent = trade["parent"]
+    actual = parent_info(c,trade["symbol"])
+    require(actual and all(actual[k]==parent[k] for k in ("cid","price","target","deadline","sl_id"))
+            and actual["stop"]==(trade["stop_loss_price"] if edited else parent["stop"]),
+            "protection changed")
 
 
 def reconcile(o, only_symbol=None):
@@ -170,41 +294,24 @@ def reconcile(o, only_symbol=None):
             return cid+" resting"
     for pos in positions(c):
         symbol = pos.get("product_symbol") or pos.get("symbol") or (pos.get("product") or {}).get("symbol")
-        if symbol not in TICK or only_symbol not in (None,symbol) or float(pos["size"]) != -1:
+        if symbol not in TICK or only_symbol not in (None,symbol) or float(pos["size"]) not in (-1,-2):
             continue
-        fills = result(c.get_fills(symbol))
-        require(fills, "fills unavailable")
-        fill = max(fills,key=lambda x:(x["created_at"],int(x["id"])))
-        if fill["side"]!="sell" or float(fill["size"])!=1:
+        info = owned_position(c,pos,symbol,active)
+        if not info:
             continue
-        history = result(c.get_order_history(symbol, page_size=50))
-        row = next((r for r in history if str(r["id"])==str(fill["order_id"])),None)
-        require(row, "entry history unavailable")
-        cid = row.get("client_order_id") or ""
-        if not re.fullmatch("sc29"+symbol+r"[0-9]{10}",cid):
-            continue
+        cid = info["cid"]
         pid = c.get_product_id(symbol)
-        require(pid and row["product_id"]==pid and row["side"]=="sell"
-                and float(row["size"])==1 and float(pos["entry_price"])==float(fill["price"]),
-                "position changed")
-        children = [r for r in active if r["product_id"]==pid and r["side"]=="buy"
-                    and (r.get("reduce_only") or r.get("bracket_order"))]
-        protected = all(any(r.get("stop_order_type")==kind and
-                        float(r.get("stop_price") or 0)==float(row.get(field) or -1)
-                        for r in children) for kind,field in (
-                        ("stop_loss_order","bracket_stop_loss_price"),
-                        ("take_profit_order","bracket_take_profit_price")))
-        filled = datetime.fromisoformat(fill["created_at"].replace("Z","+00:00")).timestamp()
-        if not protected or now >= (int(filled)//60+29)*60:
+        protected = info["protected"]
+        if not protected or now >= info["deadline"]:
             require(any(
-                p.get("product_id")==pid and float(p["size"])==-1 and p["entry_price"]==pos["entry_price"]
+                p.get("product_id")==pid and float(p["size"])==-info["qty"] and p["entry_price"]==pos["entry_price"]
                 for p in positions(c)), "position changed")
             response = c._request("POST","/v2/orders",single_attempt=True,payload=dict(
-                product_id=pid,size=1,side="buy",order_type="market_order",
+                product_id=pid,size=int(info["qty"]),side="buy",order_type="market_order",
                 reduce_only=True,client_order_id="x"+cid))
             result(response)
             return cid+(" timeout exit requested" if protected else "protection unverified, exit requested")
         if hasattr(o,"trailing_stop_manager"):
             o.trailing_stop_manager.demo_brackets[symbol] = (float(pos["entry_price"]),time.monotonic())
-        return cid+" filled, protected"
+        return cid+(" scaled, protected" if info["qty"]==2 else " filled, protected")
     return "flat"

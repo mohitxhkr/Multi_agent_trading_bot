@@ -28,7 +28,7 @@ class ExecutionAgent:
         self.telegram = telegram or TelegramNotifier()
 
     def submit_demo_scalp(self, trade, token, controller, deadline):
-        """One owner-confirmed passive contract. Never re-anchor, retry or fall back."""
+        """One confirmed contract. Adds are IOC to avoid orphan resting orders."""
         import hmac
         client = self.client
         p = token["payload"]
@@ -39,7 +39,7 @@ class ExecutionAgent:
                 or trade.get("gate_decision") != "APPROVED"
                 or trade.get("owner_confirmed") is not True
                 or symbol not in ("BTCUSD", "ETHUSD") or trade["side"] != "sell"
-                or trade["contracts"] != 1 or not cid.startswith("sc29")
+                or trade["contracts"] != 1 or not cid.startswith("ad29" if trade.get("parent") else "sc29")
                 or trade["leverage"] != 10
                 or abs((trade["entry_price"] - trade["take_profit_price"])
                        - 2*(trade["stop_loss_price"] - trade["entry_price"])) > 1e-7
@@ -51,10 +51,18 @@ class ExecutionAgent:
                 or self.state_manager.is_client_order_id_used(cid)
                 or time.time() >= min(deadline, p["expires_at"])):
             raise ValueError("Invalid demo authorization")
-        result = client.place_bracket_order(
-            symbol=symbol, size=1, side="sell", order_type="limit_order",
-            limit_price=trade["entry_price"], stop_loss_price=trade["stop_loss_price"],
-            take_profit_price=trade["take_profit_price"], client_order_id=cid, post_only=True)
+        if trade.get("parent"):
+            if (not trade.get("is_scale_in") or cid != "ad29"+trade["parent"]["cid"][4:]
+                    or time.time() >= trade["parent"]["deadline"]-60):
+                raise ValueError("Invalid scale-in")
+            result = client._request("POST", "/v2/orders", single_attempt=True, payload=dict(
+                product_id=client.get_product_id(symbol), size=1, side="sell", order_type="limit_order",
+                limit_price=str(trade["entry_price"]), time_in_force="ioc", client_order_id=cid))
+        else:
+            result = client.place_bracket_order(
+                symbol=symbol, size=1, side="sell", order_type="limit_order",
+                limit_price=trade["entry_price"], stop_loss_price=trade["stop_loss_price"],
+                take_profit_price=trade["take_profit_price"], client_order_id=cid, post_only=True)
         if result.get("success"):
             self.state_manager.record_order(str(result["result"]["id"]), symbol, "sell",
                                             "limit_order", trade["entry_price"], 1, cid)

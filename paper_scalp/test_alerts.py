@@ -60,6 +60,14 @@ def test_bracket(case):
     assert float(p["bracket_take_profit_price"])==46760
 
 
+def test_eth_price_ticks(case):
+    o,_=case
+    o.client._products_cache["ETHUSD"]=dict(symbol="ETHUSD",id=1699,tick_size=".05",contract_value=".01")
+    trade=d.plan(o,"ETHUSD",dict(kind="regime_short",signal=1800000000,sideways=True,atr=5),1556.95)
+    assert trade["take_profit_price"]==1544.45
+    assert trade["stop_loss_price"]==1563.20
+
+
 @pytest.mark.parametrize("reason",["venue","halt","risk","safety","position","error","expiry","duplicate"])
 def test_fail_closed(case,reason):
     o,t = case
@@ -134,7 +142,7 @@ def test_exit(case,monkeypatch,age,protected,owned):
     row=dict(id=22,side="sell",size=1,product_id=84,bracket_stop_loss_price=47135,
              bracket_take_profit_price=46760,client_order_id=t["client_order_id"] if owned else "other")
     c.get_order_history=Mock(return_value=ok([row]))
-    children=[dict(product_id=84,side="buy",reduce_only=True,stop_order_type=k,stop_price=v)
+    children=[dict(product_id=84,side="buy",reduce_only=True,stop_order_type=k,stop_price=v,size=1)
               for k,v in (("stop_loss_order",47135),("take_profit_order",46760))]
     monkeypatch.setattr(d,"orders",lambda c:children if protected else [])
     status=d.reconcile(o)
@@ -184,3 +192,78 @@ def test_listener_to_bracket(case,monkeypatch):
     assert not worker.is_alive()
     assert len([x for x in o.client._request.call_args_list if x.args[0]=="POST"])==1
     assert not gate.pending
+
+@pytest.fixture
+def parent(case,monkeypatch):
+    o,t=case
+    c=o.client
+    end=int(time.time())
+    stamp=d.datetime.fromtimestamp(end-400,d.datetime.now().astimezone().tzinfo).isoformat()
+    pos=dict(product_symbol="BTCUSD",product_id=84,size=-1,entry_price=47100)
+    c.get_positions.return_value=ok([pos])
+    c.get_fills=Mock(return_value=ok([dict(id=10,side="sell",size=1,order_id=22,
+        price=47100,created_at=stamp)]))
+    cid=f"sc29BTCUSD{end-500}"
+    row=dict(id=22,side="sell",size=1,product_id=84,bracket_stop_loss_price=47225,
+             bracket_take_profit_price=46850,client_order_id=cid)
+    c.get_order_history=Mock(return_value=ok([row]))
+    children=[dict(id=i,product_id=84,side="buy",reduce_only=True,stop_order_type=k,
+                   stop_price=v,size=1)
+              for i,(k,v) in enumerate((("stop_loss_order",47225),("take_profit_order",46850)),1)]
+    monkeypatch.setattr(d,"orders",lambda c:children)
+    def edit(**kwargs):
+        children[0]["stop_price"]=kwargs["stop_price"]
+        return ok({})
+    c.edit_order=Mock(side_effect=edit)
+    o.risk_gatekeeper.register_execution("BTCUSD")
+    return o,d.add_plan(c,t,end),children,pos
+
+
+def test_add_and_recover(parent):
+    o,t,children,pos=parent
+    c=o.client
+    assert t["entry_price"]==47000 and t["stop_loss_price"]==47075
+    assert t["take_profit_price"]==46850
+    d.validate(o,t)
+    c.edit_order.assert_not_called()
+    d.submit(o,t,time.time()+60)
+    c.set_leverage.assert_not_called()
+    posts=[x for x in c._request.call_args_list if x.args[0]=="POST"]
+    assert len(posts)==1 and posts[0].kwargs["payload"]["time_in_force"]=="ioc"
+    pos.update(size=-2,entry_price=47050)
+    c.get_fills.return_value["result"].append(dict(id=11,side="sell",size=1,price=47000,
+        order_id=23,created_at=d.datetime.now().astimezone().isoformat()))
+    c.get_order_history.return_value["result"].append(dict(id=23,side="sell",size=1,
+        product_id=84,client_order_id=t["client_order_id"]))
+    for r in children:
+        r["size"]=2
+    assert "scaled, protected" in d.reconcile(o)
+    assert d.owned_position(c,pos,"BTCUSD",children)["deadline"]==t["parent"]["deadline"]
+    with pytest.raises(d.Blocked):
+        d.parent_info(c,"BTCUSD")
+    children[0]["size"]=1
+    assert "exit requested" in d.reconcile(o)
+    assert c._request.call_args.kwargs["payload"]["size"]==2
+    assert c._request.call_args.kwargs["payload"]["reduce_only"]
+
+
+@pytest.mark.parametrize("bad",["closed","loss","stop","expired","no_edit","replayed"])
+def test_add_blocks(parent,bad):
+    o,t,children,pos=parent
+    c=o.client
+    if bad=="closed":
+        c.get_positions.return_value=ok([])
+    if bad=="loss":
+        c.get_ticker.return_value=ok({"mark_price":47222})
+    if bad=="stop":
+        children.clear()
+    if bad=="expired":
+        t["parent"]["deadline"]=0
+    if bad=="no_edit":
+        c.edit_order.side_effect=None
+        c.edit_order.return_value=ok({})
+    if bad=="replayed":
+        c.get_order_history.return_value["result"].append(dict(id=43,client_order_id=t["client_order_id"]))
+    with pytest.raises(d.Blocked):
+        d.submit(o,t,time.time()+60)
+    assert not any(x.args[0]=="POST" for x in c._request.call_args_list)

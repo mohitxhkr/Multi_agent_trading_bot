@@ -7,7 +7,7 @@ import threading
 import time
 
 from .worker import IST, TICK, candles, delayed_limit, signal, utc
-from .demo import Blocked, DemoSafety, demo, plan, reconcile, require, submit, validate
+from .demo import Blocked, DemoSafety, add_plan, demo, plan, reconcile, require, submit, validate
 
 LOG = logging.getLogger("demo-scalps")
 END = int(datetime(2027,1,19,4,0,tzinfo=IST).timestamp())
@@ -68,7 +68,18 @@ class Gate:
                 f"Approve before {clock(expires)}. Cancel unfilled at {clock(end+300)}.\n"
                 "Confirm authorizes demo leverage, bracket entry and reduce-only exit "
                 "if protection is missing or 29 minutes elapse from the fill minute.")
-        buttons = [[{"text":"Confirm demo order","callback_data":"sc29:yes:"+key},
+        if trade.get("parent"):
+            parent = trade["parent"]
+            text = (f"🧪 <b>DEMO SCALE IN · {trade['symbol']} SHORT</b>\n"
+                    f"{parent['cid']} · 1 → 2 contracts\n"
+                    f"Add 1 IOC sell at {trade['entry_price']:.2f} or better. Taker fee possible.\n"
+                    f"Tighten stop to {trade['stop_loss_price']:.2f} before adding. "
+                    "Tighter stop remains even if unfilled.\n"
+                    f"Target {trade['take_profit_price']:.2f} · Add 1:2 before costs\n"
+                    f"Original exit {clock(parent['deadline'])}. Close if protection fails.\n"
+                    f"Approve before {clock(min(expires,parent['deadline']-60))}.")
+            expires = min(expires,parent["deadline"]-60)
+        buttons = [[{"text":"Confirm add" if trade.get("parent") else "Confirm demo order","callback_data":"sc29:yes:"+key},
                     {"text":"Reject","callback_data":"sc29:no:"+key}]]
         mid = self.send(text, {"inline_keyboard":buttons})
         require(mid, "delivery failed")
@@ -94,7 +105,7 @@ def candidate(o, symbol, end):
     price = delayed_limit(symbol,setup,d["c"][0],d["v"][0])
     if price is None:
         return None
-    trade = plan(o,symbol,setup,price)
+    trade = add_plan(o.client,plan(o,symbol,setup,price),end)
     validate(o,trade)
     return trade
 
@@ -106,8 +117,7 @@ def review(o, gate, trade, end, wake):
         if gate.request(trade,end):
             with ENTRY:
                 require(time.time()<end+240, "expired")
-                submit(o,trade,end+240)
-                status = "submitted, awaiting exchange verification"
+                status = submit(o,trade,end+240)
     except Blocked as exc:
         status = str(exc)
     except Exception as exc:
@@ -131,7 +141,7 @@ def monitor(o, gate, wake, symbol):
         except Exception as exc:
             LOG.warning("Demo reconciliation failed (%s)",type(exc).__name__)
             status = "reconciliation unavailable, check Delta demo immediately"
-        if not status.endswith("filled, protected"):
+        if not status.endswith(", protected"):
             o.trailing_stop_manager.demo_brackets.pop(symbol,None)
         if status != previous:
             update(**{"monitor_"+symbol:status.partition(" ")[2] if status.startswith("sc29") else status})
@@ -167,7 +177,8 @@ def run(o, gate, wake):
                 trade = candidate(o,symbol,end)
                 status = "no setup"
                 if trade:
-                    require(snapshot().get("monitor_"+symbol)=="flat" and time.time()<end+150,
+                    expected = "filled, protected" if trade.get("parent") else "flat"
+                    require(snapshot().get("monitor_"+symbol)==expected and time.time()<end+150,
                             "monitor busy or stale")
                     threading.Thread(target=review,args=(o,gate,trade,end,wake[symbol]),daemon=True).start()
                     status = "proposed"

@@ -42,11 +42,11 @@ services:
       - key: MAX_CONCURRENT_POSITIONS
         value: "2"
       - key: MAX_ALLOWED_LEVERAGE
-        value: "50"
+        value: "25"
       - key: MIN_REWARD_TO_RISK
         value: "2.2"
       - key: BTC_LEVERAGE
-        value: "50"
+        value: "25"
       - key: ALT_LEVERAGE
         value: "25"
       - key: CAPITAL_ALLOCATION_MIN_PCT
@@ -54,9 +54,9 @@ services:
       - key: CAPITAL_ALLOCATION_MAX_PCT
         value: "1.00"
       - key: PRIMARY_SYMBOLS
-        value: "BTCUSD,ETHUSD,SOLUSD"
+        value: "BTCUSD,ETHUSD"
       - key: DEFAULT_SYMBOLS
-        value: "BTCUSD,ETHUSD,SOLUSD,XRPUSD,DOGEUSD,ADAUSD"
+        value: "BTCUSD,ETHUSD"
       - key: SCAN_INTERVAL_SECONDS
         value: "120"
 

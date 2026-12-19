@@ -4,10 +4,19 @@ Unit tests for MACD indicator engine and multi-agent confluence integration.
 
 import unittest
 from src.technical_analysis import analyze_macd, calculate_macd, analyze_vwap, calculate_vwap
-from multiagent_team.strategy_agent import StrategyAgent
+from multiagent_team.strategy_agent import StrategyAgent, confluence_score
 
 
 class TestMACDAnalysis(unittest.TestCase):
+    def test_score_keeps_existing_floors_and_separates_high_scores(self):
+        self.assertEqual(confluence_score(-10), 0)
+        for raw in range(91):
+            self.assertEqual(confluence_score(raw), raw)
+        scores = [confluence_score(raw) for raw in range(90, 231)]
+        self.assertTrue(all(a < b for a, b in zip(scores, scores[1:])))
+        self.assertEqual(confluence_score(120), 95)
+        self.assertLess(confluence_score(10000), 100)
+
     def test_analyze_vwap_structure(self):
         highs = [100.0 + i for i in range(30)]
         lows = [98.0 + i for i in range(30)]
@@ -157,8 +166,15 @@ class TestMACDAnalysis(unittest.TestCase):
         self.assertIn("liquidity_detail", setup["confluence"])
         self.assertIn("SWEEP_MSS_CONFIRMED", setup["confluence"]["liquidity_detail"])
         self.assertIn("BSL: $72,500.00", setup["confluence"]["liquidity_detail"])
-        # Score boosted by Primary (+10), Bullish SSL Sweep + MSS (+8), BSL target (+3)
-        self.assertGreaterEqual(setup["score"], 95)
+        # Verify the liquidity bonus before applying the diminishing-return scale.
+        breakdown = setup["confluence_breakdown"]
+        self.assertGreaterEqual(breakdown["raw_score"], 95)
+        self.assertEqual(setup["score"], confluence_score(breakdown["raw_score"]))
+        self.assertEqual(setup["confidence_score"], breakdown["total_score"])
+        self.assertGreater(breakdown["liquidity_event_score"], 0)
+        unboosted = agent.evaluate_setup({**analysis_liq, "liquidity": {}})
+        self.assertGreater(setup["score"], unboosted["score"])
+        self.assertLess(setup["score"], 100)
         self.assertIn("💧 [BULLISH SSL SWEEP + MSS CONFIRMED]", setup["thesis"])
 
     def test_calculate_atr_calibrated_stops_engine(self):

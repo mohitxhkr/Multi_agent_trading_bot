@@ -47,6 +47,7 @@ class TestLotBoostAndScaleIn(unittest.TestCase):
             "take_profit_price": 3150.0,
             "spread_pct": 0.02,
             "time_machine": {
+                "passed": True,
                 "win_rate_pct": 70.0,
                 "expected_value_r": 0.45
             }

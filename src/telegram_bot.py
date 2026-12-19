@@ -483,7 +483,16 @@ class TelegramConfirmationBot:
         else:
             backtest_line = "📊 <b>Market Edge:</b> Multi-Timeframe SMC Confluence Aligned\n"
 
+        if tm.get("policy")=="REGULAR_DEMO":
+            label = tm["verdict"].replace("_"," ")
+            ev = f"{ev_r:+.3f}R" if ev_r is not None else "N/A"
+            wr = f"{win_rate:.1f}%" if win_rate is not None else "N/A"
+            backtest_line = (f"📊 <b>Time Machine · {label}</b>\n"
+                             f"15m · {tm.get('candles','?')} candles · {sample_size} trades · {wr} wins · net EV {ev}\n")
         score = trade_spec.get("score", 85)
+        if score > 100 or score < 0:
+            from multiagent_team.strategy_agent import confluence_score
+            score = confluence_score(score)
         clean_strat = strategy.replace("_", " ").title()
 
         is_scale_in = bool(trade_spec.get("is_scale_in", False))
@@ -594,6 +603,13 @@ class TelegramConfirmationBot:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Tap below to approve or decline (Expires in {timeout_seconds // 60}m):</i>"
         )
+        from multiagent_team.proposal_history import section
+        advisory = section(trade_spec)
+        if len(proposal_text)+len(advisory) >= 4000:
+            for optional in (aoi_line,ob_line,boost_line):
+                if optional:
+                    proposal_text = proposal_text.replace(optional,"",1)
+        proposal_text = proposal_text.replace(backtest_line,backtest_line+advisory,1)
         return proposal_text
 
     def format_subscriber_trade_proposal_card(self, trade_spec: Dict[str, Any]) -> str:
@@ -616,6 +632,9 @@ class TelegramConfirmationBot:
         strategy = trade_spec.get("strategy") or trade_spec.get("strategy_name") or "High-Probability Edge"
         clean_strat = str(strategy).replace("_", " ").title()
         score = trade_spec.get("score", 85)
+        if score > 100 or score < 0:
+            from multiagent_team.strategy_agent import confluence_score
+            score = confluence_score(score)
         confluence = trade_spec.get("confluence") or {}
 
         def fmt_p(p: float) -> str:
@@ -910,6 +929,9 @@ class TelegramConfirmationBot:
 
         target_chat = chat_id or getattr(self, "_active_command_chat_id", None) or self.chat_id
 
+        from src.config import ENTRY_SYMBOLS
+        if trade_spec.get("symbol") not in ENTRY_SYMBOLS:
+            return False
         trade_id = trade_spec.get("trade_id") or f"trade_{uuid.uuid4().hex[:8]}"
         trade_spec["trade_id"] = trade_id
 
@@ -1410,6 +1432,10 @@ class TelegramConfirmationBot:
                         self.answer_callback(cb_id, "🔒 Trade proposal generation is restricted to the administrator. Type /levels for analysis.", show_alert=True)
                         continue
                     target_sym = cb_data.replace("propose_trade_", "").replace("propose_scalp_", "").strip()
+                    from src.config import ENTRY_SYMBOLS
+                    if target_sym not in ENTRY_SYMBOLS:
+                        self.answer_callback(cb_id, "Only BTCUSD and ETHUSD trades are enabled.")
+                        continue
                     self.answer_callback(cb_id, f"🎯 Evaluating live {target_sym} trade proposal...")
                     orch = orchestrator or getattr(self, "_active_orchestrator", None)
                     if orch and hasattr(orch, "propose_on_demand_trade"):
@@ -1531,7 +1557,7 @@ class TelegramConfirmationBot:
                     f"• <b>Available Cash:</b> <code>${avail_usd:,.2f} USD</code>",
                     f"• <b>Active Positions:</b> <b>{len(active_pos)}</b> | <b>Open Orders:</b> <b>{len(open_orders)}</b>",
                     "• <b>Notifications:</b> ⚡ <b>Only on Trade Signals & Exits</b>",
-                    "• <b>Core Focus:</b> 🌟 <b>BTC, ETH, XAU (Gold)</b>"
+                    "• <b>Core Focus:</b> 🌟 <b>BTC, ETH</b>"
                 ]
 
                 if not pos_res.get("success"):
@@ -1686,7 +1712,7 @@ class TelegramConfirmationBot:
                             "• <b>Delta Exchange Restriction:</b> Delta Exchange does not support native bracket orders (simultaneous Stop-Loss & Take-Profit) for PAXGUSD (<code>show_bracket_orders: false</code>).\n"
                             "• <b>Capital Protection Policy:</b> To prevent naked position exposure and ensure guaranteed stop-loss execution, PAXGUSD has been removed from automated trading.\n"
                             "━━━━━━━━━━━━━━━━━━━━━━\n"
-                            "✅ <b>Active Supported Assets:</b> <code>BTCUSD</code>, <code>ETHUSD</code>, <code>SOLUSD</code>, <code>XRPUSD</code>, <code>DOGEUSD</code>, <code>ADAUSD</code>\n"
+                            "✅ <b>Active Supported Assets:</b> <code>BTCUSD</code>, <code>ETHUSD</code>\n"
                             "💡 <i>Tip: Send <code>/trade BTC</code> or <code>/trade ETH</code> to evaluate live crypto setups!</i>"
                         )
                         return
@@ -1722,11 +1748,15 @@ class TelegramConfirmationBot:
                     )
                     return
 
+            from src.config import ENTRY_SYMBOLS
+            if target_sym and target_sym not in ENTRY_SYMBOLS:
+                reply("Only BTCUSD and ETHUSD trades are enabled.")
+                return
             dir_txt = f" ({requested_side.upper()})" if requested_side else ""
             if target_sym:
                 reply(f"🔍 <i>Evaluating live trade setup for <code>{target_sym}</code>{dir_txt}...</i>")
             else:
-                reply(f"🔍 <i>Scanning primary assets (BTC, ETH, SOL, XRP){dir_txt} for best trade setup...</i>")
+                reply(f"🔍 <i>Scanning primary assets (BTC, ETH){dir_txt} for best trade setup...</i>")
 
             # Asynchronously dispatch in dedicated worker thread so the Telegram polling listener never freezes!
             def _async_trade_task():
@@ -1842,7 +1872,6 @@ class TelegramConfirmationBot:
                         {"text": "🎯 Propose ETH Trade", "callback_data": "propose_trade_ETHUSD"},
                     ],
                     [
-                        {"text": "🎯 Propose XAU Trade", "callback_data": "propose_trade_XAUUSD"},
                         {"text": "📋 View Sample Card", "callback_data": "sample_proposal_view"},
                     ]
                 ]
@@ -2374,7 +2403,7 @@ class TelegramConfirmationBot:
                     "• <code>/sample</code> — Test interactive confirmation proposal card\n"
                     "• <code>/help</code> — Show this command manual\n"
                     "━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "🎯 <b>Primary Assets:</b> BTC, ETH, XAU (Gold), SOL\n"
+                    "🎯 <b>Primary Assets:</b> BTC, ETH, SOL\n"
                     "🛡️ <b>Capital Safety:</b> Zero trades execute without your explicit button confirmation."
                 )
             else:

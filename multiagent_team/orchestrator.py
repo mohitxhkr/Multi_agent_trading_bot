@@ -21,6 +21,7 @@ from src.delta_client import DeltaExchangeClient
 from src.risk_manager import RiskManager
 from src.state_manager import StateManager
 from src.emergency_controller import EmergencyController
+from src.config import ENTRY_SYMBOLS, india_demo
 from src.monitoring import SystemMonitor
 from multiagent_team.data_validator import MarketDataValidator
 from multiagent_team.regime_analyst import RegimeAnalystAgent
@@ -86,17 +87,23 @@ class MultiAgentTradingOrchestrator:
         self.exposure_coach = ExposureCoachAgent()
         self.news_sentiment = NewsSentimentAgent()
         self.strategy_agent = StrategyAgent(target_rr_ratio=target_rr_ratio)
+        self.strategy_agent.demo_costs = india_demo(self.client)
         self.time_machine = TimeMachineAgent(self.client)
         self.risk_gatekeeper = RiskGatekeeperAgent(self.client, self.risk_manager)
-        self.safety_controller = DeterministicSafetyController(risk_manager=self.risk_manager, state_manager=self.state_manager)
+        from paper_scalp.demo import DemoSafety
+        controller = DemoSafety if india_demo(self.client) else DeterministicSafetyController
+        self.safety_controller = controller(risk_manager=self.risk_manager, state_manager=self.state_manager)
         self.execution_agent = ExecutionAgent(self.client, state_manager=self.state_manager, telegram=self.telegram)
+        self.execution_agent.approval_controller = self.safety_controller
         self.portfolio_monitor = PortfolioMonitorAgent(self.client)
         self.adaptive_learner = AdaptiveLearningEngine()
         self.performance_coach = PerformanceCoachAgent(state_manager=self.state_manager)
         self.trailing_stop_manager = TrailingStopManager(client=self.client, telegram=self.telegram)
 
-        raw_symbols = os.getenv("DEFAULT_SYMBOLS", "BTCUSD,ETHUSD,SOLUSD,XRPUSD,DOGEUSD,ADAUSD")
-        self.symbols = symbols or [s.strip().upper() for s in raw_symbols.split(",") if s.strip()]
+        self.risk_gatekeeper.position_manager = self.trailing_stop_manager
+        raw_symbols = os.getenv("DEFAULT_SYMBOLS", "BTCUSD,ETHUSD")
+        self.symbols = list(dict.fromkeys(s.strip().upper() for s in (symbols or raw_symbols.split(","))
+                                          if s.strip().upper() in ENTRY_SYMBOLS))
         self.interactive = interactive
         self.leverage = leverage
         self._recent_proposals = self._get_proposal_cooldowns()
@@ -135,7 +142,7 @@ class MultiAgentTradingOrchestrator:
 
     def get_market_digest_text(self, scan_results: Optional[Dict[str, Any]] = None, symbols: Optional[List[str]] = None) -> str:
         """Generate a clean Telegram-ready summary of market regimes for primary assets."""
-        target_symbols = symbols or ["BTCUSD", "ETHUSD", "XAUUSD"]
+        target_symbols = symbols or ENTRY_SYMBOLS
         if not scan_results:
             scan_results = self.regime_analyst.scan_universe(target_symbols, resolution="60")
 
@@ -171,7 +178,7 @@ class MultiAgentTradingOrchestrator:
         lines.append("━━━━━━━━━━━━━━━━━━━━━━")
         lines.append("🌟 <b>PRIMARY ASSETS (CORE FOCUS):</b>")
 
-        for sym in ["BTCUSD", "ETHUSD", "XAUUSD"]:
+        for sym in ENTRY_SYMBOLS:
             d = symbols_data.get(sym)
             if not d:
                 continue
@@ -212,7 +219,7 @@ class MultiAgentTradingOrchestrator:
         now_ist = datetime.now(ist_zone)
         date_str = now_ist.strftime("%A, %d %b %Y · %I:%M %p IST")
 
-        target_symbols = symbols or ["BTCUSD", "ETHUSD", "XAUUSD"]
+        target_symbols = symbols or ENTRY_SYMBOLS
         scan_results = self.regime_analyst.scan_universe(target_symbols, resolution="60")
         symbols_data = scan_results.get("symbols_data", {})
 
@@ -441,7 +448,7 @@ class MultiAgentTradingOrchestrator:
                 f"Exposure Coach enforces LONGS_ONLY posture ({posture_data.get('posture', 'BULLISH')}); SHORT blocked.",
             )
         if symbol and posture_data.get("posture") in ["DEFENSIVE_CAUTION", "RECOVERY_POSTURE"]:
-            if symbol.upper() not in ["BTCUSD", "ETHUSD", "XAUUSD"]:
+            if symbol.upper() not in ENTRY_SYMBOLS:
                 return (
                     "DEFENSIVE_TIER1_VETO",
                     f"{posture_data.get('posture')} posture active: altcoin {symbol.upper()} blocked; strictly Tier-1 Core (BTC/ETH/XAU) permitted.",
@@ -458,7 +465,7 @@ class MultiAgentTradingOrchestrator:
         Build a high-conviction scale-in ('adding to winner') candidate for an active profitable position.
         """
         symbol = str(position.get("product_symbol") or position.get("symbol") or "").upper()
-        if not symbol:
+        if symbol not in ENTRY_SYMBOLS or symbol not in self.symbols:
             return None
         existing_size = float(position.get("size", 0.0) or 0.0)
         if existing_size == 0:
@@ -556,7 +563,7 @@ class MultiAgentTradingOrchestrator:
                 logger.debug(f"Could not load posted level alerts: {e}")
 
         for sym, d in target_data.items():
-            if sym not in ["BTCUSD", "ETHUSD", "XAUUSD"]:
+            if sym not in ENTRY_SYMBOLS:
                 continue
 
             kla = d.get("key_levels_analysis", {})
@@ -718,12 +725,6 @@ class MultiAgentTradingOrchestrator:
                                         else sentiment_report.dict()
                                     )
 
-                                stop_dist = abs(price - sl_p)
-                                needed_liq_buffer = stop_dist * 3.5
-                                liq_price = round(price - needed_liq_buffer, 2) if side_val == "buy" else round(price + needed_liq_buffer, 2)
-                                decision["estimated_liquidation_price"] = liq_price
-                                decision["liq_distance_pct"] = round(abs(price - liq_price) / price * 100.0, 2)
-
                                 threading.Thread(
                                     target=self._execute_proposal_flow,
                                     args=(decision,),
@@ -753,6 +754,8 @@ class MultiAgentTradingOrchestrator:
         """
         try:
             sym = trade.get("symbol", "")
+            if sym not in ENTRY_SYMBOLS or sym not in self.symbols:
+                return {"status":"REJECTED","code":"SYMBOL_NOT_ALLOWED"}
 
             # 0. Defense-in-depth Time Machine Win-Rate Guard (blocks low win-rate automatic/scale-in proposals)
             tm_meta = trade.get("time_machine")
@@ -766,11 +769,11 @@ class MultiAgentTradingOrchestrator:
             pos_res = self.client.get_positions()
             active_pos = [p for p in pos_res.get("result", []) if abs(float(p.get("size", 0))) > 0] if pos_res.get("success") else []
             wallet_res = self.client.get_wallet_balances()
-            tot_equity = 1000.0
-            if wallet_res.get("success"):
+            tot_equity = 0.0
+            if pos_res.get("success") and wallet_res.get("success"):
                 for b in wallet_res.get("result", []):
                     if b.get("asset_symbol") in ["USDT", "USD"]:
-                        tot_equity = float(b.get("balance", 1000.0))
+                        tot_equity = max(tot_equity, float(b.get("balance") or 0))
 
             pre_safety = self.safety_controller.validate_and_issue_token(
                 trade_setup=trade,
@@ -794,7 +797,7 @@ class MultiAgentTradingOrchestrator:
                     client=self.client,
                     chat_id=chat_id
                 )
-            elif self.interactive:
+            elif self.interactive and not india_demo(self.client):
                 choice = input(f"\n❓ Confirm order execution for {sym}? [y/N]: ").strip().lower()
                 execute_now = choice in ["y", "yes"]
 
@@ -932,7 +935,7 @@ class MultiAgentTradingOrchestrator:
         except Exception as ke:
             logger.warning(f"Daily key levels radar check encountered an error: {ke}")
 
-        active_symbols = symbols or self.symbols
+        active_symbols = [s for s in (symbols or self.symbols) if s in self.symbols and s in ENTRY_SYMBOLS]
 
         print("\n" + "=" * 70)
         print("🤖 [DELTA MULTI-AGENT ARCHITECTURE] Executing Trading Decision Cycle")
@@ -1086,7 +1089,7 @@ class MultiAgentTradingOrchestrator:
 
         # Defensive caution filter
         if posture_data.get("posture") in ["DEFENSIVE_CAUTION", "RECOVERY_POSTURE"] and candidates:
-            tier1_only = [c for c in candidates if c.get("symbol") in ["BTCUSD", "ETHUSD", "XAUUSD"]]
+            tier1_only = [c for c in candidates if c.get("symbol") in ENTRY_SYMBOLS]
             if len(tier1_only) < len(candidates):
                 print(f"   🛡️ [{posture_data['posture']}] Filtered out altcoin setups. Focusing strictly on Tier-1 Core.")
             candidates = tier1_only
@@ -1101,6 +1104,7 @@ class MultiAgentTradingOrchestrator:
                     print(f"   🔥 [SCALE-IN DETECTED] {scale_cand['symbol']} is in profit (+${pos_pnl:.2f}). Adding pyramid setup to candidates!")
                     candidates.insert(0, scale_cand)
 
+        candidates = [c for c in candidates if c.get("symbol") in active_symbols]
         self.system_monitor.record_agent_duration("Agent3_StrategyGenerator", (time.time() - t3) * 1000)
 
         if not candidates:
@@ -1125,7 +1129,10 @@ class MultiAgentTradingOrchestrator:
             c["time_machine"] = tm_res
 
             if tm_res.get("passed"):
-                print(f"   🟢 [TIME MACHINE APPROVED] {sym} {c['side'].upper()}: {tm_res['win_rate_pct']}% Win Rate (Wilson 95% Lower: {tm_res.get('wilson_ci_lower_pct')}%) | EV: +{tm_res['expected_value_r']}R | PF: {tm_res['profit_factor']}x")
+                if tm_res.get("policy") == "REGULAR_DEMO":
+                    print(f"   {sym} {tm_res['reason']}")
+                else:
+                    print(f"   🟢 [TIME MACHINE APPROVED] {sym} {c['side'].upper()}: {tm_res['win_rate_pct']}% Win Rate (Wilson 95% Lower: {tm_res.get('wilson_ci_lower_pct')}%) | EV: +{tm_res['expected_value_r']}R | PF: {tm_res['profit_factor']}x")
                 tm_qualified.append(c)
             else:
                 print(f"   🔴 [TIME MACHINE VETO] {sym} {c['side'].upper()}: {tm_res.get('reason')}")
@@ -1137,7 +1144,7 @@ class MultiAgentTradingOrchestrator:
             best_veto_reason = (
                 candidates[0].get("time_machine", {}).get("reason")
                 if candidates else None
-            ) or f"No setup met >= {self.time_machine.min_win_rate_pct:.0f}% win rate edge with positive EV."
+            ) or f"No setup cleared historical checks."
             print(f"\n   All setups rejected by Time Machine Simulation ({best_veto_reason}). Capital protected.")
             return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": best_veto_reason}
         else:
@@ -1163,18 +1170,6 @@ class MultiAgentTradingOrchestrator:
                 if sentiment_report:
                     decision["sentiment_report"] = sentiment_report.model_dump() if hasattr(sentiment_report, "model_dump") else sentiment_report.dict()
 
-                # Calculate estimated liquidation price and liquidation distance %
-                cur_ent = float(decision.get("entry_price") or c.get("entry_price") or 0.0)
-                cur_sl = float(decision.get("stop_loss_price") or c.get("stop_loss_price") or 0.0)
-                cur_side = str(decision.get("side") or c.get("side", "buy")).lower()
-                stop_dist = abs(cur_ent - cur_sl)
-                needed_liq_buffer = stop_dist * 3.5
-                est_liq = float(decision.get("estimated_liquidation_price") or 0.0)
-                if est_liq <= 0 or abs(cur_ent - est_liq) < needed_liq_buffer:
-                    est_liq = round(cur_ent - needed_liq_buffer, 2) if cur_side == "buy" else round(cur_ent + needed_liq_buffer, 2)
-                    decision["estimated_liquidation_price"] = est_liq
-                decision["liq_distance_pct"] = round(abs(cur_ent - est_liq) / cur_ent * 100.0, 2) if cur_ent > 0 else 5.0
-
                 approved_trades.append(decision)
             else:
                 print(f"   ❌ [REJECTED] {sym}: {decision.get('reason')}")
@@ -1194,7 +1189,7 @@ class MultiAgentTradingOrchestrator:
             key=lambda t: (
                 1 if any(p in t.get("symbol", "").upper() for p in ["BTC", "ETH", "XAU"]) else 0,
                 float(t.get("reward_to_risk_ratio", 2.0)),
-                float(t.get("time_machine", {}).get("expected_value_r", 0.0)),
+                float(t.get("time_machine", {}).get("expected_value_r") or 0.0),
                 float(t.get("score", 75))
             ),
             reverse=True
@@ -1225,11 +1220,11 @@ class MultiAgentTradingOrchestrator:
             pos_res = self.client.get_positions()
             active_pos = [p for p in pos_res.get("result", []) if abs(float(p.get("size", 0))) > 0] if pos_res.get("success") else []
             wallet_res = self.client.get_wallet_balances()
-            tot_equity = 1000.0
-            if wallet_res.get("success"):
+            tot_equity = 0.0
+            if pos_res.get("success") and wallet_res.get("success"):
                 for b in wallet_res.get("result", []):
                     if b.get("asset_symbol") in ["USDT", "USD"]:
-                        tot_equity = float(b.get("balance", 1000.0))
+                        tot_equity = max(tot_equity, float(b.get("balance") or 0))
 
             pre_safety = self.safety_controller.validate_and_issue_token(
                 trade_setup=trade,
@@ -1315,7 +1310,7 @@ class MultiAgentTradingOrchestrator:
                     timeout_seconds=300,
                     client=self.client
                 )
-            elif self.interactive:
+            elif self.interactive and not india_demo(self.client):
                 user_choice = input("\n   ❓ Confirm order execution on Delta Exchange? [y/N]: ").strip().lower()
                 execute_now = user_choice in ["y", "yes"]
             else:
@@ -1486,7 +1481,7 @@ class MultiAgentTradingOrchestrator:
     ) -> Dict[str, Any]:
         """
         Build an institutional trade proposal on demand:
-        - If symbol is None or 'ALL': Scans all universe assets (BTC, ETH, XAU, SOL, XRP, DOGE, ADA),
+        - If symbol is None or 'ALL': Scans all universe assets (BTC, ETH),
           evaluates strategies across all assets, and selects the #1 highest-probability trade.
         - If symbol is provided: Targets that specific asset.
         Passes through Agent 5 (Risk Gatekeeper) with $2-$4 dollar risk sizing,
@@ -1501,6 +1496,12 @@ class MultiAgentTradingOrchestrator:
             self.notify_telegram_rejection(symbol or "PORTFOLIO", reason, code, chat_id=chat_id)
             return {"status": "SKIPPED", "code": code, "reason": reason, "notified": True}
 
+        if symbol and symbol.upper() not in ("ALL","ANY","AUTO","SCAN"):
+            symbol = {"BTC":"BTCUSD","ETH":"ETHUSD","BTCUSDT":"BTCUSD","ETHUSDT":"ETHUSD"}.get(
+                symbol.upper(),symbol.upper())
+            if symbol not in ENTRY_SYMBOLS or symbol not in self.symbols:
+                return {"status":"REJECTED","code":"SYMBOL_NOT_ALLOWED",
+                        "reason":"Only BTCUSD and ETHUSD entries are enabled."}
         candidate = None
         direction_bias = "BOTH"
 
@@ -1555,7 +1556,7 @@ class MultiAgentTradingOrchestrator:
             # No specific symbol requested (/trade):
             # Priority 1: If an active position is profitable, propose scale-in opportunity immediately!
             scale_candidate = None
-            for s in ["BTCUSD", "ETHUSD", "XAUUSD", "SOLUSD"]:
+            for s in self.symbols:
                 pm = next((p for p in raw_positions if str(p.get("symbol") or p.get("product_symbol") or "").upper() == s), None)
                 if pm and float(pm.get("unrealized_pnl", 0.0)) > 0:
                     scale_candidate = s
@@ -1566,7 +1567,7 @@ class MultiAgentTradingOrchestrator:
                 symbol = scale_candidate
                 logger.info(f"Orchestrator: Selected active winning position {symbol} for scale-in evaluation.")
             else:
-                available = [s for s in ["BTCUSD", "ETHUSD", "XAUUSD", "SOLUSD"] if s not in active_pos_symbols]
+                available = [s for s in self.symbols if s not in active_pos_symbols]
                 if not available:
                     reason = f"Active positions already exist on all core assets ({', '.join(active_pos_symbols)}). Use /close <symbol> to free up an asset."
                     code = "ALL_ASSETS_HAVE_POSITIONS"
@@ -1603,6 +1604,7 @@ class MultiAgentTradingOrchestrator:
                     return {"status": "REJECTED", "code": "CASH_PRIORITY", "reason": reason, "notified": True}
 
                 candidates = self.strategy_agent.find_best_candidates(scan_results)
+                candidates = [c for c in candidates if c.get("symbol") in scan_targets]
                 if side:
                     candidates = [c for c in candidates if c.get("side") == side.lower()]
                 if candidates and posture_data:
@@ -1643,7 +1645,7 @@ class MultiAgentTradingOrchestrator:
                         tm_reject_reasons.append(f"{c_sym} {cand.get('side', '').upper()}: {tm_res.get('reason')}")
 
                 if not candidate:
-                    reason = tm_reject_reasons[0] if tm_reject_reasons else f"All setups rejected by Time Machine (< {self.time_machine.min_win_rate_pct:.0f}% win rate)."
+                    reason = tm_reject_reasons[0] if tm_reject_reasons else f"All setups rejected by historical checks."
                     self.notify_telegram_rejection("PORTFOLIO", reason, "TIME_MACHINE_VETO", chat_id=chat_id)
                     return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
 
@@ -1792,7 +1794,7 @@ class MultiAgentTradingOrchestrator:
                     self.notify_telegram_rejection(symbol, reason, "TIME_MACHINE_VETO", chat_id=chat_id)
                     return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
             else:
-                # Fresh trade: MUST pass ExposureCoach, StrategyAgent (trend + confluence), and TimeMachine (>= 60%)
+                # Fresh trade: MUST pass ExposureCoach, StrategyAgent (trend + confluence), and the applicable Time Machine policy
                 if side and self._is_counter_trend_direction(side, analysis):
                     h1_b = str(analysis.get("directional_bias") or analysis.get("regime") or "").upper()
                     h4_r = str((analysis.get("macro_4h") or {}).get("regime") or "").upper()
@@ -1900,24 +1902,15 @@ class MultiAgentTradingOrchestrator:
         if is_scale_in:
             decision["is_scale_in"] = True
 
-        liq_price = float(decision.get("estimated_liquidation_price") or 0.0)
-        stop_dist = abs(cur_mark - sl_price)
-        needed_liq_buffer = stop_dist * 3.5
-        cur_side = str(decision.get("side") or side or "buy").lower()
-        if liq_price <= 0 or abs(cur_mark - liq_price) < needed_liq_buffer:
-            liq_price = round(cur_mark - needed_liq_buffer, 2) if cur_side == "buy" else round(cur_mark + needed_liq_buffer, 2)
-            decision["estimated_liquidation_price"] = liq_price
-        decision["liq_distance_pct"] = round(abs(cur_mark - liq_price) / cur_mark * 100.0, 2)
-
         # 5. Background Pre-Validation by Safety Controller BEFORE Telegram Proposal
         pos_res = self.client.get_positions()
         active_pos = [p for p in pos_res.get("result", []) if abs(float(p.get("size", 0))) > 0] if pos_res.get("success") else []
         wallet_res = self.client.get_wallet_balances()
-        tot_equity = 1000.0
-        if wallet_res.get("success"):
+        tot_equity = 0.0
+        if pos_res.get("success") and wallet_res.get("success"):
             for b in wallet_res.get("result", []):
                 if b.get("asset_symbol") in ["USDT", "USD"]:
-                    tot_equity = float(b.get("balance", 1000.0))
+                    tot_equity = max(tot_equity, float(b.get("balance") or 0))
 
         pre_safety = self.safety_controller.validate_and_issue_token(
             trade_setup=decision,
@@ -2005,7 +1998,7 @@ class MultiAgentTradingOrchestrator:
                 client=self.client,
                 chat_id=chat_id
             )
-        elif self.interactive:
+        elif self.interactive and not india_demo(self.client):
             choice = input(f"\n❓ Confirm on-demand {side.upper()} order on {symbol}? [y/N]: ").strip().lower()
             execute_now = choice in ["y", "yes"]
         else:

@@ -64,7 +64,7 @@ class Gate:
         expires = end+240
         text = (f"🧪 <b>INDIA DEMO ONLY · {trade['symbol']} SHORT</b>\n"
                 f"{trade['strategy_name']} · {trade['client_order_id']}\n"
-                f"1 contract · 10x · post-only sell {trade['entry_price']:.2f}\n"
+                f"1 contract · {trade['leverage']}x · post-only sell {trade['entry_price']:.2f}\n"
                 f"Stop {trade['stop_loss_price']:.2f} · Target {trade['take_profit_price']:.2f}\n"
                 f"1:2 before costs · Experimental\n"
                 f"Approve before {clock(expires)}. Cancel unfilled at {clock(end+300)}.\n"
@@ -73,7 +73,7 @@ class Gate:
         if trade.get("parent"):
             parent = trade["parent"]
             text = (f"🧪 <b>DEMO SCALE IN · {trade['symbol']} SHORT</b>\n"
-                    f"{parent['cid']} · 1 → 2 contracts\n"
+                    f"{parent['cid']} · 1 → 2 contracts · {trade['leverage']}x\n"
                     f"Add 1 IOC sell at {trade['entry_price']:.2f} or better. Taker fee possible.\n"
                     f"Tighten stop to {trade['stop_loss_price']:.2f} before adding. "
                     "Tighter stop remains even if unfilled.\n"
@@ -86,6 +86,8 @@ class Gate:
                  f"29m base replay · {tm['sample_size']} samples · standard fees")
         if tm["sample_size"]:
             text += f" · {tm['win_rate_pct']:.1f}% wins · {tm['expected_value_r']:+.2f}R EV"
+        from multiagent_team.proposal_history import section
+        text += "\n"+section(trade,scalp=True)
         buttons = [[{"text":"Confirm add" if trade.get("parent") else "Confirm demo order","callback_data":"sc29:yes:"+key},
                     {"text":"Reject","callback_data":"sc29:no:"+key}]]
         mid = self.send(text, {"inline_keyboard":buttons})
@@ -166,7 +168,7 @@ def monitor(o, gate, wake, symbol):
 def run(o, gate, wake):
     today = datetime.now(IST).date()
     proposals = errors = checked = 0
-    update(state="active",workflow="SC29-v2")
+    update(state="active",workflow="SC29-v3")
     while time.time()<END:
         end = (int(time.time())//300+1)*300
         time.sleep(max(0,min(END,end+63)-time.time()))

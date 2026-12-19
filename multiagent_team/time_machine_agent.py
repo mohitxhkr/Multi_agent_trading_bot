@@ -610,7 +610,8 @@ class TimeMachineAgent:
         candles_15m: Optional[Dict[str, Any]] = None,
         candles_1h: Optional[Dict[str, Any]] = None,
         candles_5m: Optional[Dict[str, Any]] = None,
-        candles_1m: Optional[Dict[str, Any]] = None
+        candles_1m: Optional[Dict[str, Any]] = None,
+        *, advisory_end: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         Run multi-timeframe walk-forward simulation with realistic intrabar event ordering,
@@ -681,6 +682,12 @@ class TimeMachineAgent:
         planned_rr = tp_dist_pct / sl_dist_pct if sl_dist_pct > 0 else 2.0
 
         contract_specs = self.get_contract_specs(symbol)
+        from src.config import india_demo, ENTRY_SYMBOLS
+        practical = (advisory_end is not None or india_demo(self.client)) and symbol in ENTRY_SYMBOLS
+        friction = self.base_friction_pct
+        if practical:
+            from paper_scalp.worker import TAKER, PROFILES
+            friction = 2 * (TAKER + PROFILES[symbol][3])
 
         # Ingest / fetch historical candles if absent or has fewer than lookback_candles
         if not candles_15m or len(candles_15m.get("c", [])) < self.lookback_candles:
@@ -715,6 +722,20 @@ class TimeMachineAgent:
                 "reason": f"INSUFFICIENT_DATA: {err_msg} Real statistical simulation cannot be executed."
             }
 
+        if practical:
+            # Require a real, closed signal horizon. Do not infer missing observations.
+            now = advisory_end or int(time.time())
+            stamps = clean_15m.get("t", [])
+            if not stamps or stamps[-1] > now or now-stamps[-1] > 1800:
+                return {"passed":False, "verdict":"INVALID_DATA", "reason":"Stale or missing 15m data"}
+            if stamps[-1]+900 > now:
+                clean_15m = {k:v[:-1] for k,v in clean_15m.items() if isinstance(v,list)}
+            if advisory_end is None:
+                clean_15m = {k:v[-self.lookback_candles:] for k,v in clean_15m.items()}
+            if any(b-a != 900 for a,b in zip(clean_15m["t"],clean_15m["t"][1:])):
+                return {"passed":False, "verdict":"INVALID_DATA", "reason":"Gaps in closed 15m history"}
+            if len(clean_15m["c"])<60:
+                return {"passed":False, "verdict":"INVALID_DATA", "reason":"Incomplete closed 15m history"}
         closes = clean_15m["c"]
         highs = clean_15m["h"]
         lows = clean_15m["l"]
@@ -770,8 +791,8 @@ class TimeMachineAgent:
         # HISTORICAL SCAN & INTRABAR SIMULATION
         # =========================================================================
         matches: List[Dict[str, Any]] = []
-        i = 30
-        end_idx = total_bars - sim_bars - 1
+        i = 400 if advisory_end is not None else 30
+        end_idx = total_bars - sim_bars - (0 if practical else 1)
         ambiguous_cases = 0
 
         while i < end_idx:
@@ -814,7 +835,7 @@ class TimeMachineAgent:
                 m3_threshold = sim_entry + (2.10 * unit_risk) if side == "buy" else sim_entry - (2.10 * unit_risk)
 
                 for step in range(1, sim_bars + 1):
-                    bar_idx = i + 1 + step
+                    bar_idx = i + step if practical else i + 1 + step
                     if bar_idx >= total_bars:
                         break
 
@@ -823,6 +844,29 @@ class TimeMachineAgent:
                     b_low = lows[bar_idx]
                     b_close = closes[bar_idx]
                     bars_held = step
+
+                    # The first executable bar includes the entry. An existing stop
+                    # takes precedence over an unknowable intrabar high/low sequence.
+                    if practical and not candles_1m:
+                        long = side == "buy"
+                        max_adverse = max(max_adverse, (sim_entry-b_low if long else b_high-sim_entry)/sim_entry)
+                        hit_stop = b_low <= sim_sl if long else b_high >= sim_sl
+                        hit_target = b_high >= sim_tp if long else b_low <= sim_tp
+                        if hit_stop or hit_target:
+                            ambiguity = hit_stop and hit_target
+                            exit_price = (min(b_open,sim_sl) if long else max(b_open,sim_sl)) if hit_stop else sim_tp
+                            move = (exit_price-sim_entry) * (1 if long else -1)
+                            outcome = "WIN" if move>0 else "LOSS" if move<0 else "BREAKEVEN"
+                            break
+                        # A new trailing level becomes active on the following bar.
+                        sign = 1 if long else -1
+                        favorable = (b_high-sim_entry if long else sim_entry-b_low) / unit_risk
+                        for threshold,stage,locked in ((2.1,3,1.2),(1.6,2,.5),(1.1,1,-.2)):
+                            if favorable >= threshold and trailing_stage < stage:
+                                sim_sl = sim_entry + sign * locked * unit_risk
+                                trailing_stage = stage
+                                break
+                        continue
 
                     # 1M Intrabar Pathing if 1M candles provided
                     intrabar_resolved = False
@@ -976,9 +1020,9 @@ class TimeMachineAgent:
 
                 # If trade timed out after max bars, evaluate realized PnL at final close
                 if outcome == "TIMEOUT":
-                    final_bar = min(i + 1 + sim_bars, total_bars - 1)
+                    final_bar = min(i + sim_bars + (0 if practical else 1), total_bars - 1)
                     exit_price = closes[final_bar]
-                    if trailing_stage >= 2:
+                    if not practical and trailing_stage >= 2:
                         outcome = "WIN"
                         if side == "buy" and exit_price < sim_sl:
                             exit_price = sim_sl
@@ -991,7 +1035,7 @@ class TimeMachineAgent:
                 # Calculate trade-by-trade realized Net R-multiple & Dollar PnL
                 hours_held = (bars_held * 15.0) / 60.0
                 funding_drag = (hours_held / 8.0) * self.funding_per_8h_pct
-                total_trade_friction = self.base_friction_pct + funding_drag
+                total_trade_friction = friction + funding_drag
 
                 if side == "buy":
                     gross_return_pct = (exit_price - sim_entry) / sim_entry
@@ -1031,6 +1075,10 @@ class TimeMachineAgent:
             else:
                 i += 1
 
+        if advisory_end is not None:
+            # No authorization fields are returned to the advisory renderer.
+            return {"observations": [(timestamps[m["bar_index"]], m["net_r"]) for m in matches]}
+
         total_matches = len(matches)
         wins = sum(1 for m in matches if m["outcome"] == "WIN")
         losses = sum(1 for m in matches if m["outcome"] == "LOSS")
@@ -1040,7 +1088,7 @@ class TimeMachineAgent:
 
         # Minimum sample size verification: FAIL CLOSED
         min_required_decisive = min(self.min_sample_size, 2) if total_matches >= self.min_sample_size else self.min_sample_size
-        if decisive_trades < min_required_decisive:
+        if not practical and decisive_trades < min_required_decisive:
             return {
                 "passed": False,
                 "verdict": "INSUFFICIENT_SAMPLE",
@@ -1068,7 +1116,7 @@ class TimeMachineAgent:
                 "walk_forward_windows": [],
                 "avg_mae_pct": 0.0,
                 "avg_bars_to_target": 0.0,
-                "friction_deducted_pct": round(self.base_friction_pct * 100.0, 3),
+                "friction_deducted_pct": round(friction * 100.0, 3),
                 "ambiguous_cases": ambiguous_cases,
                 "reason": (
                     f"INSUFFICIENT_SAMPLE: Found only {decisive_trades} decisive historical trade matches "
@@ -1252,10 +1300,29 @@ class TimeMachineAgent:
             f"Time Machine REJECTED: {'; '.join(reasons)}."
         )
 
+        policy = {}
+        if practical:
+            # Keep the regular detector, 15m horizon, and actual net outcomes.
+            # Unlike SC29, regular trades cannot assume a closing fee waiver.
+            from paper_scalp.history import assess
+            evidence = assess([{"net_r":x, "normal_r":x} for x in all_net_r])
+            passed = evidence["passed"]
+            verdict = evidence["status"]
+            profit_factor = evidence["profit_factor"]
+            win_rate = evidence["win_rate_pct"]
+            net_ev_r = evidence["expected_value_r"]
+            wins = sum(x>0 for x in all_net_r)
+            losses = sum(x<0 for x in all_net_r)
+            wilson_lower = calculate_wilson_lower_bound(wins,total_matches) if total_matches else None
+            reason_str = f"Regular demo replay {verdict}, {total_matches} completed outcomes"
+            if net_ev_r is not None:
+                reason_str += f", net EV {net_ev_r}R"
+            policy = {"policy":"REGULAR_DEMO", "candles":total_bars, "upper_r":evidence["upper_r"]}
         return {
+            **policy,
             "passed": passed,
             "verdict": verdict,
-            "sample_size": decisive_trades,
+            "sample_size": total_matches if practical else decisive_trades,
             "total_matches": total_matches,
             "wins": wins,
             "losses": losses,
@@ -1281,7 +1348,7 @@ class TimeMachineAgent:
             "walk_forward_windows": walk_forward_reports,
             "avg_mae_pct": avg_mae,
             "avg_bars_to_target": avg_bars,
-            "friction_deducted_pct": round(self.base_friction_pct * 100.0, 3),
+            "friction_deducted_pct": round(friction * 100.0, 3),
             "ambiguous_cases": ambiguous_cases,
             "reason": reason_str
         }

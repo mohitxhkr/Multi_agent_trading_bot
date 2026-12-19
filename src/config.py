@@ -13,6 +13,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# This is an entry allowlist. Position monitoring and protective exits must
+# still see every instrument, including positions created before this change.
+DEMO_LEVERAGE = 25
+ENTRY_SYMBOLS = ("BTCUSD", "ETHUSD")
+
+
+def india_demo(client):
+    return (getattr(client, "environment", None) == "testnet_india"
+            and getattr(client, "base_url", None) == "https://cdn-ind.testnet.deltaex.org")
+
+
 
 class SystemConfig(BaseModel):
     # -------------------------------------------------------------------------
@@ -152,14 +163,14 @@ class SystemConfig(BaseModel):
     default_symbols: List[str] = Field(
         default_factory=lambda: [
             s.strip().upper()
-            for s in os.getenv("DEFAULT_SYMBOLS", "BTCUSD,ETHUSD,XAUUSD,SOLUSD,XRPUSD,DOGEUSD,ADAUSD").split(",")
-            if s.strip()
+            for s in os.getenv("DEFAULT_SYMBOLS", "BTCUSD,ETHUSD").split(",")
+            if s.strip().upper() in ENTRY_SYMBOLS
         ]
     )
 
     @property
     def approved_symbols(self) -> List[str]:
-        return self.default_symbols
+        return [s for s in self.default_symbols if s in ENTRY_SYMBOLS]
 
     @field_validator("authorized_user_ids", mode="before")
     @classmethod

@@ -481,7 +481,8 @@ class TestTrendAndWinRateGates(unittest.TestCase):
         )
         res_def = orch.propose_on_demand_trade(symbol="SOLUSD", side="buy", chat_id="123")
         self.assertEqual(res_def["status"], "REJECTED")
-        self.assertEqual(res_def["code"], "DEFENSIVE_TIER1_VETO")
+        self.assertEqual(res_def["code"], "SYMBOL_NOT_ALLOWED")
+        self.assertEqual(orch._check_exposure_posture_gate(orch.exposure_coach.evaluate_market_posture.return_value,"SOLUSD","buy")[0], "DEFENSIVE_TIER1_VETO")
 
         # SHORTS_ONLY blocks LONG on BTCUSD
         orch.exposure_coach.evaluate_market_posture = MagicMock(

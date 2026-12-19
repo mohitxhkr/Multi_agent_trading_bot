@@ -111,6 +111,8 @@ class RiskGatekeeperAgent:
 
         # 2. Time Machine Walk-Forward Backtest Edge
         tm = setup.get("time_machine", {})
+        if tm.get("policy")=="REGULAR_DEMO" and tm.get("verdict")!="POSITIVE_SAMPLE":
+            tm = {}  # Uncertain evidence must not increase risk.
         tm_win_rate = float(tm.get("win_rate_pct") or 0.0)
         tm_ev = float(tm.get("expected_value_r") or 0.0)
 
@@ -146,6 +148,10 @@ class RiskGatekeeperAgent:
         entry = float(setup.get("entry_price") or setup.get("entry") or 0.0)
         stop = float(setup.get("stop_loss_price") or setup.get("stop_loss") or 0.0)
         tp = float(setup.get("take_profit_price") or setup.get("take_profit") or 0.0)
+
+        from src.config import ENTRY_SYMBOLS
+        if symbol not in ENTRY_SYMBOLS:
+            return {"gate_decision":"REJECTED", "reason":"Only BTCUSD and ETHUSD entries are enabled."}
 
         # 1. Fetch live account balances
         balances_res = self.client.get_wallet_balances()
@@ -191,10 +197,13 @@ class RiskGatekeeperAgent:
                     or history.get("status") not in ("INSUFFICIENT_DATA","CAUTION","POSITIVE_SAMPLE")):
                 return {"gate_decision":"REJECTED","reason":"Invalid or negative demo replay"}
 
-        # 1.4. Time Machine Win-Rate & Expectancy Gate (Never pass low win-rate trades, including scale-ins)
+        # 1.4. Time Machine policy for the execution venue
         tm_meta = setup.get("time_machine")
         if isinstance(tm_meta, dict) and tm_meta:
-            if tm_meta.get("passed") is False:
+            from src.config import india_demo
+            practical = india_demo(self.client) and tm_meta.get("policy")=="REGULAR_DEMO"
+            if tm_meta.get("passed") is not True or (practical and tm_meta.get("verdict") not in
+                    ("INSUFFICIENT_DATA","CAUTION","POSITIVE_SAMPLE")):
                 return {
                     "gate_decision": "REJECTED",
                     "reason": f"Time Machine Veto: {tm_meta.get('reason') or 'Historical edge / win rate below threshold.'}"
@@ -203,12 +212,12 @@ class RiskGatekeeperAgent:
             tm_ev = float(tm_meta.get("expected_value_r", 0.0) or 0.0)
             planned_rr = float(setup.get("planned_rr_ratio") or setup.get("planned_risk_reward") or 2.0)
             min_wr_req = 52.0 if planned_rr >= 2.2 else 60.0
-            if tm_wr < min_wr_req:
+            if not practical and tm_wr < min_wr_req:
                 return {
                     "gate_decision": "REJECTED",
                     "reason": f"Low Win Rate Veto: {tm_wr:.1f}% historical win rate is below the mandatory {min_wr_req:.1f}% minimum."
                 }
-            if tm_ev < 0.30:
+            if not practical and tm_ev < 0.30:
                 return {
                     "gate_decision": "REJECTED",
                     "reason": f"Low Expectancy Veto: Net EV {tm_ev:+.2f}R is below the mandatory +0.30R minimum."
@@ -251,7 +260,9 @@ class RiskGatekeeperAgent:
 
         # 2. Check open positions and portfolio correlation
         pos_res = self.client.get_positions()
-        raw_positions = pos_res.get("result", []) if pos_res.get("success") else []
+        if not pos_res.get("success") or not isinstance(pos_res.get("result"),list):
+            return {"gate_decision":"REJECTED","reason":"Cannot verify open positions."}
+        raw_positions = pos_res["result"]
         active_positions = [p for p in raw_positions if float(p.get("size", 0)) != 0]
         if reserved_entries is not None:
             if not pos_res.get("success"):
@@ -259,6 +270,10 @@ class RiskGatekeeperAgent:
             active_positions.extend(reserved_entries)
 
         is_scale_in = bool(setup.get("is_scale_in", False))
+
+        manager = getattr(self,"position_manager",None)
+        if is_scale_in and "scalp_history" not in setup and symbol in getattr(manager,"demo_brackets",{}):
+            return {"gate_decision":"REJECTED","reason":"Use the dedicated SC29 scale-in confirmation."}
 
         # Strict Portfolio Concurrency Cap (Max 2 active positions total across portfolio)
         if not is_scale_in and len(active_positions) >= 2:
@@ -355,6 +370,8 @@ class RiskGatekeeperAgent:
         # but configured maximum risk is an absolute hard ceiling and CANNOT be multiplied above 1.0x!
         score = int(setup.get("score") or 75)
         tm = setup.get("time_machine", {})
+        if tm.get("policy")=="REGULAR_DEMO" and tm.get("verdict")!="POSITIVE_SAMPLE":
+            tm = {}  # Uncertain evidence must not increase risk.
         tm_win_rate = float(tm.get("win_rate_pct") or 50.0)
         tm_ev = float(tm.get("expected_value_r") or 0.0)
         is_reinforced = "REINFORCED" in str(setup.get("thesis", "")) or "REINFORCED" in str(setup.get("strategy_name", ""))
@@ -454,7 +471,14 @@ class RiskGatekeeperAgent:
             except Exception:
                 prod_max_lev = 50
         max_lev_ceiling = min(50, config.max_allowed_leverage, self.risk_manager.max_allowed_leverage, prod_max_lev)
-        min_lev_floor = 10 if max_lev_ceiling >= 10 else max_lev_ceiling
+        from src.config import india_demo, DEMO_LEVERAGE
+        fixed_demo = india_demo(self.client)
+        if fixed_demo and max_lev_ceiling < DEMO_LEVERAGE:
+            return {"gate_decision":"REJECTED", "reason":"25x exceeds product or risk limit"}
+        if fixed_demo:
+            min_lev_floor = max_lev_ceiling = DEMO_LEVERAGE
+        else:
+            min_lev_floor = min(10, max_lev_ceiling)
         notional_total = contracts * per_contract_notional
         target_margin = max(usable_capital * 0.55, 1e-6)
         if leverage is None or int(leverage) <= 0:
@@ -477,6 +501,8 @@ class RiskGatekeeperAgent:
 
         required_liq_buffer = config.liquidation_buffer_multiple * stop_distance
         if est_liq_distance < required_liq_buffer:
+            if fixed_demo:
+                return {"gate_decision":"REJECTED", "reason":"Unsafe liquidation buffer at fixed 25x"}
             # Deterministic de-leverage within [min_lev_floor, max_lev_ceiling] until liquidation buffer is safe
             needed_imr = (required_liq_buffer / entry) * (1.0 - mmr) + mmr
             safe_leverage = max(min_lev_floor, min(int(1.0 / needed_imr) if needed_imr > 0 else min_lev_floor, max_lev_ceiling))
@@ -654,6 +680,7 @@ class RiskGatekeeperAgent:
             "risk_pct": risk_pct,
             "required_margin_usd": round(req_margin, 2),
             "estimated_liquidation_price": final_liq_price,
+            "liq_distance_pct": est_liq_distance / entry * 100.0,
             "leverage": leverage,
             "account_equity": total_usdt,
             "available_usdt": available_usdt,

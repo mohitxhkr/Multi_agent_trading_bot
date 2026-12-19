@@ -103,7 +103,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             authenticated=True
         )
 
-    def test_safety_controller_criterion_9_gold_whitelist(self):
+    def test_safety_controller_blocks_gold_even_with_legacy_whitelist(self):
         controller = DeterministicSafetyController()
         candidate = {
             "symbol": "PAXGUSD",
@@ -126,8 +126,9 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
                 active_positions=[],
                 telegram_approval={"approved": True, "expired": False}
             )
-            # PAXGUSD must be recognized as valid Gold symbol and NOT fail Criterion 9
-            self.assertTrue(res.get("passed"), f"Failed with: {res.get('failure_code')}: {res.get('reason')}")
+            # Alias resolution may never expand the entry universe.
+            self.assertFalse(res["passed"])
+            self.assertEqual(res["failure_code"], "CRITERION_9_UNAPPROVED_SYMBOL")
 
     def test_risk_gatekeeper_clamps_leverage_to_product_max(self):
         mock_client = MagicMock()
@@ -142,7 +143,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             "initial_margin": "5",
             "maintenance_margin_rate": "0.02"
         }
-        mock_client.resolve_symbol.return_value = "PAXGUSD"
+        mock_client.resolve_symbol.return_value = "ETHUSD"
 
         rm = RiskManager()
         rm.get_account_balance = MagicMock(return_value={"total_usdt": 100.0, "available_usdt": 100.0})
@@ -152,7 +153,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
         gatekeeper = RiskGatekeeperAgent(risk_manager=rm, client=mock_client)
 
         setup = {
-            "symbol": "PAXGUSD",
+            "symbol": "ETHUSD",
             "side": "buy",
             "entry_price": 3870.0,
             "stop_loss_price": 3840.0,
@@ -164,7 +165,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
         # Request 50x leverage
         decision = gatekeeper.evaluate_candidate(setup, leverage=50)
         self.assertEqual(decision["gate_decision"], "APPROVED")
-        # Leverage must be clamped to 20x (PAXGUSD product max)
+        # Leverage must be clamped to 20x (ETHUSD product max)
         self.assertLessEqual(decision["leverage"], 20)
 
     def test_execution_agent_defensive_bracket_fallback(self):
@@ -195,7 +196,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
         exec_agent = ExecutionAgent(client=mock_client)
         decision = {
             "gate_decision": "APPROVED",
-            "symbol": "PAXGUSD",
+            "symbol": "ETHUSD",
             "side": "buy",
             "contracts": 1,
             "entry_price": 3870.0,
@@ -209,7 +210,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
 
         self.assertTrue(res.get("success"))
         # Verify set_leverage called with clamped 20x
-        mock_client.set_leverage.assert_called_with("PAXGUSD", 20)
+        mock_client.set_leverage.assert_called_with("ETHUSD", 20)
         # Verify fallback market order was called
         mock_client.place_order.assert_called()
         # Verify protective stop was placed

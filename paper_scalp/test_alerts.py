@@ -27,9 +27,11 @@ def case(monkeypatch,tmp_path):
     c.get_positions = Mock(return_value=ok([]))
     c.get_wallet_balances = Mock(return_value=ok([dict(asset_symbol="USD",balance=200,available_balance=200)]))
     c.get_ticker = Mock(return_value=ok(dict(mark_price=47000)))
-    c.set_leverage = Mock(return_value=ok(dict(leverage=10)))
+    c.set_leverage = Mock(return_value=ok(dict(leverage=25)))
     book = dict(buy=[dict(price=47000,size=5)],sell=[dict(price=47001,size=5)],last_updated_at=now*1e6)
     def request(method,path,**kwargs):
+        if path.endswith("/orders/leverage"):
+            return ok(dict(leverage=25))
         if method=="POST":
             return ok({"id":45})
         return ok(book if "book" in path else [])

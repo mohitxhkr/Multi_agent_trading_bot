@@ -30,6 +30,7 @@ class ExecutionAgent:
     def submit_demo_scalp(self, trade, token, controller, deadline):
         """One confirmed contract. Adds are IOC to avoid orphan resting orders."""
         import hmac
+        from src.config import DEMO_LEVERAGE
         client = self.client
         p = token["payload"]
         symbol = trade["symbol"]
@@ -40,10 +41,11 @@ class ExecutionAgent:
                 or trade.get("owner_confirmed") is not True
                 or symbol not in ("BTCUSD", "ETHUSD") or trade["side"] != "sell"
                 or trade["contracts"] != 1 or not cid.startswith("ad29" if trade.get("parent") else "sc29")
-                or trade["leverage"] != 10
+                or trade["leverage"] != DEMO_LEVERAGE
                 or abs((trade["entry_price"] - trade["take_profit_price"])
                        - 2*(trade["stop_loss_price"] - trade["entry_price"])) > 1e-7
                 or not 0 < trade["take_profit_price"] < trade["entry_price"] < trade["stop_loss_price"]
+                or p.get("owner_confirmed") is not True or p.get("leverage") != DEMO_LEVERAGE
                 or not token["valid"]
                 or not hmac.compare_digest(token["signature"], controller._generate_token_signature(p))
                 or any(p[key] != trade[key] for key in ("symbol", "side", "contracts",
@@ -79,12 +81,29 @@ class ExecutionAgent:
         Execute an approved trade setup on Delta Exchange with idempotency,
         safe timeout reconciliation, and mandatory verified stop-loss protection.
         """
+        from src.config import ENTRY_SYMBOLS, india_demo, DEMO_LEVERAGE, system_config
+        if decision.get("symbol") not in ENTRY_SYMBOLS:
+            return {"success":False, "error":"Only BTCUSD and ETHUSD entries are enabled."}
+
         # Validate decision gate
         if decision.get("gate_decision") != "APPROVED":
             return {
                 "success": False,
                 "error": "Execution denied: Trade decision has not been approved by Risk Gatekeeper."
             }
+
+        if india_demo(self.client):
+            import hmac
+            controller = getattr(self,"approval_controller",None)
+            token = execution_token or {}
+            payload = token.get("payload") or {}
+            keys = ("symbol","side","contracts","entry_price","stop_loss_price","take_profit_price","leverage")
+            if (controller is None or payload.get("owner_confirmed") is not True
+                    or time.time() >= payload.get("expires_at",0)
+                    or any(payload.get(k) != decision.get(k) for k in keys)
+                    or not hmac.compare_digest(token.get("signature",""),
+                            controller._generate_token_signature(payload))):
+                return {"success":False,"error":"Missing or mismatched confirmed demo approval"}
 
         # Check execution token if provided (Deterministic Safety Controller)
         if execution_token:
@@ -144,6 +163,10 @@ class ExecutionAgent:
         effective_max = min(50, product_max_lev) if product_max_lev > 0 else 50
         effective_min = 10 if effective_max >= 10 else effective_max
         clamped_lev = max(effective_min, min(leverage, effective_max))
+        fixed_demo = india_demo(self.client)
+        if fixed_demo and (decision.get("leverage") != DEMO_LEVERAGE or clamped_lev != DEMO_LEVERAGE
+                           or system_config.max_allowed_leverage < DEMO_LEVERAGE):
+            return {"success":False, "error":"Demo execution requires approved 25x leverage"}
         if clamped_lev != leverage:
             logger.info(f"ExecutionAgent: Clamping requested leverage {leverage}x to {clamped_lev}x (10x-50x dynamic band) for {symbol}.")
             leverage = clamped_lev
@@ -169,10 +192,15 @@ class ExecutionAgent:
             try:
                 lev_res = self.client.set_leverage(symbol, leverage)
                 if lev_res.get("success"):
+                    if fixed_demo and float(lev_res["result"]["leverage"]) != DEMO_LEVERAGE:
+                        return {"success":False, "error":"Exchange did not confirm 25x leverage"}
                     break
             except Exception as e:
                 logger.warning(f"ExecutionAgent: Leverage set attempt {attempt + 1} error: {e}")
             time.sleep(0.5 * (attempt + 1))
+
+        else:
+            return {"success":False, "error":"Could not verify order leverage"}
 
         trade_uid = f"trade_{uuid.uuid4().hex[:8]}"
         is_scale_in = bool(decision.get("is_scale_in", False))

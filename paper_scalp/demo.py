@@ -13,7 +13,7 @@ class Blocked(Exception):
 
 
 class DemoSafety(DeterministicSafetyController):
-    """Separate 1:2 test policy. The normal controller keeps the Render minimum."""
+    """India demo 1:2 policy. Other environments retain their configured minimum."""
     def minimum_rr(self):
         return 2.0
 
@@ -95,7 +95,8 @@ def plan(o, symbol, setup, price):
     require(math.isclose(c.round_to_tick(symbol, price), price, abs_tol=1e-8) and 0 < target < price < stop
             and (price-target)/(stop-price) >= rr-1e-8, "invalid ticks")
     price = c.round_to_tick(symbol,price)
-    return dict(symbol=symbol, side="sell", contracts=1, leverage=10,
+    from src.config import DEMO_LEVERAGE
+    return dict(symbol=symbol, side="sell", contracts=1, leverage=DEMO_LEVERAGE,
                 signal_end=setup["signal"],sideways=setup["sideways"],
                 entry_price=price, stop_loss_price=stop, take_profit_price=target,
                 contract_value=float(product["contract_value"]), atr_14=setup["atr"],
@@ -182,6 +183,9 @@ def submit(o, trade, deadline):
     parent = trade.get("parent")
     portfolio(o,trade["symbol"],parent)
     if parent:
+        pid = c.get_product_id(trade["symbol"])
+        current = result(c._request("GET", f"/v2/products/{pid}/orders/leverage", authenticated=True))
+        require(float(current.get("leverage") or 0)==trade["leverage"],"parent leverage mismatch")
         require(time.time()<deadline and not o.emergency_controller.is_halted()[0],"expired or paused")
         require(c.edit_order(order_id=parent["sl_id"],symbol=trade["symbol"],
                              stop_price=trade["stop_loss_price"]).get("success"), "stop edit failed")

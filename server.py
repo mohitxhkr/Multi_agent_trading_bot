@@ -51,7 +51,14 @@ scanner_status = {
         "updated_at": None,
     },
 }
+from src.config import DEMO_LEVERAGE, india_demo
 _active_orchestrator = None
+
+
+def proposal_history_status():
+    from multiagent_team.proposal_history import ready
+    return ready()
+
 _paper_health = lambda: {"state": "not started"}
 
 _HEALTH_PATHS = frozenset(["/", "/health", "/status", "/ping", "/healthz"])
@@ -185,6 +192,10 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "status": scanner_status["status"],
                 "cycles_completed": scanner_status["cycle_count"],
                 "paper_scalp": _paper_health(),
+                "history_ready": proposal_history_status(),
+                "revision": os.getenv("RENDER_GIT_COMMIT","")[:10],
+                "demo_leverage": DEMO_LEVERAGE if _active_orchestrator and india_demo(_active_orchestrator.client) else None,
+                "entry_symbols": list(_active_orchestrator.symbols) if _active_orchestrator else [],
                 "last_scan": scanner_status["last_scan_time"],
                 "uptime_started": scanner_status["uptime_started"],
                 "diagnostics_mode": diag_mode,
@@ -263,6 +274,8 @@ def run_scanner_loop():
     telegram = TelegramNotifier()
     orchestrator = MultiAgentTradingOrchestrator(client=client, interactive=False)
     _active_orchestrator = orchestrator
+    from multiagent_team import proposal_history
+    proposal_history.start()
 
     # Start dedicated Telegram command listener thread so slash commands (/chart, /status, etc.)
     # are handled instantaneously even while trading cycles or order proposals are active.
@@ -287,7 +300,7 @@ def run_scanner_loop():
         "🤖 <b>[DELTA MULTI-AGENT BOT ONLINE & 24/7 SCANNING]</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "• <b>Status:</b> 🟢 <b>RUNNING ON CLOUD</b>\n"
-        "• <b>Primary Focus:</b> 🌟 <b>BTC, ETH, XAU (Gold)</b>\n"
+        "• <b>Primary Focus:</b> 🌟 <b>BTC, ETH</b>\n"
         "• <b>2-Way Confirmation:</b> ✅ <b>STRICTLY REQUIRED</b>\n"
         "  <i>(Zero trades will execute without your Telegram click)</i>\n"
         "• <b>Trailing Stop Loss:</b> 🛡️ <b>ACTIVE (10s Loop)</b>\n"

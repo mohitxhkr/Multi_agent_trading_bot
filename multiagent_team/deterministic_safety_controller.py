@@ -335,6 +335,8 @@ class DeterministicSafetyController:
             "stop_loss_price": stop_loss,
             "take_profit_price": take_profit,
             "client_order_id": client_order_id,
+            "leverage": leverage,
+            "owner_confirmed": bool(telegram_approval and telegram_approval.get("approved") is True),
             "issued_at": now_ts,
             "expires_at": now_ts + ttl_seconds
         }

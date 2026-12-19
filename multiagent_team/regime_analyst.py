@@ -30,7 +30,7 @@ from src.technical_analysis import (
     evaluate_htf_trend,
     analyze_multi_timeframe
 )
-from multiagent_team.data_validator import MarketDataValidator, closed_candles, inspect_quote
+from multiagent_team.data_validator import MarketDataValidator
 
 logger = logging.getLogger("regime-analyst")
 
@@ -664,7 +664,6 @@ class RegimeAnalystAgent:
         self.client = client
         self.validator = data_validator or MarketDataValidator()
         self.regime_histories: Dict[str, List[str]] = {}
-        self.last_regime_bar = {}
 
     def classify_regime(
         self,
@@ -680,23 +679,17 @@ class RegimeAnalystAgent:
         Directly testable with historical fixtures or mocked data.
         """
         history = self.regime_histories.get(symbol, [])
-        times = (candles_1h or {}).get("t") or []
-        repeated = bool(times and times[-1] == self.last_regime_bar.get(symbol))
         result = classify_market_regime(
             candles_1h=candles_1h,
             candles_15m=candles_15m,
             candles_5m=candles_5m,
             symbol=symbol,
-            regime_history=history[:-1] if repeated else history,
+            regime_history=history,
             candles_4h=candles_4h,
             candles_1d=candles_1d
         )
         # Update rolling regime history
-        if repeated:
-            return result
         if result.get("regime") and result["regime"] != "UNKNOWN":
-            if times:
-                self.last_regime_bar[symbol] = times[-1]
             history.append(result["regime"])
             if len(history) > 10:
                 history.pop(0)
@@ -708,16 +701,14 @@ class RegimeAnalystAgent:
         self,
         symbol: str,
         resolution: str = "60",
-        candles_5m: Optional[Dict[str, Any]] = None,
-        *,
-        candle_cutoff: Optional[int] = None,
+        candles_5m: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         Analyze price action, indicators, and market regime with multi-timeframe confluence:
         1H, 15M, 5M (if available), 4H, Daily, and Weekly.
         """
         logger.info(f"RegimeAnalyst: Fetching 15m, 1H, 4H, Daily & Weekly structure for {symbol}...")
-        now = int(time.time()) if candle_cutoff is None else candle_cutoff
+        now = int(time.time())
 
         # If no exchange client provided, fail closed with UNKNOWN
         if not self.client:
@@ -733,26 +724,17 @@ class RegimeAnalystAgent:
             }
 
         # 1. 15-Minute Candles (Structural Timeframe - 400 bars for statistical stability)
-        candles_15m_res = self.client.get_candles(symbol, resolution="15", from_time=now - (900 * 401), to_time=now)
+        candles_15m_res = self.client.get_candles(symbol, resolution="15", from_time=now - (900 * 400), to_time=now)
         candles_15m = candles_15m_res.get("result", {}) if candles_15m_res.get("success") else None
 
-        candles_15m = closed_candles(candles_15m, 900, now)
         if candles_15m:
             val_15 = self.validator.validate_candlestick_data(symbol, candles_15m, resolution="15", min_bars_required=20)
             if not val_15["is_valid"]:
                 logger.warning(f"RegimeAnalyst: 15m candles failed validation for {symbol}: {val_15['issues']}")
                 candles_15m = None
 
-        if not candles_15m:
-            return {"symbol": symbol, "status": "INVALID", "regime": "UNKNOWN",
-                    "error": "Missing or invalid closed 15m candles"}
-        if candle_cutoff is not None and int(candles_15m["t"][-1]) + 900 != now - now % 900:
-            logger.warning("Missing expected 15m close for %s at %s", symbol, now - now % 900)
-            return {"symbol": symbol, "status": "INVALID", "regime": "UNKNOWN",
-                    "error": "Missing latest completed 15m candle for this scan"}
-
         # 2. 1-Hour Candles (Macro Direction & Volatility Timeframe - 200 bars)
-        candles_1h_res = self.client.get_candles(symbol, resolution="60", from_time=now - (3600 * 201), to_time=now)
+        candles_1h_res = self.client.get_candles(symbol, resolution="60", from_time=now - (3600 * 200), to_time=now)
         if not candles_1h_res.get("success"):
             err_msg = str(candles_1h_res.get("error", "Failed to fetch 1H candlestick data"))
             return {
@@ -766,7 +748,7 @@ class RegimeAnalystAgent:
                 "status": "INVALID"
             }
 
-        candles_1h = closed_candles(candles_1h_res.get("result"), 3600, now)
+        candles_1h = candles_1h_res.get("result", {})
         val_1h = self.validator.validate_candlestick_data(symbol, candles_1h, resolution="60", min_bars_required=20)
         if not val_1h["is_valid"]:
             return {
@@ -785,6 +767,10 @@ class RegimeAnalystAgent:
             try:
                 candles_5m_res = self.client.get_candles(symbol, resolution="5")
                 candles_5m = candles_5m_res.get("result", {}) if (candles_5m_res and candles_5m_res.get("success")) else None
+                if candles_5m:
+                    val_5 = self.validator.validate_candlestick_data(symbol, candles_5m, resolution="5", min_bars_required=15)
+                    if not val_5["is_valid"]:
+                        candles_5m = None
             except Exception as e:
                 logger.debug(f"RegimeAnalyst: 5m fetch optional fallback: {e}")
                 candles_5m = None
@@ -799,17 +785,6 @@ class RegimeAnalystAgent:
         candles_1w_res = self.client.get_candles(symbol, resolution="W")
         candles_1w = candles_1w_res.get("result", {}) if candles_1w_res.get("success") else None
 
-        def verified(data, resolution, minimum):
-            bars = closed_candles(data, MarketDataValidator.RESOLUTION_SECONDS[resolution], now)
-            if bars and self.validator.validate_candlestick_data(symbol, bars, resolution, minimum)["is_valid"]:
-                return bars
-            return None
-
-        candles_5m = verified(candles_5m, "5", 15)
-        candles_4h = verified(candles_4h, "240", 20)
-        candles_1d = verified(candles_1d, "D", 20)
-        candles_1w = verified(candles_1w, "W", 2)
-
         # Level-2 Order Book
         orderbook_res = self.client.get_orderbook(symbol)
         orderbook_data = orderbook_res.get("result") if (orderbook_res and orderbook_res.get("success")) else None
@@ -822,33 +797,28 @@ class RegimeAnalystAgent:
             candles_1w=candles_1w,
             candles_15m=candles_15m,
             symbol=symbol,
-            closed_periods=True,
             orderbook=orderbook_data
         )
         analysis["symbol"] = symbol.upper()
         analysis["resolution"] = resolution
-        analysis["current_price"] = float(candles_15m["c"][-1])
         analysis["_raw_candles_15m"] = candles_15m
         analysis["_raw_candles_1h"] = candles_1h
         analysis["_raw_candles_5m"] = candles_5m
 
         # Live Ticker Ingestion
-        ticker_res = self.client.get_ticker(symbol) or {}
-        tick = ticker_res.get("result") if ticker_res.get("success") else None
-        # Quotes remain live even if the batch straddles a candle close.
-        quote, issue = inspect_quote(tick, time.time())
-        if not ticker_res.get("success"):
-            issue = "rate_limited" if ticker_res.get("status_code") == 429 else "ticker_request_failed"
-        elif quote and not self.validator.validate_ticker_data(symbol, tick)["is_valid"]:
-            issue = "invalid_mark_or_spot"
-        analysis["quote_valid"] = issue is None
-        if issue:
-            analysis["quote_issue"] = issue
-        if analysis["quote_valid"]:
-            analysis.update(quote)
-            analysis["open_interest"] = tick.get("oi_contracts", tick.get("oi"))
-            analysis["funding_rate"] = float(tick.get("funding_rate") or 0.0)
-            analysis["price_change_24h_pct"] = float(tick.get("ltp_change_24h") or 0)
+        ticker_res = self.client.get_ticker(symbol)
+        if ticker_res.get("success"):
+            tick = ticker_res.get("result")
+            if isinstance(tick, dict):
+                tick_val = self.validator.validate_ticker_data(symbol, tick)
+                if tick_val["is_valid"]:
+                    analysis["mark_price"] = float(tick.get("mark_price") or analysis.get("current_price", 0))
+                    analysis["open_interest"] = tick.get("oi_contracts")
+                    analysis["funding_rate"] = float(tick.get("funding_rate") or 0.0)
+                    analysis["bid_price"] = float(tick.get("bid") or 0.0)
+                    analysis["ask_price"] = float(tick.get("ask") or 0.0)
+                    if analysis["bid_price"] > 0 and analysis["ask_price"] > 0:
+                        analysis["spread_pct"] = round((analysis["ask_price"] - analysis["bid_price"]) / analysis["bid_price"] * 100, 3)
 
         # Execute Deterministic 9-Regime Classification
         regime_meta = self.classify_regime(
@@ -871,7 +841,7 @@ class RegimeAnalystAgent:
         analysis["regime_transition"] = regime_meta["regime_transition"]
         analysis["supporting_evidence"] = regime_meta["supporting_evidence"]
         analysis["conflicting_evidence"] = regime_meta["conflicting_evidence"]
-        analysis["signal_timestamp"] = candles_15m["t"][-1] + 900
+        analysis["data_timestamp"] = regime_meta["data_timestamp"]
         analysis["is_provisional"] = regime_meta["is_provisional"]
         analysis["reason"] = regime_meta["reason"]
         analysis["status"] = regime_meta["status"]
@@ -883,10 +853,8 @@ class RegimeAnalystAgent:
         Analyze watchlist and compute aggregate market breadth, volatility temperature, and BTC anchor.
         """
         results = {}
-        # All symbols must use the same completed bars for market breadth.
-        candle_cutoff = int(time.time())
         for sym in symbols:
-            res = self.analyze_symbol(sym, resolution, candle_cutoff=candle_cutoff)
+            res = self.analyze_symbol(sym, resolution)
             if "error" not in res:
                 results[sym] = res
 
@@ -912,36 +880,31 @@ class RegimeAnalystAgent:
         cvd_bullish_count = 0
         obi_bullish_count = 0
         total_valid = 0
-        macd_n = vwap_n = cvd_n = obi_n = 0
         funding_rates = []
         spreads = []
         atr_pcts = []
 
         for s_data in results.values():
             c_price = s_data.get("current_price", 0.0)
-            ema20 = s_data.get("ema_21", s_data.get("ema_20", 0.0))
+            ema20 = s_data.get("ema_20", 0.0)
             if c_price > 0 and ema20 > 0:
                 total_valid += 1
                 if c_price >= ema20:
                     above_ema_count += 1
 
             m_info = s_data.get("macd", {})
-            macd_n += bool(m_info)
             if m_info.get("histogram", 0) > 0 or "BULLISH" in m_info.get("bias", ""):
                 macd_bullish_count += 1
 
             vwap_p = s_data.get("vwap", 0.0)
-            vwap_n += c_price > 0 and vwap_p > 0
             if c_price > 0 and vwap_p > 0 and c_price >= vwap_p:
                 vwap_above_count += 1
 
             cvd_info = s_data.get("cvd", {})
-            cvd_n += bool(cvd_info)
             if cvd_info.get("cvd_trend") == "RISING_ACCUMULATION" or cvd_info.get("current_cvd", 0) > 0:
                 cvd_bullish_count += 1
 
             obi_info = s_data.get("order_book_imbalance", {})
-            obi_n += bool(obi_info)
             if obi_info.get("obi_ratio", 0) > 0.05 or obi_info.get("imbalance_status") == "HEAVY_BID_IMBALANCE":
                 obi_bullish_count += 1
 
@@ -957,10 +920,10 @@ class RegimeAnalystAgent:
                 atr_pcts.append(ap)
 
         breadth_pct = round((above_ema_count / total_valid * 100.0), 1) if total_valid > 0 else 50.0
-        macd_breadth_pct = round((macd_bullish_count / macd_n * 100.0), 1) if macd_n > 0 else 50.0
-        vwap_breadth_pct = round((vwap_above_count / vwap_n * 100.0), 1) if vwap_n > 0 else 50.0
-        cvd_breadth_pct = round((cvd_bullish_count / cvd_n * 100.0), 1) if cvd_n > 0 else 50.0
-        obi_breadth_pct = round((obi_bullish_count / obi_n * 100.0), 1) if obi_n > 0 else 50.0
+        macd_breadth_pct = round((macd_bullish_count / total_valid * 100.0), 1) if total_valid > 0 else 50.0
+        vwap_breadth_pct = round((vwap_above_count / total_valid * 100.0), 1) if total_valid > 0 else 50.0
+        cvd_breadth_pct = round((cvd_bullish_count / total_valid * 100.0), 1) if total_valid > 0 else 50.0
+        obi_breadth_pct = round((obi_bullish_count / total_valid * 100.0), 1) if total_valid > 0 else 50.0
         avg_spread = round(sum(spreads) / len(spreads), 3) if spreads else 0.04
         market_liquidity_state = "PRIME_LIQUIDITY" if avg_spread <= 0.05 else ("NORMAL_LIQUIDITY" if avg_spread <= 0.12 else "ILLIQUID_CAUTION")
 

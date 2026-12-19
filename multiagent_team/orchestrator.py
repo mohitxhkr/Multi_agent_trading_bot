@@ -10,10 +10,6 @@ import os
 import time
 import json
 import threading
-from html import escape
-import math
-from src.config import system_config
-from src.trade_policy import execution_costs, reserved_cost
 import logging
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -21,13 +17,12 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
-from src.delta_client import DeltaExchangeClient, account_error, verified_positions
+from src.delta_client import DeltaExchangeClient
 from src.risk_manager import RiskManager
 from src.state_manager import StateManager
 from src.emergency_controller import EmergencyController
 from src.monitoring import SystemMonitor
 from multiagent_team.data_validator import MarketDataValidator
-from multiagent_team.venue_pricing import align_bracket, demo_quote, demo_execution_plan, fresh_quote
 from multiagent_team.regime_analyst import RegimeAnalystAgent
 from multiagent_team.exposure_coach import ExposureCoachAgent
 from multiagent_team.news_sentiment_agent import NewsSentimentAgent
@@ -77,7 +72,6 @@ class MultiAgentTradingOrchestrator:
         self.telegram_bot = TelegramConfirmationBot()
         self.telegram_bot._active_orchestrator = self
 
-        target_rr_ratio = max(system_config.min_reward_to_risk, target_rr_ratio)
         self.risk_manager = RiskManager(
             max_risk_per_trade_pct=float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.02")),
             max_dollar_risk_per_trade=float(os.getenv("MAX_DOLLAR_RISK_PER_TRADE", "25.00")),
@@ -97,125 +91,15 @@ class MultiAgentTradingOrchestrator:
         self.safety_controller = DeterministicSafetyController(risk_manager=self.risk_manager, state_manager=self.state_manager)
         self.execution_agent = ExecutionAgent(self.client, state_manager=self.state_manager, telegram=self.telegram)
         self.portfolio_monitor = PortfolioMonitorAgent(self.client)
-        self.adaptive_learner = self.strategy_agent.adaptive_learner
+        self.adaptive_learner = AdaptiveLearningEngine()
         self.performance_coach = PerformanceCoachAgent(state_manager=self.state_manager)
-        self.trailing_stop_manager = TrailingStopManager(client=self.client, telegram=self.telegram,
-            risk_manager=self.risk_manager, learner=self.adaptive_learner)
+        self.trailing_stop_manager = TrailingStopManager(client=self.client, telegram=self.telegram)
 
         raw_symbols = os.getenv("DEFAULT_SYMBOLS", "BTCUSD,ETHUSD,SOLUSD,XRPUSD,DOGEUSD,ADAUSD")
         self.symbols = symbols or [s.strip().upper() for s in raw_symbols.split(",") if s.strip()]
         self.interactive = interactive
         self.leverage = leverage
         self._recent_proposals = self._get_proposal_cooldowns()
-
-        self._trend_orderflow_rejections: Dict[str, Dict[str, str]] = {}
-
-    def _apply_trend_orderflow_gate(
-        self,
-        candidates: List[Dict[str, Any]],
-        scan_results: Dict[str, Any],
-        allow_scale_in: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """
-        Shared Multi-Timeframe Trend & Order-Flow Quality Gate used by BOTH the automatic scanner
-        and the Telegram /trade scan to ensure setups align with 1H+4H trend, 15m MACD,
-        candlestick footprint order flow, volume (>= 0.90x), and confluence score (>= 93).
-        - Explicitly preserves scale-in candidates when allow_scale_in=True.
-        - Rejects individual candidates missing footprint data instead of bypassing the batch.
-        - Never coerces a 0.0 vol_ratio to 1.0.
-        - Preserves bare mocked candidates in unit tests where symbols_data has no footprint context.
-        """
-        self._trend_orderflow_rejections = {}
-        if not candidates:
-            return []
-
-        symbols_data = scan_results.get("symbols_data") or {}
-        has_real_scan_ctx = any(
-            isinstance(symbols_data.get(c.get("symbol", "")), dict)
-            and (
-                "candlestick_footprints" in (symbols_data.get(c.get("symbol", "")) or {})
-                or "_raw_candles_15m" in (symbols_data.get(c.get("symbol", "")) or {})
-            )
-            for c in candidates
-        ) or any(c.get("candlestick_footprints_profile") for c in candidates)
-        if not has_real_scan_ctx:
-            return candidates
-
-        ed_qualified: List[Dict[str, Any]] = []
-        for c in candidates:
-            sym_c = c.get("symbol", "")
-            if allow_scale_in and c.get("is_scale_in"):
-                ed_qualified.append(c)
-                continue
-
-            fp_c = c.get("candlestick_footprints_profile")
-            if not isinstance(fp_c, dict) or not fp_c:
-                reason_msg = f"Missing candlestick footprint data for {sym_c}"
-                self._trend_orderflow_rejections[sym_c] = {"gate": "MISSING_FOOTPRINT_DATA", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("MISSING_FOOTPRINT_DATA", sym_c, reason_msg)
-                logger.info(f"Trend & Order-Flow Gate rejected {sym_c}: {reason_msg}")
-                continue
-
-            sd_c = str(c.get("side") or "").lower()
-            fp_bias_c = str(fp_c.get("bias") or "NEUTRAL").upper()
-            try:
-                raw_score = c.get("score")
-                sc_c = float(raw_score) if raw_score is not None else 0.0
-                raw_vol = fp_c.get("vol_ratio")
-                fp_vol_c = float(raw_vol) if raw_vol is not None else 0.0
-            except (TypeError, ValueError):
-                reason_msg = f"Malformed numeric score or vol_ratio for {sym_c}"
-                self._trend_orderflow_rejections[sym_c] = {"gate": "INVALID_SETUP_METRICS", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("INVALID_SETUP_METRICS", sym_c, reason_msg)
-                logger.info(f"Trend & Order-Flow Gate rejected {sym_c}: {reason_msg}")
-                continue
-            if not (math.isfinite(sc_c) and math.isfinite(fp_vol_c)):
-                reason_msg = f"Non-finite score or vol_ratio for {sym_c}"
-                self._trend_orderflow_rejections[sym_c] = {"gate": "INVALID_SETUP_METRICS", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("INVALID_SETUP_METRICS", sym_c, reason_msg)
-                logger.info(f"Trend & Order-Flow Gate rejected {sym_c}: {reason_msg}")
-                continue
-
-            sym_scan = symbols_data.get(sym_c, {})
-            h1_reg_c = str(sym_scan.get("regime") or "").upper()
-            h1_dir_c = str(sym_scan.get("directional_bias") or h1_reg_c).upper()
-            h4_reg_c = str(((sym_scan.get("macro_4h") or {}).get("regime")) or "").upper()
-            macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
-            is_tier1 = sym_c in ("BTCUSD", "ETHUSD")
-            strat_upper_c = str(c.get("strategy_name") or "").upper()
-            is_sweep_c = "SWEEP" in strat_upper_c
-            is_impulse_c = "IMPULSE_SCALP" in strat_upper_c
-            is_fvg_c = "FVG" in strat_upper_c
-            htf_ok = (
-                (sd_c == "buy" and ("BULLISH" in h1_dir_c or "UP" in h1_reg_c))
-                or (sd_c == "sell" and ("BEARISH" in h1_dir_c or "DOWN" in h1_reg_c))
-            )
-            h4_ok = (
-                (not h4_reg_c or h4_reg_c == "UNKNOWN" or "NEUTRAL" in h4_reg_c)
-                or (sd_c == "buy" and ("BULLISH" in h4_reg_c or "UP" in h4_reg_c))
-                or (sd_c == "sell" and ("BEARISH" in h4_reg_c or "DOWN" in h4_reg_c))
-            )
-            fp_delta_c = float(fp_c.get("delta_pct") or 0.0)
-            fp_ok = (
-                (sd_c == "buy" and fp_bias_c in ("BULLISH", "NEUTRAL"))
-                or (sd_c == "sell" and fp_bias_c in ("BEARISH", "NEUTRAL"))
-            )
-            macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
-            min_sc_ed = 95 if (is_impulse_c or is_fvg_c) else 93
-            min_vol_ed = 1.50 if is_impulse_c else 0.90
-
-            if is_tier1 and htf_ok and h4_ok and fp_ok and macd_ok and sc_c >= min_sc_ed and fp_vol_c >= min_vol_ed:
-                ed_qualified.append(c)
-            else:
-                reason_msg = (
-                    f"Trend & Order-Flow Gate rejected {sym_c} {sd_c.upper()} (CryptoTier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
-                    f"1H={htf_ok}, 4H={h4_ok}, Footprint={fp_bias_c}(Delta={fp_delta_c:+.1f}%), MACD={macd15_c}, Vol={fp_vol_c:.2f}x/{min_vol_ed:.2f}x)"
-                )
-                self._trend_orderflow_rejections[sym_c] = {"gate": "TREND_ORDERFLOW_VETO", "reason": reason_msg}
-                self.system_monitor.record_trade_rejection("TREND_ORDERFLOW_VETO", sym_c, reason_msg)
-                logger.info(reason_msg)
-
-        return ed_qualified
 
     def _get_proposal_cooldowns(self) -> Dict[str, float]:
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state", "proposal_cooldowns.json")
@@ -257,16 +141,15 @@ class MultiAgentTradingOrchestrator:
 
         symbols_data = scan_results.get("symbols_data", {})
         pos_res = self.client.get_positions()
-        active_pos = verified_positions(pos_res)
+        active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0] if pos_res.get("success") else []
         orders_res = self.client.get_open_orders()
-        open_orders = orders_res.get("result") if orders_res.get("success") else None
+        open_orders = orders_res.get("result", []) if orders_res.get("success") else []
 
         lines = [
             "📡 <b>[DELTA 24/7 LIVE SCANNER PULSE]</b>",
             "━━━━━━━━━━━━━━━━━━━━━━",
             "• <b>Status:</b> 🟢 <b>SCANNING 24/7 ON CLOUD</b>",
-            f"• <b>Active Positions:</b> <b>{len(active_pos) if active_pos is not None else 'Unknown'}</b> | "
-            f"<b>Open Orders:</b> <b>{len(open_orders) if isinstance(open_orders, list) else 'Unknown'}</b>"
+            f"• <b>Active Positions:</b> <b>{len(active_pos)}</b> | <b>Open Orders:</b> <b>{len(open_orders)}</b>"
         ]
 
         posture_state = self.exposure_coach.load_cached_posture() or {}
@@ -449,12 +332,9 @@ class MultiAgentTradingOrchestrator:
         try:
             levels_card = self.format_market_levels_telegram()
             if hasattr(self.telegram, "broadcast_message"):
-                sent = self.telegram.broadcast_message(levels_card, parse_mode="HTML", topic="levels")
+                self.telegram.broadcast_message(levels_card, parse_mode="HTML", topic="levels")
             else:
-                sent = self.telegram.send_message(levels_card, parse_mode="HTML")
-            if not sent:
-                logger.warning("No Telegram acknowledgement for daily levels, leaving slot pending")
-                return False
+                self.telegram.send_message(levels_card, parse_mode="HTML")
 
             # Also generate and broadcast BTC 15m Candlestick Chart
             try:
@@ -589,11 +469,11 @@ class MultiAgentTradingOrchestrator:
             return None
 
         sym_raw = (scan_results.get("symbols_data", {}) or {}).get(symbol, {})
-        analysis = sym_raw.get("analysis", sym_raw) if isinstance(sym_raw, dict) else {}
+        analysis = sym_raw.get("analysis", {}) if isinstance(sym_raw, dict) else {}
         if not analysis:
             analysis = self.regime_analyst.analyze_symbol(symbol, resolution="15")
 
-        if not isinstance(analysis, dict) or "error" in analysis or analysis.get("quote_valid") is False:
+        if not isinstance(analysis, dict) or "error" in analysis:
             return None
 
         # Check posture gate
@@ -692,8 +572,8 @@ class MultiAgentTradingOrchestrator:
 
             alert_key = f"{sym}_{status}"
             last_alert_time = posted_alerts.get(alert_key, 0)
-            # 4-hour cooldown (14400s) to prevent Pre-Trade Radar spam
-            if now_ts - last_alert_time < 14400:
+            # 45-minute cooldown (2700s) to prevent spam
+            if now_ts - last_alert_time < 2700:
                 continue
 
             price = float(d.get("mark_price") or d.get("current_price") or 0.0)
@@ -709,16 +589,6 @@ class MultiAgentTradingOrchestrator:
                 dist_pct = kla.get("distance_to_breakdown_pct", 0.0)
                 dir_emoji = "🔴 BEARISH BREAKDOWN"
                 dir_tag = "SUPPORT FLOOR"
-
-            # Only alert when price is genuinely on the verge of breaking out/down (<= 0.35% away) and trend-aligned
-            if abs(float(dist_pct or 0.0)) > 0.35:
-                continue
-            side_val_pre = "buy" if status == "TESTING_BREAKOUT" else "sell"
-            sym_ctx_pre = d if isinstance(d, dict) else {}
-            if self._is_counter_trend_direction(side_val_pre, sym_ctx_pre):
-                continue
-            if self._check_exposure_posture_gate(posture_data, symbol=sym, side=side_val_pre):
-                continue
 
             of = kla.get("order_flow", {})
             cvd_t = of.get("cvd_trend", "NEUTRAL")
@@ -748,7 +618,6 @@ class MultiAgentTradingOrchestrator:
 
             try:
                 sent = False
-                candles = None
                 # Attach live candlestick chart with clear UP/DOWN for LONG/SHORT indication
                 try:
                     from src.candlestick_chart import generate_candlestick_chart
@@ -774,7 +643,7 @@ class MultiAgentTradingOrchestrator:
                         elif hasattr(self.telegram, "send_photo"):
                             sent = self.telegram.send_photo(chart_path, caption=msg)
                 except Exception as ce:
-                    logger.warning(f"Could not attach candlestick chart to pre-trade radar alert: {ce}")
+                    logger.debug(f"Could not attach candlestick chart to pre-trade radar alert: {ce}")
 
                 if not sent:
                     if hasattr(self.telegram, "broadcast_message"):
@@ -806,7 +675,7 @@ class MultiAgentTradingOrchestrator:
                                 logger.info(f"Level breakout proposal {sym} {side_val.upper()} vetoed by Exposure Coach ({posture_veto[0]}): {posture_veto[1]}")
                                 continue
 
-                            if sl_p > 0 and tp_p > 0 and price > 0 and sym_ctx.get("quote_valid") is not False:
+                            if sl_p > 0 and tp_p > 0 and price > 0:
                                 b_cand = {
                                     "symbol": sym,
                                     "side": side_val,
@@ -814,7 +683,7 @@ class MultiAgentTradingOrchestrator:
                                     "stop_loss_price": sl_p,
                                     "take_profit_price": tp_p,
                                     "planned_rr_ratio": planned_rr,
-                                    "strategy_name": f"Level_{'Breakout' if side_val == 'buy' else 'Breakdown'}_{side_val.upper()}_Scalp",
+                                    "strategy_name": f"Level_Breakout_{side_val.upper()}_Scalp",
                                     "thesis": f"🚨 [KEY LEVEL BREAKOUT/BREAKDOWN RADAR] {sym} testing key level ${lvl:,.2f} ({dist_pct:+.2f}%)",
                                     "score": 88,
                                     "conviction_tier": "BREAKOUT_MOMENTUM",
@@ -827,14 +696,13 @@ class MultiAgentTradingOrchestrator:
                                 }
                                 c15_lvl = sym_ctx.get("_raw_candles_15m") or candles
                                 c1h_lvl = sym_ctx.get("_raw_candles_1h")
-                                c5m_lvl = sym_ctx.get("_raw_candles_5m")
-                                tm_res = self._screen_history(b_cand, c15_lvl, c1h_lvl, candles_5m=c5m_lvl)
-                                tm_res = dict(tm_res, advisory=True)
+                                tm_res = self.time_machine.simulate_setup(b_cand, candles_15m=c15_lvl, candles_1h=c1h_lvl)
                                 b_cand["time_machine"] = tm_res
                                 if not tm_res.get("passed"):
-                                    logger.info(f"Level breakout proposal {sym} {side_val.upper()} TM advisory (non-blocking): {tm_res.get('reason')}")
+                                    logger.info(f"Level breakout proposal {sym} {side_val.upper()} vetoed by Time Machine (low win rate/edge): {tm_res.get('reason')}")
+                                    continue
 
-                                decision = self._evaluate_risk(b_cand, posture_data)
+                                decision = self.risk_gatekeeper.evaluate_candidate(b_cand)
                                 for k, v in b_cand.items():
                                     if k not in decision or decision[k] is None:
                                         decision[k] = v
@@ -849,6 +717,12 @@ class MultiAgentTradingOrchestrator:
                                         if hasattr(sentiment_report, "model_dump")
                                         else sentiment_report.dict()
                                     )
+
+                                stop_dist = abs(price - sl_p)
+                                needed_liq_buffer = stop_dist * 3.5
+                                liq_price = round(price - needed_liq_buffer, 2) if side_val == "buy" else round(price + needed_liq_buffer, 2)
+                                decision["estimated_liquidation_price"] = liq_price
+                                decision["liq_distance_pct"] = round(abs(price - liq_price) / price * 100.0, 2)
 
                                 threading.Thread(
                                     target=self._execute_proposal_flow,
@@ -870,122 +744,6 @@ class MultiAgentTradingOrchestrator:
 
         return alerts_sent
 
-    def _evaluate_risk(self, candidate, posture):
-        # Keep internal position records out of Telegram and the journal.
-        tracked = getattr(self.trailing_stop_manager, "state", {})
-        if tracked.get(candidate["symbol"], {}).get("pending_exit"):
-            return {"gate_decision": "REJECTED", "reason": "Previous trade awaiting fill reconciliation"}
-        if candidate.get("is_scale_in"):
-            candidate["scale_in_parent"] = {
-                **(candidate.get("scale_in_parent") or {}),
-                "trade_id": tracked.get(candidate["symbol"], {}).get("trade_id"),
-            }
-        if self.client.india_demo_with_live_data is True:
-            try:
-                candidate = demo_execution_plan(self.client, candidate, self.risk_manager.min_reward_to_risk)
-            except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
-                return {"gate_decision": "REJECTED", "reason": f"Testnet pricing failed: {exc}"}
-            except Exception as exc:
-                return {"gate_decision": "REJECTED", "reason": f"Testnet quote unavailable ({type(exc).__name__})"}
-        return self.risk_gatekeeper.evaluate_candidate({
-            **candidate, "exposure_posture": posture or {},
-            "tracked_positions": tracked,
-        })
-
-    def _screen_history(self, candidate, candles15, hourly, candles_5m=None):
-        """Freeze tick-aligned geometry before historical validation and sizing."""
-        sym = candidate["symbol"]
-        try:
-            info = self.client.get_market_product_info(sym)
-            if isinstance(info, dict) and info.get("tick_size"):
-                align_bracket(candidate, info, self.risk_manager.min_reward_to_risk)
-            elif self.client.india_demo_with_live_data is True:
-                return {"passed": False, "reason": "Missing live product tick"}
-        except (ValueError, ArithmeticError, TypeError, KeyError) as exc:
-            return {"passed": False, "reason": f"Invalid market price or tick: {exc}"}
-        result = self.time_machine.simulate_setup(
-            candidate, candles_15m=candles15, candles_1h=hourly, candles_5m=candles_5m
-        )
-        logger.info("History %s %s %s spread_pct=%s score=%s passed=%s samples=%s net_ev=%s oos_ev=%s days=%s regime=%s recent_ev=%s ci=%s funding_missing=%s minute_bars=%s",
-                    sym, candidate.get("side"), candidate.get("strategy_id") or candidate.get("strategy_name"),
-                    candidate.get("spread_pct"), candidate.get("score"), result.get("passed"),
-                    result.get("sample_size"), result.get("expected_value_r"), result.get("oos_expected_value_r"),
-                    result.get("lookback_days"), result.get("regime"), result.get("recent_expected_value_r"),
-                    result.get("bootstrap_ci_net_ev"), result.get("missing_funding"), result.get("minute_bars_used"))
-        return result
-
-    def _fresh_safety(self, trade, approved=False):
-        """Re-read account and venue quote on both sides of the human confirmation."""
-        def veto(reason):
-            logger.warning("Preflight veto on %s: %s", trade.get("symbol"), reason)
-            return {"passed": False, "failure_code": "PREFLIGHT_VETO", "reason": reason}
-
-        try:
-            symbol = trade["symbol"]
-            pos = self.client.get_positions()
-            wallet = self.client.get_wallet_balances()
-            positions = verified_positions(pos)
-            if positions is None or not wallet.get("success"):
-                return veto("Unable to verify positions or balance")
-            if self.emergency_controller.is_halted()[0]:
-                return veto("Emergency halt active")
-            balances = [b for b in wallet["result"] if b.get("asset_symbol") in ("USD", "USDT")]
-            if not balances:
-                return veto("No collateral balance reported")
-            balance = max(balances, key=lambda b: float(b["balance"]))
-            equity = float(balance["balance"])
-            available = float(balance["available_balance"])
-            if not math.isfinite(equity) or equity <= 0:
-                return veto("Invalid collateral balance")
-            if not math.isfinite(available) or available < float(trade.get("required_margin_usd", 0)):
-                return veto("Insufficient available margin")
-            snapshot = sorted((p.get("product_symbol") or p.get("symbol"), float(p["size"])) for p in positions)
-            if "positions_at_sizing" in trade and trade["positions_at_sizing"] != snapshot:
-                return veto("Portfolio changed since sizing")
-            if approved and trade.get("_positions_at_proposal") != snapshot:
-                return veto("Positions changed during confirmation. Request a fresh proposal.")
-            if not approved:
-                trade["_positions_at_proposal"] = snapshot
-            posture = trade.get("exposure_posture") or {}
-            if "exposure_ceiling_pct" in posture:
-                margin = sum(abs(float(p.get("margin") or 0.0)) for p in positions) + float(trade["required_margin_usd"])
-                if margin > equity * float(posture["exposure_ceiling_pct"]) / 100 + 0.005:
-                    return veto("Exposure coach margin cap exceeded")
-            try:
-                if trade.get("market_signal"):
-                    quote = demo_quote(self.client, symbol, trade["side"], trade["market_signal"])
-                elif self.client.india_demo_with_live_data is True:
-                    return veto("Missing original signal for testnet execution")
-                else:
-                    quote = fresh_quote(self.client, symbol, execution=True)
-            except ValueError as exc:
-                return veto(str(exc))
-            sign = 1 if trade["side"] == "buy" else -1
-            price = quote["ask_price"] if sign == 1 else quote["bid_price"]
-            entry = float(trade["entry_price"])
-            distance = sign * (price - trade["stop_loss_price"])
-            reward = sign * (trade["take_profit_price"] - price)
-            if abs(price - entry) * 100 > entry * system_config.max_price_drift_pct:
-                return veto("Execution venue price changed. Re-scan required.")
-            if distance <= 0 or reward + 1e-9 < distance * self.risk_manager.min_reward_to_risk:
-                return veto("Executable price no longer meets the approved reward/risk")
-            reserve = reserved_cost(trade)
-            if "risk_cost_rate" in trade:
-                current_costs = execution_costs(symbol, quote["spread_pct"], self.client.get_product_info(symbol))
-                reserve = max(reserve, current_costs.risk_rate(price, trade["stop_loss_price"]))
-            risk = trade["contracts"] * trade["contract_value"] * (distance + price * reserve)
-            pct = min(system_config.max_risk_per_trade_pct, self.risk_manager.max_risk_per_trade_pct,
-                      trade.get("risk_fraction_limit", 1.0))
-            if risk > min(trade["risk_budget"], equity * pct - trade.get("parent_risk", 0)) + 1e-9:
-                return veto("Executable price exceeds approved risk")
-            if sign * (price - trade["estimated_liquidation_price"]) + 1e-9 < system_config.liquidation_buffer_multiple * distance:
-                return veto("Insufficient liquidation buffer at executable price")
-            return self.safety_controller.validate_and_issue_token(
-                trade_setup=trade, account_equity=equity, active_positions=positions, market_data=quote,
-                telegram_approval={"approved": True, "expired": False} if approved else None)
-        except Exception as exc:
-            return veto(f"Unable to verify current trading conditions ({type(exc).__name__})")
-
     def _execute_proposal_flow(self, trade: Dict[str, Any], chat_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Thread-safe execution flow for a trade proposal card:
@@ -996,15 +754,30 @@ class MultiAgentTradingOrchestrator:
         try:
             sym = trade.get("symbol", "")
 
-            # 0. Advisory Time Machine check (non-blocking for both fresh and scale-in setups)
+            # 0. Defense-in-depth Time Machine Win-Rate Guard (blocks low win-rate automatic/scale-in proposals)
             tm_meta = trade.get("time_machine")
-            if isinstance(tm_meta, dict) and tm_meta and not tm_meta.get("passed"):
-                tm_meta = dict(tm_meta, advisory=True)
-                trade["time_machine"] = tm_meta
-                logger.info(f"Orchestrator: Candidate {sym} TM advisory (non-blocking): {tm_meta.get('reason')}")
+            if isinstance(tm_meta, dict) and tm_meta:
+                if not tm_meta.get("passed"):
+                    tm_reason = tm_meta.get("reason") or "Time Machine historical simulation rejected setup."
+                    logger.info(f"Orchestrator: Candidate {sym} vetoed in background by Time Machine guard ({tm_reason}). Proposal suppressed.")
+                    return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": tm_reason}
 
             # 1. Background Pre-Validation by Safety Controller & Agents BEFORE Telegram proposal
-            pre_safety = self._fresh_safety(trade)
+            pos_res = self.client.get_positions()
+            active_pos = [p for p in pos_res.get("result", []) if abs(float(p.get("size", 0))) > 0] if pos_res.get("success") else []
+            wallet_res = self.client.get_wallet_balances()
+            tot_equity = 1000.0
+            if wallet_res.get("success"):
+                for b in wallet_res.get("result", []):
+                    if b.get("asset_symbol") in ["USDT", "USD"]:
+                        tot_equity = float(b.get("balance", 1000.0))
+
+            pre_safety = self.safety_controller.validate_and_issue_token(
+                trade_setup=trade,
+                account_equity=tot_equity,
+                active_positions=active_pos,
+                telegram_approval=None
+            )
             if not pre_safety.get("passed"):
                 code = pre_safety.get("failure_code", "SAFETY_VETO")
                 reason = pre_safety.get("reason", "Safety check failed")
@@ -1026,13 +799,16 @@ class MultiAgentTradingOrchestrator:
                 execute_now = choice in ["y", "yes"]
 
             if not execute_now:
-                if trade.get("telegram_delivery_failed"):
-                    return {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
                 logger.info(f"⏭️ Automated trade proposal for {sym} declined or timed out. Capital protected.")
                 return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
 
             # 3. Post-Approval Final Token Issuance & Delta Exchange Execution
-            safety_res = self._fresh_safety(trade, approved=True)
+            safety_res = self.safety_controller.validate_and_issue_token(
+                trade_setup=trade,
+                account_equity=tot_equity,
+                active_positions=active_pos,
+                telegram_approval={"approved": True, "expired": False}
+            )
 
             if not safety_res.get("passed"):
                 code = safety_res.get("failure_code", "SAFETY_VETO")
@@ -1071,24 +847,20 @@ class MultiAgentTradingOrchestrator:
                         self.trailing_stop_manager.scale_in_trade(
                             symbol=trade["symbol"],
                             additional_contracts=trade["contracts"],
-                            scale_in_price=exec_res.get("entry_price") or trade["entry_price"],
-                            entry_order_id=exec_res.get("order_id"),
-                            additional_risk=trade.get("initial_risk_usd", trade.get("dollar_risk_usd", 0)),
+                            scale_in_price=trade["entry_price"],
                             new_sl_order_id=exec_res.get("stop_loss_order_id")
                         )
                     else:
                         self.trailing_stop_manager.register_initial_trade(
                             symbol=trade["symbol"],
                             side=trade["side"],
-                            entry_price=exec_res.get("entry_price") or trade["entry_price"],
-                            entry_order_id=exec_res.get("order_id"),
-                            trade_context=trade,
+                            entry_price=trade["entry_price"],
                             initial_sl=trade["stop_loss_price"],
                             initial_tp=trade["take_profit_price"],
                             contracts=trade["contracts"],
-                            sl_order_id=exec_res.get("stop_loss_order_id"),
+                            sl_order_id=exec_res.get("stop_loss_order_id") or exec_res.get("order_id"),
                             tp_order_id=exec_res.get("take_profit_order_id"),
-                            is_high_volatility=trade.get("is_high_volatility", False),
+                            is_high_volatility=False,
                             trade_id=exec_res.get("trade_id"),
                             atr=trade_atr,
                             leverage=exec_res.get("leverage") or trade.get("leverage"),
@@ -1145,16 +917,8 @@ class MultiAgentTradingOrchestrator:
         Execute one complete multi-agent cycle through Layers 1 to 5.
         Returns standardized status: SUCCESS, REJECTED, FAILED, TIMEOUT, SKIPPED.
         """
-        result = None
-        try:
-            result = self._run_cycle(symbols)
-            return result
-        finally:
-            self.system_monitor.finish_cycle(result)
-
-    def _run_cycle(self, symbols):
         cycle_start = time.time()
-
+        self.system_monitor.increment_cycle()
 
         # Check and dispatch Daily Morning Crypto Briefing (10:00 AM IST target, auto catch-up if server wakes later)
         try:
@@ -1194,24 +958,15 @@ class MultiAgentTradingOrchestrator:
         pos_summary = self.portfolio_monitor.monitor_positions()
         active_cnt = pos_summary.get("active_count", 0)
         unrealized_pnl = pos_summary.get("total_unrealized_pnl_usd", 0.0)
-        portfolio_unknown = pos_summary.get("exchange_sync_status") == "UNKNOWN"
-        if portfolio_unknown:
-            logger.warning("Portfolio snapshot unavailable. Continuing market analysis only.")
-        else:
-            print(f"   Active Positions: {active_cnt} | Total Unrealized PnL: ${unrealized_pnl:.2f}")
+        print(f"   Active Positions: {active_cnt} | Total Unrealized PnL: ${unrealized_pnl:.2f}")
 
         # Reconcile local state with exchange positions
         raw_pos_res = self.client.get_positions()
-        active_pos_list = verified_positions(raw_pos_res)
-        account_block = None
-        if active_pos_list is None:
-            account_block = ("POSITIONS_UNAVAILABLE", account_error(raw_pos_res))
-        else:
-            self.state_manager.reconcile_positions_with_exchange(raw_pos_res["result"])
-            if portfolio_unknown:
-                account_block = ("PORTFOLIO_UNAVAILABLE", "Could not verify portfolio snapshot")
-        if account_block:
-            self.system_monitor.record_trade_rejection(account_block[0], "ACCOUNT", account_block[1])
+        active_pos_list = []
+        if raw_pos_res.get("success"):
+            raw_pos_list = raw_pos_res.get("result", [])
+            self.state_manager.reconcile_positions_with_exchange(raw_pos_list)
+            active_pos_list = [p for p in raw_pos_list if abs(float(p.get("size", 0.0) or 0.0)) > 0]
 
         # Check and update Trailing Stops
         trailing_updates = self.trailing_stop_manager.check_and_update_trailing_stops()
@@ -1251,30 +1006,12 @@ class MultiAgentTradingOrchestrator:
                 top_art = sentiment_report.top_high_impact_news[0]
                 print(f"   Top Catalyst: [{top_art.catalyst_category}] {top_art.title[:65]}...")
 
-            # Broadcast ONLY Tier-1 Macro / Critical Market-Mover alerts (FOMC/Fed/CPI/NFP) before/during price moves
-            news_alerts_sent = self.news_sentiment.dispatch_telegram_news_updates(
-                self.telegram,
-                max_alerts_per_cycle=2,
-                report=sentiment_report
-            )
-            if news_alerts_sent > 0:
-                print(f"   🚨 Dispatched {news_alerts_sent} Tier-1 Macro/Critical News alert(s) to Admin & Subscribers.")
-            else:
-                print("   ⚡ Sentiment & Fear/Greed fed directly to trading agents (no new Tier-1 macro alerts this cycle).")
+            # Internal multi-agent intelligence only: silent Telegram (no news alert spam)
+            # Sentiment metrics and Fear/Greed are embedded directly into trade proposal cards
+            print("   ⚡ Sentiment & Fear/Greed fed directly to trading agents. Telegram push alerts silenced (zero spam).")
         except Exception as ne:
             logger.warning(f"News sentiment collection skipped: {ne}")
         self.system_monitor.record_agent_duration("Layer1_NewsSentiment", (time.time() - t_news) * 1000)
-
-        symbols_data = scan_results.get("symbols_data", {})
-        if all(data.get("quote_valid") is False for data in symbols_data.values()):
-            for symbol in active_symbols:
-                if symbol in symbols_data:
-                    issue = symbols_data[symbol].get("quote_issue", "unavailable")
-                    self.system_monitor.record_trade_rejection("QUOTE_VETO", symbol, issue, quote_issue=issue)
-                else:
-                    self.system_monitor.record_trade_rejection("DATA_UNAVAILABLE", symbol, "Missing candle data")
-            logger.warning("No symbols with usable candles and quotes this cycle")
-            return {"status": "REJECTED", "code": "DATA_UNAVAILABLE", "regime": market_regime}
 
         # Agent 2: Exposure Coach
         t2 = time.time()
@@ -1303,12 +1040,11 @@ class MultiAgentTradingOrchestrator:
 
         # Check and dispatch pre-trade key level breakout/breakdown radar alerts with full posture & sentiment context
         try:
-            if not account_block:
-                self.check_and_dispatch_level_breakout_alerts(
-                    scan_results.get("symbols_data", {}),
-                    posture_data=posture_data,
-                    sentiment_report=sentiment_report,
-                )
+            self.check_and_dispatch_level_breakout_alerts(
+                scan_results.get("symbols_data", {}),
+                posture_data=posture_data,
+                sentiment_report=sentiment_report,
+            )
         except Exception as le:
             logger.debug(f"Pre-trade level alert check skipped: {le}")
 
@@ -1329,19 +1065,6 @@ class MultiAgentTradingOrchestrator:
         t3 = time.time()
         print("\n💡 [Layer 2: Strategy Generator] Filtering alpha setups with VWAP & spread checks...")
         candidates = self.strategy_agent.find_best_candidates(scan_results)
-        pre_ed_symbols = {c["symbol"] for c in candidates}
-        candidates = self._apply_trend_orderflow_gate(candidates, scan_results, allow_scale_in=True)
-
-        accepted = {c["symbol"] for c in candidates}
-        for symbol in active_symbols:
-            if symbol not in accepted:
-                if symbol in pre_ed_symbols and symbol in self._trend_orderflow_rejections:
-                    continue
-                reason = self.strategy_agent.get_last_rejection(symbol) if symbol in symbols_data else None
-                self.system_monitor.record_trade_rejection(
-                    (reason or {}).get("gate", "DATA_UNAVAILABLE"), symbol,
-                    (reason or {}).get("reason", "Missing or invalid market data"),
-                    quote_issue=symbols_data.get(symbol, {}).get("quote_issue"))
 
         # Directional bias filter (Allow verified Liquidity Sweep Reversals to trade against the prior trend)
         def _is_sweep_rev(cand: Dict[str, Any]) -> bool:
@@ -1368,11 +1091,9 @@ class MultiAgentTradingOrchestrator:
                 print(f"   🛡️ [{posture_data['posture']}] Filtered out altcoin setups. Focusing strictly on Tier-1 Core.")
             candidates = tier1_only
 
-        for removed in accepted.difference(c["symbol"] for c in candidates):
-            self.system_monitor.record_trade_rejection("POSTURE_FILTER", removed, direction_bias)
         # Automated Scale-In ("Adding to Winner") Detection:
         # If an active position is currently in profit, prioritize scale-in proposal!
-        for pos in ([] if account_block else active_pos_list):
+        for pos in active_pos_list:
             pos_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
             if pos_pnl > 0.0:
                 scale_cand = self._build_scale_in_candidate(pos, scan_results, posture_data)
@@ -1399,22 +1120,18 @@ class MultiAgentTradingOrchestrator:
             raw_data = scan_results.get("symbols_data", {}).get(sym, {})
             candles_15m = raw_data.get("_raw_candles_15m")
             candles_1h = raw_data.get("_raw_candles_1h")
-            candles_5m = raw_data.get("_raw_candles_5m")
 
-            tm_res = self._screen_history(c, candles_15m, candles_1h, candles_5m=candles_5m)
-            self.system_monitor.record_history_screen(tm_res)
-            tm_res = dict(tm_res, advisory=True)
+            tm_res = self.time_machine.simulate_setup(c, candles_15m=candles_15m, candles_1h=candles_1h)
             c["time_machine"] = tm_res
 
             if tm_res.get("passed"):
                 print(f"   🟢 [TIME MACHINE APPROVED] {sym} {c['side'].upper()}: {tm_res['win_rate_pct']}% Win Rate (Wilson 95% Lower: {tm_res.get('wilson_ci_lower_pct')}%) | EV: +{tm_res['expected_value_r']}R | PF: {tm_res['profit_factor']}x")
                 tm_qualified.append(c)
             else:
-                print(f"   🟡 [TIME MACHINE ADVISORY] {sym} {c['side'].upper()} ({'Scale-In' if c.get('is_scale_in') else 'Fresh'}) TM advisory: {tm_res.get('reason')}")
-                tm_qualified.append(c)
+                print(f"   🔴 [TIME MACHINE VETO] {sym} {c['side'].upper()}: {tm_res.get('reason')}")
+                self.system_monitor.record_trade_rejection("TIME_MACHINE_VETO", sym, tm_res.get("reason", ""))
 
         self.system_monitor.record_agent_duration("Agent4_TimeMachine", (time.time() - t4) * 1000)
-        self.system_monitor.review_rejected(candidates, self.time_machine)
 
         if not tm_qualified:
             best_veto_reason = (
@@ -1423,9 +1140,8 @@ class MultiAgentTradingOrchestrator:
             ) or f"No setup met >= {self.time_machine.min_win_rate_pct:.0f}% win rate edge with positive EV."
             print(f"\n   All setups rejected by Time Machine Simulation ({best_veto_reason}). Capital protected.")
             return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": best_veto_reason}
-        if account_block:
-            return {"status": "REJECTED", "code": account_block[0], "reason": account_block[1]}
-        candidates = tm_qualified
+        else:
+            candidates = tm_qualified
 
         # -----------------------------------------------------------------
         # Layer 3: Risk & Authorization (Agent 5 + Agent 6)
@@ -1436,7 +1152,7 @@ class MultiAgentTradingOrchestrator:
         reject_reasons = []
         for c in candidates:
             sym = c.get("symbol", "")
-            decision = self._evaluate_risk(c, posture_data)
+            decision = self.risk_gatekeeper.evaluate_candidate(c)
             status = decision.get("gate_decision")
             if status == "APPROVED":
                 conv_mult = decision.get('conviction_multiplier', 1.0)
@@ -1446,6 +1162,18 @@ class MultiAgentTradingOrchestrator:
                 decision["time_machine"] = c.get("time_machine", {})
                 if sentiment_report:
                     decision["sentiment_report"] = sentiment_report.model_dump() if hasattr(sentiment_report, "model_dump") else sentiment_report.dict()
+
+                # Calculate estimated liquidation price and liquidation distance %
+                cur_ent = float(decision.get("entry_price") or c.get("entry_price") or 0.0)
+                cur_sl = float(decision.get("stop_loss_price") or c.get("stop_loss_price") or 0.0)
+                cur_side = str(decision.get("side") or c.get("side", "buy")).lower()
+                stop_dist = abs(cur_ent - cur_sl)
+                needed_liq_buffer = stop_dist * 3.5
+                est_liq = float(decision.get("estimated_liquidation_price") or 0.0)
+                if est_liq <= 0 or abs(cur_ent - est_liq) < needed_liq_buffer:
+                    est_liq = round(cur_ent - needed_liq_buffer, 2) if cur_side == "buy" else round(cur_ent + needed_liq_buffer, 2)
+                    decision["estimated_liquidation_price"] = est_liq
+                decision["liq_distance_pct"] = round(abs(cur_ent - est_liq) / cur_ent * 100.0, 2) if cur_ent > 0 else 5.0
 
                 approved_trades.append(decision)
             else:
@@ -1460,11 +1188,17 @@ class MultiAgentTradingOrchestrator:
             first_reason = reject_reasons[0] if reject_reasons else "Risk limits or capital allocation exceeded."
             return {"status": "REJECTED", "code": "RISK_GATE_REJECTED", "reason": first_reason}
 
-        approved_trades.sort(key=lambda t: (
-            float(t["time_machine"].get("oos_expected_value_r") or 0),
-            float(t["time_machine"].get("oos_wilson_lower_pct") or 0),
-            float(t["time_machine"].get("expected_value_r") or 0),
-            float(t.get("score", 0))), reverse=True)
+        # Sort approved trades by Asymmetric Edge: Minimum Risk & Maximum Profit
+        # Prioritize: Tier-1 Primary assets, Highest Reward-to-Risk, Highest Time Machine EV, Highest Quality Score
+        approved_trades.sort(
+            key=lambda t: (
+                1 if any(p in t.get("symbol", "").upper() for p in ["BTC", "ETH", "XAU"]) else 0,
+                float(t.get("reward_to_risk_ratio", 2.0)),
+                float(t.get("time_machine", {}).get("expected_value_r", 0.0)),
+                float(t.get("score", 75))
+            ),
+            reverse=True
+        )
 
         # Check proposal cooldown to avoid repeating identical proposals every cycle
         now_ts = time.time()
@@ -1478,7 +1212,6 @@ class MultiAgentTradingOrchestrator:
             if now_ts - last_p >= proposal_cooldown_sec:
                 eligible_trades.append(t)
             else:
-                self.system_monitor.record_trade_rejection("PROPOSAL_COOLDOWN", sym_t, "Recent proposal")
                 logger.info(f"Orchestrator: {sym_t} proposal suppressed by {proposal_cooldown_sec // 60}m cooldown ({int(now_ts - last_p)}s elapsed)")
 
         if not eligible_trades:
@@ -1487,10 +1220,23 @@ class MultiAgentTradingOrchestrator:
 
         # Agent 6: Telegram 2-Way Human Authorization Gate
         executed_records = []
-        last_outcome = None
-        for trade in eligible_trades:
+        for trade in eligible_trades[:1]:
             # 1. Background Pre-Validation by Safety Controller & Agents BEFORE Telegram proposal
-            pre_safety = self._fresh_safety(trade)
+            pos_res = self.client.get_positions()
+            active_pos = [p for p in pos_res.get("result", []) if abs(float(p.get("size", 0))) > 0] if pos_res.get("success") else []
+            wallet_res = self.client.get_wallet_balances()
+            tot_equity = 1000.0
+            if wallet_res.get("success"):
+                for b in wallet_res.get("result", []):
+                    if b.get("asset_symbol") in ["USDT", "USD"]:
+                        tot_equity = float(b.get("balance", 1000.0))
+
+            pre_safety = self.safety_controller.validate_and_issue_token(
+                trade_setup=trade,
+                account_equity=tot_equity,
+                active_positions=active_pos,
+                telegram_approval=None
+            )
             if not pre_safety.get("passed"):
                 failure_code = pre_safety.get("failure_code", "SAFETY_VETO")
                 reason = pre_safety.get("reason", "Safety check failed")
@@ -1498,7 +1244,8 @@ class MultiAgentTradingOrchestrator:
                 self.system_monitor.record_trade_rejection(failure_code, trade["symbol"], reason)
                 continue
 
-            # 2. ONLY IF 100% PERFECT -> Dispatch proposal card to user (start cooldown only after delivery outcome)
+            # 2. ONLY IF 100% PERFECT -> Dispatch proposal card to user
+            self._set_proposal_cooldown(trade.get("symbol", ""), now_ts)
             print("\n📱 [Layer 3: Telegram Confirmation Gate] Candidate 100% verified in background! Sending proposal card to user...")
 
             # Generate directional candlestick chart with UP/DOWN indication
@@ -1528,10 +1275,9 @@ class MultiAgentTradingOrchestrator:
                 if c_dict:
                     side_str = str(trade.get("side", "")).upper()
                     is_buy = side_str in ["BUY", "LONG"]
-                    signal = trade.get("market_signal") or trade
-                    sl_p = float(signal.get("stop_loss_price", 0))
-                    tp_p = float(signal.get("take_profit_price", 0))
-                    cur_p = float(signal.get("entry_price", c_dict["c"][-1]))
+                    sl_p = float(trade.get("stop_loss_price", 0))
+                    tp_p = float(trade.get("take_profit_price", 0))
+                    cur_p = float(trade.get("entry_price", c_dict["c"][-1]))
                     chart_kl = {
                         "breakout_level": cur_p if is_buy else tp_p,
                         "breakdown_level": sl_p if is_buy else cur_p,
@@ -1542,7 +1288,7 @@ class MultiAgentTradingOrchestrator:
                             "entry": cur_p,
                             "sl": sl_p,
                             "tp": tp_p,
-                            "rr": float(signal.get("planned_rr_ratio") or 2.0),
+                            "rr": float(trade.get("planned_rr_ratio") or 2.0),
                         },
                         "bullish_breakout_plan": {
                             "take_profit_price": tp_p if is_buy else 0.0,
@@ -1554,8 +1300,6 @@ class MultiAgentTradingOrchestrator:
                         },
                         "order_blocks": trade.get("order_block_profile") or {},
                         "area_of_interest": trade.get("area_of_interest_profile") or {},
-                        "box_theory": trade.get("box_theory_profile") or {},
-                        "candlestick_footprints": trade.get("candlestick_footprints_profile") or {},
                     }
                     trade["chart_path"] = generate_candlestick_chart(c_dict, trade["symbol"], key_levels=chart_kl, timeframe_label="15m")
             except Exception as ce:
@@ -1581,17 +1325,9 @@ class MultiAgentTradingOrchestrator:
             self.system_monitor.record_agent_duration("Agent6_TelegramGate", (time.time() - t6) * 1000)
 
             if not execute_now:
-                if trade.get("telegram_delivery_failed"):
-                    retry_delay = int(os.getenv("PROPOSAL_FAILURE_RETRY_SECONDS", "60"))
-                    self._set_proposal_cooldown(trade.get("symbol", ""), time.time() - proposal_cooldown_sec + retry_delay)
-                    last_outcome = {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
-                    continue
                 print("   ⏭️ Trade declined or timed out. Capital protected.")
                 self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
-                last_outcome = {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
-                continue
-
-            self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
+                return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
 
             # -------------------------------------------------------------
             # Layer 4: Deterministic Safety Controller & Order Execution (Agent 7)
@@ -1599,7 +1335,12 @@ class MultiAgentTradingOrchestrator:
             t7 = time.time()
             print("   🛡️ [Pre-Execution Gate] Issuing final verified execution token...")
 
-            safety_token_res = self._fresh_safety(trade, approved=True)
+            safety_token_res = self.safety_controller.validate_and_issue_token(
+                trade_setup=trade,
+                account_equity=tot_equity,
+                active_positions=active_pos,
+                telegram_approval={"approved": True, "expired": False}
+            )
 
             if not safety_token_res.get("passed"):
                 failure_code = safety_token_res.get("failure_code", "SAFETY_VETO")
@@ -1610,8 +1351,7 @@ class MultiAgentTradingOrchestrator:
                     if tid and hasattr(self.telegram_bot, "update_proposal_card_status"):
                         self.telegram_bot.update_proposal_card_status(tid, "BLOCKED", f"{failure_code}: {reason}")
                 self.system_monitor.record_trade_rejection(failure_code, trade["symbol"], reason)
-                last_outcome = {"status": "REJECTED", "code": failure_code, "reason": reason}
-                continue
+                return {"status": "REJECTED", "code": failure_code, "reason": reason}
 
             token = safety_token_res.get("token")
             print("   🚀 Safety Checks PASSED! Token issued. Submitting bracket order on Delta Exchange...")
@@ -1645,22 +1385,18 @@ class MultiAgentTradingOrchestrator:
                     self.trailing_stop_manager.scale_in_trade(
                         symbol=trade["symbol"],
                         additional_contracts=trade["contracts"],
-                        scale_in_price=exec_res.get("entry_price") or trade["entry_price"],
-                        entry_order_id=exec_res.get("order_id"),
-                        additional_risk=trade.get("initial_risk_usd", trade.get("dollar_risk_usd", 0)),
+                        scale_in_price=trade["entry_price"],
                         new_sl_order_id=exec_res.get("stop_loss_order_id")
                     )
                 else:
                     self.trailing_stop_manager.register_initial_trade(
                         symbol=trade["symbol"],
                         side=trade["side"],
-                        entry_price=exec_res.get("entry_price") or trade["entry_price"],
-                        entry_order_id=exec_res.get("order_id"),
-                        trade_context=trade,
+                        entry_price=trade["entry_price"],
                         initial_sl=trade["stop_loss_price"],
                         initial_tp=trade["take_profit_price"],
                         contracts=trade["contracts"],
-                        sl_order_id=exec_res.get("stop_loss_order_id"),
+                        sl_order_id=exec_res.get("stop_loss_order_id") or exec_res.get("order_id"),
                         tp_order_id=exec_res.get("take_profit_order_id"),
                         is_high_volatility=is_high_vol,
                         trade_id=exec_res.get("trade_id"),
@@ -1678,6 +1414,7 @@ class MultiAgentTradingOrchestrator:
                 wallet_metrics = self.trailing_stop_manager.get_wallet_metrics()
                 self.telegram.notify_trade_execution(exec_res, trade, wallet=wallet_metrics)
                 
+                self.system_monitor.save_metrics()
                 return {
                     "status": "SUCCESS",
                     "trade_id": exec_res["trade_id"],
@@ -1698,16 +1435,15 @@ class MultiAgentTradingOrchestrator:
                     tid = trade.get("trade_id") or exec_res.get("trade_id")
                     if tid and hasattr(self.telegram_bot, "update_proposal_card_status"):
                         self.telegram_bot.update_proposal_card_status(tid, "FAILED", f"{exec_res.get('error')}")
-                last_outcome = {
+                self.system_monitor.save_metrics()
+                return {
                     "status": "FAILED",
                     "code": "EXCHANGE_ORDER_ERROR",
                     "error": exec_res.get("error")
                 }
-                continue
 
-        if last_outcome is not None:
-            return last_outcome
-        return {"status": "REJECTED", "code": "PREFLIGHT_VETO", "cycles_elapsed": round(time.time() - cycle_start, 2)}
+        self.system_monitor.save_metrics()
+        return {"status": "COMPLETED", "cycles_elapsed": round(time.time() - cycle_start, 2)}
 
     def notify_telegram_rejection(
         self,
@@ -1725,7 +1461,6 @@ class MultiAgentTradingOrchestrator:
         if not (self.telegram_bot and self.telegram_bot.is_configured and target_chat):
             return
 
-        symbol, reason, code = (escape(str(value)) for value in (symbol, reason, code))
         rejection_msg = (
             "🛡️ <b>[TRADE PROPOSAL VETOED BY RISK CONTROLLER]</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1734,19 +1469,14 @@ class MultiAgentTradingOrchestrator:
             f"• <b>Veto Reason:</b> <code>{reason}</code>\n"
             f"• <b>Protection Code:</b> <code>{code}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
-            "💡 <i>Capital protected from this proposal. No new order was submitted.</i>\n"
+            "💡 <i>Capital protected. Zero risk incurred. All funds remain in safe USD cash.</i>\n"
             "⚡ <i>Send <code>/positions</code>, <code>/status</code>, or <code>/rules</code> for live telemetry.</i>"
         )
         try:
-            delivered = self.telegram_bot.send_message(rejection_msg, chat_id=target_chat)
-            self.system_monitor.record_telegram_delivery(bool(delivered), "rejection")
-            if delivered:
-                logger.info("Telegram accepted rejection for %s (%s)", symbol, code)
-            else:
-                logger.warning("Telegram rejection delivery failed for %s (%s)", symbol, code)
+            self.telegram_bot.send_message(rejection_msg, chat_id=target_chat)
+            logger.info(f"Orchestrator: Dispatched trade rejection notification to Telegram chat {target_chat} for {symbol} ({code})")
         except Exception as e:
-            self.system_monitor.record_telegram_delivery(False, "rejection")
-            logger.error("Telegram rejection failed (%s)", type(e).__name__)
+            logger.error(f"Failed to send Telegram rejection notification: {e}")
 
     def propose_on_demand_trade(
         self,
@@ -1775,23 +1505,25 @@ class MultiAgentTradingOrchestrator:
         direction_bias = "BOTH"
 
         # Check existing active positions to prevent Delta Exchange duplicate bracket collision
+        active_pos_symbols = set()
         try:
             pos_res = self.client.get_positions()
-        except Exception:
-            pos_res = {"error": {"code": "NETWORK_ERROR"}}
-        raw_positions = verified_positions(pos_res)
-        if raw_positions is None:
-            reason = (f"Cannot verify open positions. {account_error(pos_res)}. "
-                      "New proposals paused. Use /positions to check recovery.\n"
-                      f"{self.system_monitor.scan_summary()}")
-            self.notify_telegram_rejection(symbol or "PORTFOLIO", reason, "POSITIONS_UNAVAILABLE", chat_id=chat_id)
-            return {"status": "REJECTED", "code": "POSITIONS_UNAVAILABLE", "reason": reason, "notified": True}
-        active_pos_symbols = {
-            (p.get("product_symbol") or p.get("symbol") or "").strip().upper()
-            for p in raw_positions
-            if isinstance(p, dict) and (p.get("product_symbol") or p.get("symbol"))
-        }
+            if pos_res.get("success"):
+                for p in pos_res.get("result", []):
+                    if abs(float(p.get("size", 0))) > 0:
+                        psym = str(p.get("symbol") or p.get("product_symbol") or "").upper()
+                        if psym:
+                            active_pos_symbols.add(psym)
+        except Exception as pe:
+            logger.debug(f"Could not check active positions for collision: {pe}")
+
+        from src.config import system_config
         is_scale_in = False
+        raw_positions = []
+        try:
+            raw_positions = pos_res.get("result", []) if pos_res.get("success") else []
+        except Exception:
+            pass
 
         sentiment_report = self._collect_news_sentiment_safe()
         posture_data = {}
@@ -1802,10 +1534,6 @@ class MultiAgentTradingOrchestrator:
             if not clean_sym.endswith("USD") and not clean_sym.endswith("USDT"):
                 clean_sym = f"{clean_sym}USD"
             symbol = clean_sym
-            if clean_sym in {"XAUUSD", "GOLDUSD"}:
-                resolved = self.client.resolve_symbol(clean_sym)
-                if isinstance(resolved, str):
-                    symbol = resolved
             if symbol in active_pos_symbols:
                 # Check if existing position is profitable (eligible for scale-in / add to winner)
                 pos_match = next((p for p in raw_positions if str(p.get("symbol") or p.get("product_symbol") or "").upper() == symbol), None)
@@ -1827,7 +1555,7 @@ class MultiAgentTradingOrchestrator:
             # No specific symbol requested (/trade):
             # Priority 1: If an active position is profitable, propose scale-in opportunity immediately!
             scale_candidate = None
-            for s in self.symbols:
+            for s in ["BTCUSD", "ETHUSD", "XAUUSD", "SOLUSD"]:
                 pm = next((p for p in raw_positions if str(p.get("symbol") or p.get("product_symbol") or "").upper() == s), None)
                 if pm and float(pm.get("unrealized_pnl", 0.0)) > 0:
                     scale_candidate = s
@@ -1838,7 +1566,7 @@ class MultiAgentTradingOrchestrator:
                 symbol = scale_candidate
                 logger.info(f"Orchestrator: Selected active winning position {symbol} for scale-in evaluation.")
             else:
-                available = [s for s in self.symbols if s not in active_pos_symbols]
+                available = [s for s in ["BTCUSD", "ETHUSD", "XAUUSD", "SOLUSD"] if s not in active_pos_symbols]
                 if not available:
                     reason = f"Active positions already exist on all core assets ({', '.join(active_pos_symbols)}). Use /close <symbol> to free up an asset."
                     code = "ALL_ASSETS_HAVE_POSITIONS"
@@ -1857,18 +1585,17 @@ class MultiAgentTradingOrchestrator:
                 scan_targets = fresh_available if fresh_available else available
 
                 logger.info(f"Orchestrator: Running full multi-agent trend & edge scan across {scan_targets} for /trade...")
-                scan_results = self.regime_analyst.scan_universe(scan_targets, resolution="15") or {}
-                direction_bias = "BOTH"
+                scan_results = self.regime_analyst.scan_universe(scan_targets, resolution="15")
                 if hasattr(self, "exposure_coach"):
                     try:
                         posture_data = self.exposure_coach.evaluate_market_posture(
                             scan_results=scan_results,
                             active_positions_count=len(active_pos_symbols),
                             sentiment_report=sentiment_report,
-                        ) or {}
+                        )
                         direction_bias = posture_data.get("direction_bias", "BOTH")
                     except Exception:
-                        posture_data = {}
+                        pass
 
                 if posture_data.get("cash_priority"):
                     reason = posture_data.get("rationale") or "Market breadth broken / choppy (Cash Priority active)."
@@ -1878,7 +1605,6 @@ class MultiAgentTradingOrchestrator:
                 candidates = self.strategy_agent.find_best_candidates(scan_results)
                 if side:
                     candidates = [c for c in candidates if c.get("side") == side.lower()]
-                candidates = self._apply_trend_orderflow_gate(candidates, scan_results, allow_scale_in=True)
                 if candidates and posture_data:
                     candidates = [
                         c for c in candidates
@@ -1888,10 +1614,6 @@ class MultiAgentTradingOrchestrator:
                 if not candidates:
                     rej_notes = []
                     for sym_a in available:
-                        ed_rej = self._trend_orderflow_rejections.get(sym_a)
-                        if ed_rej:
-                            rej_notes.append(f"{sym_a}: {ed_rej.get('gate')} ({ed_rej.get('reason')})")
-                            continue
                         rej = self.strategy_agent.get_last_rejection(sym_a)
                         if rej:
                             rej_notes.append(f"{sym_a}: {rej.get('gate')} ({rej.get('reason')})")
@@ -1904,15 +1626,12 @@ class MultiAgentTradingOrchestrator:
                     return {"status": "REJECTED", "code": "NO_SETUPS_FOUND", "reason": reason, "notified": True}
 
                 tm_reject_reasons = []
-                advisory_fallback = None
                 for cand in candidates:
                     c_sym = cand.get("symbol", "")
-                    sym_raw = (scan_results.get("symbols_data") or {}).get(c_sym) or {}
+                    sym_raw = scan_results.get("symbols_data", {}).get(c_sym, {})
                     c15 = sym_raw.get("_raw_candles_15m")
                     c1h = sym_raw.get("_raw_candles_1h")
-                    c5m = sym_raw.get("_raw_candles_5m")
-                    tm_res = self._screen_history(cand, c15, c1h, candles_5m=c5m) or {}
-                    tm_res = dict(tm_res, advisory=True)
+                    tm_res = self.time_machine.simulate_setup(cand, candles_15m=c15, candles_1h=c1h)
                     cand["time_machine"] = tm_res
                     if tm_res.get("passed"):
                         candidate = cand
@@ -1920,20 +1639,25 @@ class MultiAgentTradingOrchestrator:
                         symbol = c_sym
                         side = cand.get("side")
                         break
-                    elif advisory_fallback is None:
-                        advisory_fallback = (cand, c15 or {}, c_sym, cand.get("side"))
-
-                if not candidate and advisory_fallback is not None:
-                    candidate, candles_15m, symbol, side = advisory_fallback
-                    logger.info(
-                        f"Telegram /trade ALL: {symbol} {str(side).upper()} passed Trend & Order-Flow Gate; "
-                        f"TM advisory (non-blocking): {(candidate.get('time_machine') or {}).get('reason')}"
-                    )
+                    else:
+                        tm_reject_reasons.append(f"{c_sym} {cand.get('side', '').upper()}: {tm_res.get('reason')}")
 
                 if not candidate:
                     reason = tm_reject_reasons[0] if tm_reject_reasons else f"All setups rejected by Time Machine (< {self.time_machine.min_win_rate_pct:.0f}% win rate)."
                     self.notify_telegram_rejection("PORTFOLIO", reason, "TIME_MACHINE_VETO", chat_id=chat_id)
                     return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
+
+        # Check portfolio concurrency limit (scale-in does not consume a new asset slot)
+        if not is_scale_in and len(active_pos_symbols) >= system_config.max_portfolio_concurrency:
+            reason = f"Maximum concurrent positions reached ({len(active_pos_symbols)}/{system_config.max_portfolio_concurrency} active: {', '.join(active_pos_symbols)}). Use /close <symbol> to close a position first."
+            code = "PORTFOLIO_CONCURRENCY_LIMIT"
+            self.notify_telegram_rejection(symbol or "PORTFOLIO", reason, code, chat_id=chat_id)
+            return {
+                "status": "REJECTED",
+                "code": code,
+                "reason": reason,
+                "notified": True
+            }
 
         if not symbol:
             symbol = "BTCUSD"
@@ -2060,10 +1784,13 @@ class MultiAgentTradingOrchestrator:
                         "macd_detail": f"15m {side.upper()} Continuation"
                     },
                 }
-                tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m")) or {}
-                candidate["time_machine"] = dict(tm_res, advisory=True)
+                tm_res = self.time_machine.simulate_setup(candidate, candles_15m=candles_15m, candles_1h=candles_1h)
+                candidate["time_machine"] = tm_res
                 if not tm_res.get("passed"):
-                    logger.info(f"Orchestrator: Scale-in {symbol} {side.upper()} TM advisory (non-blocking): {tm_res.get('reason')}")
+                    reason = tm_res.get("reason") or f"Time Machine rejected scale-in on {symbol} {side.upper()}."
+                    logger.info(f"Orchestrator: Scale-in {symbol} {side.upper()} rejected in background by Time Machine: {reason}")
+                    self.notify_telegram_rejection(symbol, reason, "TIME_MACHINE_VETO", chat_id=chat_id)
+                    return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
             else:
                 # Fresh trade: MUST pass ExposureCoach, StrategyAgent (trend + confluence), and TimeMachine (>= 60%)
                 if side and self._is_counter_trend_direction(side, analysis):
@@ -2096,22 +1823,16 @@ class MultiAgentTradingOrchestrator:
                     return {"status": "REJECTED", "code": "COUNTER_TREND_VETO", "reason": reason, "notified": True}
 
                 side = candidate["side"]
-                ed_checked = self._apply_trend_orderflow_gate(
-                    [candidate], {"symbols_data": {symbol: analysis}}, allow_scale_in=True
-                )
-                if not ed_checked:
-                    ed_rej = self._trend_orderflow_rejections.get(symbol) or {
-                        "gate": "TREND_ORDERFLOW_VETO",
-                        "reason": f"{symbol} {side.upper()} did not pass Trend & Order-Flow quality gate.",
-                    }
-                    self.notify_telegram_rejection(symbol, ed_rej["reason"], ed_rej["gate"], chat_id=chat_id)
-                    return {"status": "REJECTED", "code": ed_rej["gate"], "reason": ed_rej["reason"], "notified": True}
                 post_posture_veto = self._check_exposure_posture_gate(posture_data, symbol=symbol, side=side)
                 if post_posture_veto:
                     self.notify_telegram_rejection(symbol, post_posture_veto[1], post_posture_veto[0], chat_id=chat_id)
                     return {"status": "REJECTED", "code": post_posture_veto[0], "reason": post_posture_veto[1], "notified": True}
-                tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m"))
-                candidate["time_machine"] = dict(tm_res, advisory=True)
+                tm_res = self.time_machine.simulate_setup(candidate, candles_15m=candles_15m, candles_1h=candles_1h)
+                candidate["time_machine"] = tm_res
+                if not tm_res.get("passed"):
+                    reason = tm_res.get("reason") or f"Time Machine rejected {symbol} {side.upper()}."
+                    self.notify_telegram_rejection(symbol, reason, "TIME_MACHINE_VETO", chat_id=chat_id)
+                    return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
         else:
             if cur_mark <= 0 and candles_15m.get("c"):
                 cur_mark = float(candles_15m["c"][-1])
@@ -2134,15 +1855,18 @@ class MultiAgentTradingOrchestrator:
                         "side": side
                     }
 
-        # 4. Final Time Machine Advisory + Risk Gatekeeper evaluation
+        # 4. Final Time Machine Win-Rate Invariant + Risk Gatekeeper evaluation
         tm_check = candidate.get("time_machine")
         if not isinstance(tm_check, dict) or not tm_check:
-            tm_check = self._screen_history(candidate, candles_15m, candles_1h) or {}
-            tm_check = dict(tm_check, advisory=True)
+            tm_check = self.time_machine.simulate_setup(candidate, candles_15m=candles_15m, candles_1h=candles_1h)
             candidate["time_machine"] = tm_check
+        if not tm_check.get("passed"):
+            reason = tm_check.get("reason") or f"Time Machine rejected {symbol} {str(candidate.get('side', side or '')).upper()}."
+            self.notify_telegram_rejection(candidate.get("symbol", symbol), reason, "TIME_MACHINE_VETO", chat_id=chat_id)
+            return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
 
         candidate["is_scale_in"] = is_scale_in
-        decision = self._evaluate_risk(candidate, posture_data) or {}
+        decision = self.risk_gatekeeper.evaluate_candidate(candidate)
         for k, v in candidate.items():
             if k not in decision or decision[k] is None:
                 decision[k] = v
@@ -2161,7 +1885,7 @@ class MultiAgentTradingOrchestrator:
 
         decision["symbol"] = decision.get("symbol") or candidate["symbol"]
         decision["side"] = decision.get("side") or candidate["side"]
-        cur_mark = float(decision["entry_price"])
+        decision["entry_price"] = cur_mark
         sl_price = float(decision.get("stop_loss_price") or candidate["stop_loss_price"])
         decision["stop_loss_price"] = sl_price
         decision["take_profit_price"] = float(decision.get("take_profit_price") or candidate["take_profit_price"])
@@ -2176,8 +1900,31 @@ class MultiAgentTradingOrchestrator:
         if is_scale_in:
             decision["is_scale_in"] = True
 
+        liq_price = float(decision.get("estimated_liquidation_price") or 0.0)
+        stop_dist = abs(cur_mark - sl_price)
+        needed_liq_buffer = stop_dist * 3.5
+        cur_side = str(decision.get("side") or side or "buy").lower()
+        if liq_price <= 0 or abs(cur_mark - liq_price) < needed_liq_buffer:
+            liq_price = round(cur_mark - needed_liq_buffer, 2) if cur_side == "buy" else round(cur_mark + needed_liq_buffer, 2)
+            decision["estimated_liquidation_price"] = liq_price
+        decision["liq_distance_pct"] = round(abs(cur_mark - liq_price) / cur_mark * 100.0, 2)
+
         # 5. Background Pre-Validation by Safety Controller BEFORE Telegram Proposal
-        pre_safety = self._fresh_safety(decision) or {}
+        pos_res = self.client.get_positions()
+        active_pos = [p for p in pos_res.get("result", []) if abs(float(p.get("size", 0))) > 0] if pos_res.get("success") else []
+        wallet_res = self.client.get_wallet_balances()
+        tot_equity = 1000.0
+        if wallet_res.get("success"):
+            for b in wallet_res.get("result", []):
+                if b.get("asset_symbol") in ["USDT", "USD"]:
+                    tot_equity = float(b.get("balance", 1000.0))
+
+        pre_safety = self.safety_controller.validate_and_issue_token(
+            trade_setup=decision,
+            account_equity=tot_equity,
+            active_positions=active_pos,
+            telegram_approval=None
+        )
         if not pre_safety.get("passed"):
             code = pre_safety.get("failure_code", "SAFETY_VETO")
             reason = pre_safety.get("reason", "Safety criteria failed")
@@ -2219,23 +1966,21 @@ class MultiAgentTradingOrchestrator:
                     }
 
             if candles_15m and len(candles_15m.get("c", [])) >= 5:
-                signal = decision.get("market_signal") or decision
-                chart_entry = float(signal["entry_price"])
-                sl_p = float(signal["stop_loss_price"])
-                tp_p = float(signal["take_profit_price"])
+                sl_p = float(decision.get("stop_loss_price", 0))
+                tp_p = float(decision.get("take_profit_price", 0))
                 side_str = str(decision.get("side", "")).upper()
                 is_buy = side_str in ["BUY", "LONG"]
                 chart_kl = {
-                    "breakout_level": chart_entry if is_buy else tp_p,
-                    "breakdown_level": sl_p if is_buy else chart_entry,
+                    "breakout_level": cur_mark if is_buy else tp_p,
+                    "breakdown_level": sl_p if is_buy else cur_mark,
                     "status_label": f"PROPOSED {side_str} ({decision.get('strategy_name', 'SMC Scalp')})",
                     "proximity_status": "TESTING_BREAKOUT" if is_buy else "TESTING_BREAKDOWN",
                     "position_projection": {
                         "side": "buy" if is_buy else "sell",
-                        "entry": chart_entry,
+                        "entry": float(decision.get("entry_price") or cur_mark),
                         "sl": sl_p,
                         "tp": tp_p,
-                        "rr": float(signal.get("planned_rr_ratio") or 2.0),
+                        "rr": float(decision.get("planned_rr_ratio") or 2.0),
                     },
                     "bullish_breakout_plan": {
                         "take_profit_price": tp_p if is_buy else 0.0,
@@ -2247,13 +1992,11 @@ class MultiAgentTradingOrchestrator:
                     },
                     "order_blocks": decision.get("order_block_profile") or {},
                     "area_of_interest": decision.get("area_of_interest_profile") or {},
-                    "box_theory": decision.get("box_theory_profile") or {},
-                    "candlestick_footprints": decision.get("candlestick_footprints_profile") or {},
                 }
                 chart_path = generate_candlestick_chart(candles_15m, decision["symbol"], key_levels=chart_kl, timeframe_label="15m")
                 decision["chart_path"] = chart_path
         except Exception as chart_err:
-            logger.warning(f"Could not generate candlestick chart for proposal: {chart_err}")
+            logger.debug(f"Could not generate candlestick chart for proposal: {chart_err}")
 
         if self.telegram_bot.is_configured:
             execute_now = self.telegram_bot.request_trade_confirmation(
@@ -2269,13 +2012,16 @@ class MultiAgentTradingOrchestrator:
             execute_now = False
 
         if not execute_now:
-            if decision.get("telegram_delivery_failed"):
-                return {"status": "FAILED", "code": "TELEGRAM_DELIVERY_UNCONFIRMED"}
             self._set_proposal_cooldown(decision.get("symbol", ""), time.time())
             return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": decision}
 
         # 7. Post-Approval Final Token Issuance & Execution on Delta Exchange
-        safety_res = self._fresh_safety(decision, approved=True) or {}
+        safety_res = self.safety_controller.validate_and_issue_token(
+            trade_setup=decision,
+            account_equity=tot_equity,
+            active_positions=active_pos,
+            telegram_approval={"approved": True, "expired": False}
+        )
 
         if not safety_res.get("passed"):
             code = safety_res.get("failure_code", "SAFETY_VETO")
@@ -2293,7 +2039,7 @@ class MultiAgentTradingOrchestrator:
             decision,
             order_type="market_order",
             execution_token=token
-        ) or {}
+        )
 
         if exec_res.get("success"):
             if self.telegram_bot and self.telegram_bot.is_configured:
@@ -2305,9 +2051,9 @@ class MultiAgentTradingOrchestrator:
                             f"Order #{exec_res.get('order_id')} | {decision['contracts']} contracts @ {exec_res.get('leverage') or decision.get('leverage') or 25}x Isolated",
                             chat_id=chat_id
                         )
-            trade_atr = (decision.get("atr_profile") or {}).get("atr_14") or decision.get("atr_14") or 0.0
+            trade_atr = decision.get("atr_profile", {}).get("atr_14") or decision.get("atr_14") or 0.0
             if trade_atr <= 0 and candidate:
-                trade_atr = (candidate.get("atr_profile") or {}).get("atr_14") or candidate.get("atr_14") or 0.0
+                trade_atr = candidate.get("atr_profile", {}).get("atr_14") or candidate.get("atr_14") or 0.0
             if trade_atr <= 0:
                 trade_atr = cur_mark * 0.006
 
@@ -2316,24 +2062,20 @@ class MultiAgentTradingOrchestrator:
                     self.trailing_stop_manager.scale_in_trade(
                         symbol=decision["symbol"],
                         additional_contracts=decision["contracts"],
-                        scale_in_price=exec_res.get("entry_price") or decision["entry_price"],
-                        entry_order_id=exec_res.get("order_id"),
-                        additional_risk=decision.get("initial_risk_usd", decision.get("dollar_risk_usd", 0)),
+                        scale_in_price=decision["entry_price"],
                         new_sl_order_id=exec_res.get("stop_loss_order_id")
                     )
                 else:
                     self.trailing_stop_manager.register_initial_trade(
                         symbol=decision["symbol"],
                         side=decision["side"],
-                        entry_price=exec_res.get("entry_price") or decision["entry_price"],
-                        entry_order_id=exec_res.get("order_id"),
-                        trade_context=decision,
+                        entry_price=decision["entry_price"],
                         initial_sl=decision["stop_loss_price"],
                         initial_tp=decision["take_profit_price"],
                         contracts=decision["contracts"],
-                        sl_order_id=exec_res.get("stop_loss_order_id"),
+                        sl_order_id=exec_res.get("stop_loss_order_id") or exec_res.get("order_id"),
                         tp_order_id=exec_res.get("take_profit_order_id"),
-                        is_high_volatility=decision.get("is_high_volatility", False),
+                        is_high_volatility=False,
                         trade_id=exec_res.get("trade_id"),
                         atr=trade_atr,
                         leverage=exec_res.get("leverage") or decision.get("leverage"),

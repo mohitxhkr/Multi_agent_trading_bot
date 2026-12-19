@@ -8,8 +8,6 @@ from typing import Dict, Any, Optional
 import json
 import os
 import time
-import threading
-from functools import wraps
 import datetime
 from src.config import system_config
 
@@ -91,17 +89,6 @@ def save_circuit_breaker_state(state: Dict[str, Any]):
     with open(temp_file, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
     os.replace(temp_file, CIRCUIT_BREAKER_STATE_FILE)
-
-
-_state_lock = threading.RLock()
-
-
-def _serialized_update(method):
-    @wraps(method)
-    def update(*args, **kwargs):
-        with _state_lock:
-            return method(*args, **kwargs)
-    return update
 
 
 class RiskManager:
@@ -204,19 +191,11 @@ class RiskManager:
 
         return {"status": "SUCCESS", "message": f"Circuit breaker reset by {authorized_by}.", "state": state}
 
-    @_serialized_update
-    def record_trade_outcome(self, realized_pnl_usd: float, trade_id: Optional[str] = None):
+    def record_trade_outcome(self, realized_pnl_usd: float):
         """Update consecutive loss counter and cooldown timestamp."""
         state = load_circuit_breaker_state()
         now_ts = time.time()
         _, _, _, iso_now = _get_current_timestamps()
-
-        if trade_id:
-            recorded = state.setdefault("recorded_outcomes", [])
-            if trade_id in recorded:
-                return
-            recorded.append(trade_id)
-            state["recorded_outcomes"] = recorded[-1000:]
 
         if realized_pnl_usd < -0.01:
             losses = state.get("consecutive_losses", 0) + 1
@@ -235,7 +214,6 @@ class RiskManager:
 
         save_circuit_breaker_state(state)
 
-    @_serialized_update
     def check_circuit_breaker(
         self,
         current_equity: float,
@@ -359,6 +337,26 @@ class RiskManager:
         elif state.get("state") == "COOLDOWN":
             state["state"] = "TRADING_ALLOWED"
             state["halt_reason"] = ""
+
+        # 5. Portfolio Concurrency Limit
+        if open_positions_count >= self.max_concurrent_positions:
+            save_circuit_breaker_state(state)
+            return {
+                "decision": "MAX_CONCURRENT_POSITIONS_REACHED",
+                "state": state.get("state", "TRADING_ALLOWED"),
+                "can_trade": False,
+                "reason": f"Active positions count ({open_positions_count}) has reached maximum limit ({self.max_concurrent_positions}).",
+                "drawdown_warnings": drawdown_warnings,
+                "daily_limit_reached": daily_limit_reached,
+                "weekly_limit_reached": weekly_limit_reached,
+                "monthly_limit_reached": monthly_limit_reached,
+                "daily_drawdown_pct": round(daily_dd_pct * 100, 2),
+                "weekly_drawdown_pct": round(weekly_dd_pct * 100, 2),
+                "monthly_drawdown_pct": round(monthly_dd_pct * 100, 2),
+                "peak_drawdown_pct": round(peak_dd_pct * 100, 2),
+                "current_equity": current_equity,
+                "open_positions": open_positions_count
+            }
 
         state["state"] = "TRADING_ALLOWED"
         state["halted"] = False

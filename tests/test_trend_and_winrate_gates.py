@@ -178,7 +178,7 @@ class TestTrendAndWinRateGates(unittest.TestCase):
             "spread_pct": 0.02,
             "time_machine": {
                 "passed": True,
-                "win_rate_pct": 35.0,
+                "win_rate_pct": 42.0,
                 "expected_value_r": 0.25,
             },
         }
@@ -239,16 +239,15 @@ class TestTrendAndWinRateGates(unittest.TestCase):
 
         res = orch.run_trading_cycle()
         self.assertEqual(res["status"], "REJECTED")
-        self.assertEqual(res["code"], "RISK_GATE_REJECTED")
-        self.assertTrue(orch.time_machine.simulate_setup.called)
+        self.assertEqual(res["code"], "TIME_MACHINE_VETO")
+        self.assertIn("33.3%", res["reason"])
 
     def test_propose_on_demand_trade_rejects_counter_trend_and_low_winrate(self):
         mock_client = MagicMock()
         mock_client.get_positions.return_value = {"success": True, "result": []}
-        mock_client.get_ticker.return_value = {"success": True, "result": {"mark_price": 68000.0, "bid": 67999.0, "ask": 68001.0}}
+        mock_client.get_ticker.return_value = {"success": True, "result": {"mark_price": 68000.0}}
         bear_candles = _make_trend_candles(120, direction="down", base=72000.0)
-        from tests.candle_fixtures import candle_feed
-        mock_client.get_candles.side_effect = candle_feed(bear_candles)
+        mock_client.get_candles.return_value = {"success": True, "result": bear_candles}
 
         orch = MultiAgentTradingOrchestrator(client=mock_client, symbols=["BTCUSD"], interactive=False)
         orch.emergency_controller.is_halted = MagicMock(return_value=(False, ""))
@@ -272,18 +271,13 @@ class TestTrendAndWinRateGates(unittest.TestCase):
                 "directional_bias": "BEARISH",
                 "_raw_candles_15m": bear_candles,
                 "_raw_candles_1h": bear_candles,
-                "macro_15m": {
-                    "macd": {"bias": "BEARISH"},
-                    "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 1.2, "signal": "BEARISH_IMBALANCE"},
-                },
-                "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 1.2, "signal": "BEARISH_IMBALANCE"},
                 "macro_4h": {"regime": "MACRO_BEARISH"},
                 "macro_daily": {"regime": "DAILY_BEARISH"},
                 "high_probability_setup": {
                     "qualified": True,
                     "side": "sell",
                     "strategy": "Intraday_EMA_Pullback_Scalp_Short",
-                    "score": 95,
+                    "score": 90,
                     "entry_price": 68000.0,
                     "stop_loss_price": 68400.0,
                     "take_profit_price": 67000.0,
@@ -306,7 +300,7 @@ class TestTrendAndWinRateGates(unittest.TestCase):
             res_wr = orch.propose_on_demand_trade(symbol="BTCUSD", side="sell", chat_id="123")
 
         self.assertEqual(res_wr["status"], "REJECTED")
-        self.assertEqual(res_wr["code"], "RISK_GATEKEEPER_VETO")
+        self.assertEqual(res_wr["code"], "TIME_MACHINE_VETO")
         self.assertTrue(orch.notify_telegram_rejection.called)
 
     def test_risk_gatekeeper_rejects_low_winrate_even_for_scale_in(self):
@@ -383,14 +377,15 @@ class TestTrendAndWinRateGates(unittest.TestCase):
         ):
             res = orch.propose_on_demand_trade(symbol="BTCUSD", chat_id="123")
 
-        self.assertNotEqual(res.get("code"), "TIME_MACHINE_VETO")
+        self.assertEqual(res["status"], "REJECTED")
+        self.assertEqual(res["code"], "TIME_MACHINE_VETO")
+        self.assertTrue(orch.notify_telegram_rejection.called)
+        self.assertFalse(orch.telegram_bot.request_trade_confirmation.called)
 
-    def test_execute_proposal_flow_allows_advisory_time_machine_card(self):
-        """_execute_proposal_flow treats Time Machine as advisory (non-blocking) for scale-in and fresh setups."""
+    def test_execute_proposal_flow_suppresses_low_winrate_card(self):
+        """Defense-in-depth: _execute_proposal_flow never sends a Telegram card when win rate < 60%."""
         orch = MultiAgentTradingOrchestrator(client=MagicMock(), symbols=["BTCUSD"], interactive=False)
         orch.telegram_bot = MagicMock(is_configured=True)
-        orch._fresh_safety = MagicMock(return_value={"passed": True, "token": "tok"})
-        orch.telegram_bot.request_trade_confirmation.return_value = False
 
         trade = {
             "symbol": "BTCUSD",
@@ -405,9 +400,9 @@ class TestTrendAndWinRateGates(unittest.TestCase):
             },
         }
         res = orch._execute_proposal_flow(trade, chat_id="123")
-        self.assertNotEqual(res.get("code"), "TIME_MACHINE_VETO")
-        self.assertTrue(trade["time_machine"].get("advisory"))
-        self.assertTrue(orch.telegram_bot.request_trade_confirmation.called)
+        self.assertEqual(res["status"], "REJECTED")
+        self.assertEqual(res["code"], "TIME_MACHINE_VETO")
+        self.assertFalse(orch.telegram_bot.request_trade_confirmation.called)
 
     def test_scale_in_rejects_choppy_regime_and_htf_opposition(self):
         """Scale-in ('adding more quantity') enforces same choppy-regime & HTF trend checks as automatic & /trade."""

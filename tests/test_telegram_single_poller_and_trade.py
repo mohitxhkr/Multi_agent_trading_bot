@@ -44,7 +44,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
             "dollar_risk_usd": 2.50
         }
 
-        with patch("requests.Session.get") as mock_get:
+        with patch("requests.get") as mock_get:
             # Run request_trade_confirmation with short timeout in thread
             result = [None]
             def run():
@@ -87,13 +87,9 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
 
         t = threading.Thread(target=run_confirm)
         t.start()
+        time.sleep(0.1)
 
-        # Active confirmation registered — wait (bounded) for the confirm thread to
-        # reach registration; it happens after chart generation + message sends, so a
-        # fixed sleep races on slow machines.
-        deadline = time.time() + 5.0
-        while time.time() < deadline and "test_trade_123" not in self.bot._active_trade_confirmations:
-            time.sleep(0.02)
+        # Active confirmation registered
         self.assertIn("test_trade_123", self.bot._active_trade_confirmations)
 
         # Simulate incoming callback query via process_incoming_commands
@@ -107,7 +103,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
             }
         }
 
-        with patch("requests.Session.get") as mock_get:
+        with patch("requests.get") as mock_get:
             mock_res = MagicMock()
             mock_res.json.return_value = {"ok": True, "result": [callback_update]}
             mock_get.return_value = mock_res
@@ -116,7 +112,6 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
 
         t.join(timeout=2.0)
         self.assertTrue(result[0], "request_trade_confirmation should return True on confirm callback")
-        mock_client.get_ticker.assert_called_with("BTCUSD", use_execution_venue=True)
         self.assertIn("test_trade_123", self.bot._confirmed_trade_ids)
 
     def test_orchestrator_initializes_active_orchestrator_on_telegram_bot(self):
@@ -133,7 +128,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
         mock_client.get_positions.return_value = {"success": True, "result": []}
         mock_client.get_wallet_balances.return_value = {
             "success": True,
-            "result": [{"asset_symbol": "USD", "balance": 1000.0, "available_balance": 1000.0}]
+            "result": [{"asset_symbol": "USD", "balance": 1000.0}]
         }
         mock_client.get_product_info.return_value = {
             "contract_value": "0.001",
@@ -182,26 +177,14 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
             "success": True,
             "result": {"mark_price": last_px, "bid": last_px - 1.0, "ask": last_px + 1.0, "symbol": "BTCUSD"}
         }
-        from tests.candle_fixtures import candle_feed
-        mock_client.get_candles.side_effect = candle_feed(
-            {"o": o_arr, "h": h_arr, "l": l_arr, "c": c_arr, "v": v_arr})
+        mock_client.get_candles.return_value = {
+            "success": True,
+            "result": {"t": t_arr, "o": o_arr, "h": h_arr, "l": l_arr, "c": c_arr, "v": v_arr},
+        }
 
         orch = MultiAgentTradingOrchestrator(client=mock_client, interactive=False)
-        # Isolate from persisted trailing state: a stale `pending_exit` for BTCUSD
-        # in state/trailing_stop_state.json must not veto on-demand proposals.
-        orch.trailing_stop_manager.state = {}
-        orch.telegram_bot.bot_token = "test:offline"
-        orch.telegram_bot.chat_id = "123"
         # Mock request_trade_confirmation so it does not block
         orch.telegram_bot.request_trade_confirmation = MagicMock(return_value=False)
-
-        orig_eval = orch.strategy_agent.evaluate_setup
-
-        def _breakout_eval(*args, **kwargs):
-            out = orig_eval(*args, **kwargs)
-            if isinstance(out, dict):
-                out["strategy_name"] = "Institutional_Bullish_Breakout_Long"
-            return out
 
         with patch.object(
             orch.time_machine,
@@ -216,7 +199,7 @@ class TestTelegramSinglePollerAndTrade(unittest.TestCase):
                 "expected_value_r": 0.65,
                 "profit_factor": 2.4,
             },
-        ), patch.object(orch.strategy_agent, "evaluate_setup", side_effect=_breakout_eval), patch(
+        ), patch("multiagent_team.strategy_agent.StrategyAgent.evaluate_setup", wraps=orch.strategy_agent.evaluate_setup), patch(
             "src.technical_analysis.detect_news_or_abnormal_volatility", return_value=(False, "")
         ):
             res = orch.propose_on_demand_trade(symbol="BTCUSD")

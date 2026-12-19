@@ -1,5 +1,3 @@
-> Archived specification. See [current replay methodology](TIME_MACHINE_REPLAY.md) for the active gates, execution costs and paper comparisons.
-
 # TIME MACHINE ENGINE: QUANTITATIVE ARCHITECTURE & HISTORICAL VALIDATION SPECIFICATION
 
 **Author:** Quantitative Research & Risk Engineering  

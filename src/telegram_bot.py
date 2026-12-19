@@ -6,7 +6,6 @@ Provides trailing stop alerts, position monitoring, and command handling (/statu
 
 from typing import Dict, Any, Optional, Tuple, List
 import os
-import math
 import sys
 import time
 import threading
@@ -14,8 +13,7 @@ import uuid
 import json
 import hashlib
 import logging
-from src.telegram_transport import telegram_request
-from src.delta_client import account_error, verified_positions
+import requests
 # pyrefly: ignore[missing-import]
 from dotenv import load_dotenv
 
@@ -190,7 +188,8 @@ class TelegramConfirmationBot:
             return
         try:
             url = f"{self.base_url}/getUpdates"
-            data = telegram_request(url, params={"offset": -1, "timeout": 0})
+            res = requests.get(url, params={"offset": -1, "timeout": 2}, timeout=5)
+            data = res.json()
             if data.get("ok") and data.get("result"):
                 self.last_update_id = data["result"][-1]["update_id"] + 1
         except Exception:
@@ -200,8 +199,7 @@ class TelegramConfirmationBot:
         self,
         text: str,
         reply_markup: Optional[Dict[str, Any]] = None,
-        chat_id: Optional[str] = None,
-        parse_mode: str = "HTML",
+        chat_id: Optional[str] = None
     ) -> Optional[int]:
         """Send formatted HTML message to Telegram. Returns message_id if successful."""
         if not self.is_configured:
@@ -218,16 +216,17 @@ class TelegramConfirmationBot:
             payload: Dict[str, Any] = {
                 "chat_id": str(target_chat),
                 "text": text,
-                "parse_mode": parse_mode,
+                "parse_mode": "HTML",
                 "disable_web_page_preview": True
             }
             if reply_markup:
                 payload["reply_markup"] = reply_markup
 
-            data = telegram_request(url, json=payload)
+            res = requests.post(url, json=payload, timeout=10)
+            data = res.json()
             if data.get("ok"):
                 return data["result"]["message_id"]
-            logger.error("Telegram sendMessage failed: %s", data.get("description"))
+            logger.error(f"Telegram sendMessage failed to {target_chat}: {data.get('description')}")
             return None
         except Exception as e:
             logger.error(f"Telegram network error: {e}")
@@ -235,6 +234,7 @@ class TelegramConfirmationBot:
 
     def send_alert(self, text: str, chat_id: Optional[str] = None) -> bool:
         """Alias for send_message to ensure compatibility with emergency alerts."""
+        # pyrefly: ignore[unexpected-keyword]
         return bool(self.send_message(text, parse_mode="Markdown", chat_id=chat_id))
 
     def send_photo(
@@ -265,15 +265,16 @@ class TelegramConfirmationBot:
 
             if isinstance(photo_path_or_bytes, (bytes, bytearray)):
                 files = {"photo": ("candlestick_chart.png", photo_path_or_bytes, "image/png")}
-                data_res = telegram_request(url, data=data, files=files)
+                res = requests.post(url, data=data, files=files, timeout=25)
             elif isinstance(photo_path_or_bytes, str) and os.path.exists(photo_path_or_bytes):
                 with open(photo_path_or_bytes, "rb") as f:
                     files = {"photo": (os.path.basename(photo_path_or_bytes), f, "image/png")}
-                    data_res = telegram_request(url, data=data, files=files)
+                    res = requests.post(url, data=data, files=files, timeout=25)
             else:
                 logger.error(f"TelegramConfirmationBot: Invalid photo path: {photo_path_or_bytes}")
                 return None
 
+            data_res = res.json()
             if data_res.get("ok"):
                 return data_res["result"]["message_id"]
             logger.warning(f"Telegram sendPhoto failed: {data_res.get('description')}")
@@ -360,12 +361,13 @@ class TelegramConfirmationBot:
             if reply_markup is not None:
                 payload["reply_markup"] = reply_markup
 
-            return telegram_request(url, json=payload).get("ok", False)
+            res = requests.post(url, json=payload, timeout=10)
+            return res.json().get("ok", False)
         except Exception as e:
             logger.error(f"Telegram editMessage error: {e}")
             return False
 
-    def answer_callback(self, callback_query_id: str, text: str, show_alert: bool = False) -> bool:
+    def answer_callback(self, callback_query_id: str, text: str) -> bool:
         """Acknowledge Telegram callback query."""
         if not self.is_configured:
             return False
@@ -375,9 +377,10 @@ class TelegramConfirmationBot:
             payload = {
                 "callback_query_id": callback_query_id,
                 "text": text,
-                "show_alert": show_alert
+                "show_alert": False
             }
-            return telegram_request(url, json=payload).get("ok", False)
+            res = requests.post(url, json=payload, timeout=10)
+            return res.json().get("ok", False)
         except Exception as e:
             logger.error(f"Telegram answerCallbackQuery error: {e}")
             return False
@@ -560,18 +563,8 @@ class TelegramConfirmationBot:
         ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
         aoi_detail = (confluence or {}).get("area_of_interest_detail", "")
         aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
-        box_detail = (confluence or {}).get("box_theory_detail", "")
-        box_line = f"📦 <b>Box Theory:</b> <i>{box_detail}</i>\n" if box_detail else ""
-        fp_detail = (confluence or {}).get("footprint_detail", "")
-        fp_line = f"👣 <b>Footprint:</b> <i>{fp_detail}</i>\n" if fp_detail else ""
-        venue_line = ""
-        if trade_spec.get("market_signal"):
-            reference = float(trade_spec["market_signal"]["entry_price"])
-            venue_line = (f"🧪 <b>TESTNET ORDER</b> · Live signal at {fmt_p(reference)}\n"
-                          "The entry, stop and target below are testnet prices.\n")
         proposal_text = (
             f"{title}\n"
-            f"{venue_line}"
             f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u> ({score_badge})</b>{boost_tag}\n"
             f"💎 <b>PROFILE:</b> <b>{rr_badge}</b> <i>({rr_desc})</i>\n"
             f"{boost_line}"
@@ -597,8 +590,6 @@ class TelegramConfirmationBot:
             f"{backtest_line}"
             f"{aoi_line}"
             f"{ob_line}"
-            f"{box_line}"
-            f"{fp_line}"
             f"🛡️ <b>Protection:</b> Risk Slashed at +0.80R · Green Profit Locked at +1.10R\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"<i>Tap below to approve or decline (Expires in {timeout_seconds // 60}m):</i>"
@@ -611,9 +602,6 @@ class TelegramConfirmationBot:
         Strictly omits private account details (balance, margin, contracts, leverage,
         dollar risk, active position/scale-in info) and provides NO execution authority.
         """
-        if trade_spec.get("market_signal"):
-            signal = trade_spec["market_signal"]
-            trade_spec = {**trade_spec, **signal, "reward_to_risk_ratio": signal["planned_rr_ratio"]}
         symbol = trade_spec.get("symbol", "N/A")
         side = str(trade_spec.get("side", "")).upper()
         emoji_dir = "🟢 LONG" if side == "BUY" else "🔴 SHORT"
@@ -661,12 +649,8 @@ class TelegramConfirmationBot:
 
         ob_detail = confluence.get("order_block_detail", "")
         aoi_detail = confluence.get("area_of_interest_detail", "")
-        box_detail = confluence.get("box_theory_detail", "")
         aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
         ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
-        box_line = f"📦 <b>Box Theory:</b> <i>{box_detail}</i>\n" if box_detail else ""
-        fp_detail = confluence.get("footprint_detail", "")
-        fp_line = f"👣 <b>Footprint:</b> <i>{fp_detail}</i>\n" if fp_detail else ""
 
         return (
             f"📢 <b>[TRADE SIGNAL PROPOSAL]</b>\n"
@@ -682,8 +666,6 @@ class TelegramConfirmationBot:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"{aoi_line}"
             f"{ob_line}"
-            f"{box_line}"
-            f"{fp_line}"
             f"{backtest_line}"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📡 <i>Read-only trade proposal · Signal broadcast only.</i>"
@@ -835,7 +817,7 @@ class TelegramConfirmationBot:
             # 4. Mandatory Revalidation with Fresh Live Market Data
             if client:
                 try:
-                    t_res = client.get_ticker(symbol, use_execution_venue=True)
+                    t_res = client.get_ticker(symbol)
                     if not t_res or not t_res.get("success"):
                         self.answer_callback(cb_id, "❌ Execution rejected: Live market ticker unavailable.")
                         self._record_approval_audit(trade_id, user_info, "REJECTED_STALE_TICKER", "Live ticker refresh failed", trade_spec)
@@ -850,7 +832,7 @@ class TelegramConfirmationBot:
                         return False
 
                     cur_mark = float(t_res.get("result", {}).get("mark_price") or 0.0)
-                    if not math.isfinite(cur_mark) or cur_mark <= 0:
+                    if cur_mark <= 0:
                         self.answer_callback(cb_id, "❌ Execution rejected: Invalid mark price from exchange.")
                         self._record_approval_audit(trade_id, user_info, "REJECTED_INVALID_MARK", "Zero mark price", trade_spec)
                         result_holder["confirmed"] = False
@@ -922,7 +904,6 @@ class TelegramConfirmationBot:
         [Confirm] or [Reject], or until timeout.
         Returns True ONLY if user explicitly clicked Confirm and pre-execution validation passes!
         """
-        trade_spec.pop("telegram_delivery_failed", None)
         if not self.is_configured:
             logger.error("❌ Telegram is not configured! Refusing to trade without user permission.")
             return False
@@ -956,7 +937,6 @@ class TelegramConfirmationBot:
         }
 
         # Send directional candlestick projection chart (auto-generate if caller didn't attach one)
-        signal = trade_spec.get("market_signal") or trade_spec
         chart_path = trade_spec.get("chart_path")
         if not chart_path or not os.path.exists(str(chart_path)):
             try:
@@ -991,9 +971,9 @@ class TelegramConfirmationBot:
                     if c_dict:
                         side_str = str(trade_spec.get("side", "")).upper()
                         is_buy = side_str in ("BUY", "LONG")
-                        sl_p = float(signal.get("stop_loss_price") or 0.0)
-                        tp_p = float(signal.get("take_profit_price") or 0.0)
-                        cur_p = float(signal.get("entry_price") or c_dict["c"][-1])
+                        sl_p = float(trade_spec.get("stop_loss_price") or 0.0)
+                        tp_p = float(trade_spec.get("take_profit_price") or 0.0)
+                        cur_p = float(trade_spec.get("entry_price") or c_dict["c"][-1])
                         chart_kl = {
                             "breakout_level": cur_p if is_buy else tp_p,
                             "breakdown_level": sl_p if is_buy else cur_p,
@@ -1004,7 +984,7 @@ class TelegramConfirmationBot:
                                 "entry": cur_p,
                                 "sl": sl_p,
                                 "tp": tp_p,
-                                "rr": float(signal.get("planned_rr_ratio") or 2.0),
+                                "rr": float(trade_spec.get("planned_rr_ratio") or 2.0),
                             },
                             "bullish_breakout_plan": {
                                 "take_profit_price": tp_p if is_buy else 0.0,
@@ -1016,8 +996,6 @@ class TelegramConfirmationBot:
                             },
                             "order_blocks": trade_spec.get("order_block_profile") or {},
                             "area_of_interest": trade_spec.get("area_of_interest_profile") or {},
-                            "box_theory": trade_spec.get("box_theory_profile") or {},
-                            "candlestick_footprints": trade_spec.get("candlestick_footprints_profile") or {},
                         }
                         chart_path = generate_candlestick_chart(c_dict, sym_c, key_levels=chart_kl, timeframe_label="15m")
                         trade_spec["chart_path"] = chart_path
@@ -1028,11 +1006,11 @@ class TelegramConfirmationBot:
             try:
                 sym_c = str(trade_spec.get("symbol", "")).upper()
                 side_c = str(trade_spec.get("side", "")).upper()
-                entry_c = float(signal.get("entry_price") or 0.0)
-                sl_c = float(signal.get("stop_loss_price") or 0.0)
-                tp_c = float(signal.get("take_profit_price") or 0.0)
+                entry_c = float(trade_spec.get("entry_price") or 0.0)
+                sl_c = float(trade_spec.get("stop_loss_price") or 0.0)
+                tp_c = float(trade_spec.get("take_profit_price") or 0.0)
                 chart_cap = (
-                    f"📊 <b>{sym_c} {side_c} Market Signal (15m)</b>\n"
+                    f"📊 <b>{sym_c} {side_c} Position Projection (15m)</b>\n"
                     f"Entry: <code>${entry_c:,.2f}</code> | SL: <code>${sl_c:,.2f}</code> | TP: <code>${tp_c:,.2f}</code>"
                 )
                 self.send_photo(chart_path, caption=chart_cap, chat_id=target_chat)
@@ -1044,7 +1022,6 @@ class TelegramConfirmationBot:
         else:
             msg_id = self.send_message(proposal_text, reply_markup=reply_markup)
         if not msg_id:
-            trade_spec["telegram_delivery_failed"] = True
             logger.error("Failed to post proposal message to Telegram!")
             return False
 
@@ -1347,7 +1324,8 @@ class TelegramConfirmationBot:
 
             url = f"{self.base_url}/getUpdates"
             params = {"offset": self.last_update_id, "timeout": 2}
-            data = telegram_request(url, params=params)
+            res = requests.get(url, params=params, timeout=5)
+            data = res.json()
             if data.get("ok"):
                 updates = data.get("result", [])
                 if updates:
@@ -1527,41 +1505,44 @@ class TelegramConfirmationBot:
 
             try:
                 wallet = client.get_wallet_balances()
+                avail_usd = 0.0
+                if isinstance(wallet, dict) and wallet.get("result"):
+                    for a in wallet["result"]:
+                        if a.get("asset_symbol") in ["USD", "USDT", "USDC"]:
+                            avail_usd += float(a.get("available_balance", "0") or 0.0)
+                elif isinstance(wallet, dict) and wallet.get("meta", {}).get("net_equity"):
+                    avail_usd = float(wallet["meta"]["net_equity"])
+
                 pos_res = client.get_positions()
-                active_pos = verified_positions(pos_res)
+                active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0] if pos_res.get("success") else []
                 orders_res = client.get_open_orders()
-                orders = orders_res.get("result") if orders_res.get("success") else None
-                balances = wallet.get("result") if wallet.get("success") else None
-                cash = "Unknown"
-                if isinstance(balances, list):
-                    values = [float(a["available_balance"]) for a in balances
-                              if a.get("asset_symbol") in ("USD", "USDT", "USDC")
-                              and a.get("available_balance") is not None]
-                    if values and math.isfinite(sum(values)):
-                        cash = f"${sum(values):,.2f} USD"
+                open_orders = orders_res.get("result", []) if orders_res.get("success") else []
 
                 status_lines = [
-                    "<b>Delta bot status</b>",
-                    f"Available cash: <code>{cash}</code>",
-                    f"Active positions: {len(active_pos) if active_pos is not None else 'Unknown'}",
-                    f"Open orders: {len(orders) if isinstance(orders, list) else 'Unknown'}",
+                    "🤖 <b>[DELTA 24/7 CLOUD BOT STATUS]</b>",
+                    "━━━━━━━━━━━━━━━━━━━━━━",
+                    "• <b>Cloud Status:</b> 🟢 <b>SCANNING 24/7 (SILENT MODE)</b>",
+                    f"• <b>Available Cash:</b> <code>${avail_usd:,.2f} USD</code>",
+                    f"• <b>Active Positions:</b> <b>{len(active_pos)}</b> | <b>Open Orders:</b> <b>{len(open_orders)}</b>",
+                    "• <b>Notifications:</b> ⚡ <b>Only on Trade Signals & Exits</b>",
+                    "• <b>Core Focus:</b> 🌟 <b>BTC, ETH, XAU (Gold)</b>"
                 ]
-                if cash == "Unknown":
-                    status_lines.append(f"Wallet: {account_error(wallet)}")
-                if active_pos is None:
-                    status_lines.append(f"Positions: {account_error(pos_res)}")
-                if not isinstance(orders, list):
-                    status_lines.append(f"Orders: {account_error(orders_res)}")
-                if active_pos is None or cash == "Unknown":
-                    status_lines.append("New proposals paused until the account can be verified.")
-                status_lines.append(orchestrator.system_monitor.scan_summary())
+
+                if not pos_res.get("success"):
+                    err = pos_res.get("error", {})
+                    err_code = err.get("code") if isinstance(err, dict) else str(err)
+                    if "ip_not_whitelisted" in err_code:
+                        client_ip = err.get("context", {}).get("client_ip", "") if isinstance(err, dict) else ""
+                        status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
+                        status_lines.append(f"⚠️ <b>DELTA API WARNING:</b> IP Whitelisting active on your key.")
+                        status_lines.append(f"  <i>Please edit your key on Delta Exchange and leave Allowed IPs blank so cloud IP <code>{client_ip}</code> is permitted.</i>")
 
                 if active_pos:
                     status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
                     status_lines.append("📊 <b>ACTIVE RUNNING POSITION:</b>")
                     for p in active_pos:
-                        sym = p.get("product_symbol") or p.get("symbol")
-                        raw_size = float(p["size"])
+                        sym = p.get("product_symbol")
+                        raw_size = int(p.get("size", 0))
                         dir_tag = "🟢 LONG" if raw_size > 0 else "🔴 SHORT"
                         ent = float(p.get("entry_price", 0))
                         mark = float(p.get("mark_price", 0))
@@ -1574,7 +1555,7 @@ class TelegramConfirmationBot:
                 status_lines.append("⚡ <i>Type /positions for active trades, /trade to propose, or /levels for chart.</i>")
                 reply("\n".join(status_lines))
             except Exception as e:
-                reply("Could not verify account status. Check Delta directly.")
+                reply(f"⚠️ Error fetching status: {e}")
 
         elif cmd in ["/scan", "/market"]:
             # Route to breakout levels which gives clear, structured market plans and candlestick chart
@@ -1592,24 +1573,34 @@ class TelegramConfirmationBot:
 
             try:
                 pos_res = client.get_positions()
-                active_pos = verified_positions(pos_res)
-                if active_pos is None:
-                    reply(f"<b>Open positions unknown.</b> {account_error(pos_res)}. "
-                          "Check positions and protective orders directly on Delta.")
+                if not pos_res.get("success"):
+                    err = pos_res.get("error", "Failed to query Delta Exchange API")
+                    err_code = err.get("code") if isinstance(err, dict) else str(err)
+                    if "ip_not_whitelisted" in err_code:
+                        client_ip = err.get("context", {}).get("client_ip", "") if isinstance(err, dict) else ""
+                        reply(
+                            f"🔒 <b>[DELTA EXCHANGE IP RESTRICTION DETECTED]</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"• <b>Issue:</b> Your Delta API Key has IP Whitelisting enabled.\n"
+                            f"• <b>Cloud Server IP:</b> <code>{client_ip}</code>\n"
+                            f"• <b>Quick Fix:</b> Log into Delta Exchange (Settings → API Keys), edit your key and <b>leave the Allowed IPs / IP Whitelist field completely blank</b> (or allow all IPs).\n"
+                            f"• Once saved, your cloud bot will instantly access positions and execute trades 24/7!"
+                        )
+                    else:
+                        reply(f"⚠️ <b>Could not fetch positions from Delta Exchange:</b>\n<code>{err}</code>")
                     return
+
+                active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0]
+                orders_res = client.get_open_orders()
+                open_orders = orders_res.get("result", []) if orders_res.get("success") else []
+
                 if not active_pos:
-                    reply("<b>No open positions.</b>")
+                    reply("📊 <b>No open positions.</b> Capital is 100% in cash USD.")
                 else:
-                    orders_res = client.get_open_orders()
-                    open_orders = orders_res.get("result") if orders_res.get("success") else None
-                    orders_known = isinstance(open_orders, list)
-                    lines = ["<b>Active open positions</b>"]
-                    if not orders_known:
-                        lines.append(f"Protective orders unknown. {account_error(orders_res)}")
-                        open_orders = []
+                    lines = ["📊 <b>[ACTIVE OPEN POSITIONS]</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
                     for p in active_pos:
-                        sym = p.get("product_symbol") or p.get("symbol")
-                        raw_size = float(p["size"])
+                        sym = p.get("product_symbol")
+                        raw_size = int(p.get("size", 0))
                         dir_str = "🟢 LONG" if raw_size > 0 else "🔴 SHORT"
                         contracts = abs(raw_size)
                         ent = float(p.get("entry_price", 0))
@@ -1618,7 +1609,8 @@ class TelegramConfirmationBot:
 
                         # Look up active bracket SL and TP orders
                         pid = p.get("product_id")
-                        sl_price = tp_price = "None" if orders_known else "Unknown"
+                        sl_price = "None"
+                        tp_price = "None"
                         for o in open_orders:
                             if o.get("product_id") == pid:
                                 s_type = o.get("stop_order_type")
@@ -1644,7 +1636,7 @@ class TelegramConfirmationBot:
                     lines.append("🛡️ <i>Actively monitored by Trailing Stop Manager (+0.50R BE Shield).</i>")
                     reply("\n".join(lines))
             except Exception as e:
-                reply("Could not verify positions. Check Delta directly.")
+                reply(f"⚠️ Error fetching positions: {e}")
 
         elif cmd in ["/trade", "/proposal", "/propose", "/scalp", "/findtrade", "/find_trade"]:
             if not is_admin:
@@ -1735,8 +1727,6 @@ class TelegramConfirmationBot:
                 try:
                     if hasattr(orchestrator, "propose_on_demand_trade"):
                         res = orchestrator.propose_on_demand_trade(symbol=target_sym, side=requested_side, chat_id=target_chat)
-                        if not isinstance(res, dict):
-                            res = {"status": "FAILED", "reason": "No trade response returned."}
                         status = res.get("status", "")
                         code = res.get("code", "")
                         if res.get("notified"):

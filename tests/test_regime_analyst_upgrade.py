@@ -379,7 +379,7 @@ class TestRegimeAnalystUpgrade(unittest.TestCase):
             "atr_pct": 1.80
         }
 
-        agent.analyze_symbol = MagicMock(side_effect=lambda sym, res, *, candle_cutoff: mock_btc if "BTC" in sym else mock_eth)
+        agent.analyze_symbol = MagicMock(side_effect=lambda sym, res: mock_btc if "BTC" in sym else mock_eth)
 
         scan = agent.scan_universe(["BTCUSD", "ETHUSD"])
 

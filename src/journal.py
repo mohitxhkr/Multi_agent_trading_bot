@@ -201,8 +201,7 @@ def record_trade_exit(
     exit_reason: str,
     postmortem_notes: str = "",
     mfe_r: float = 0.0,
-    mae_r: float = 0.0,
-    settlement: Optional[Dict[str, Any]] = None
+    mae_r: float = 0.0
 ) -> Optional[Dict[str, Any]]:
     """Record a trade closure and update overall performance stats with MFE/MAE tracking."""
     journal = load_journal()
@@ -216,7 +215,7 @@ def record_trade_exit(
             break
 
     # 2. Secondary fallback match: by symbol if trade_id was passed generically (e.g. trade_BTCUSD)
-    if not found and not settlement:
+    if not found:
         sym_clean = trade_id.replace("trade_", "").upper()
         for t in reversed(journal["trades"]):
             if (t.get("symbol") == sym_clean or sym_clean in t.get("symbol", "")) and t.get("status") == "OPEN":
@@ -227,9 +226,6 @@ def record_trade_exit(
         return None
 
     actual_trade_id = found.get("trade_id", trade_id)
-    if settlement:
-        found.update({k: settlement[k] for k in ("entry_price", "contracts", "fees", "funding", "gross_pnl")})
-        now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(settlement["exit_timestamp"]))
     found["status"] = "CLOSED"
     found["exit_price"] = exit_price
     found["exit_time"] = now_str
@@ -246,7 +242,6 @@ def record_trade_exit(
                 """
                 UPDATE trades SET
                     status = 'CLOSED',
-                    entry_price = ?, contracts = ?,
                     exit_price = ?,
                     exit_time = ?,
                     realized_pnl_usd = ?,
@@ -257,7 +252,7 @@ def record_trade_exit(
                 WHERE trade_id = ?
                 """,
                 (
-                    found["entry_price"], found["contracts"], exit_price, now_str, round(realized_pnl_usd, 2),
+                    exit_price, now_str, round(realized_pnl_usd, 2),
                     exit_reason, postmortem_notes, round(mfe_r, 2), round(mae_r, 2),
                     actual_trade_id
                 )

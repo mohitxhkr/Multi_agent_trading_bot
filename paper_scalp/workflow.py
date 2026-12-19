@@ -24,6 +24,10 @@ def qualify(o, trade):
     require(all(assets.get(s,{}).get("status") in ("CONFIRMED","PROVISIONAL")
                 and not assets[s].get("error") for s in ("BTCUSD","ETHUSD")), "REGIME_VETO")
     raw = assets[symbol]
+    for key,profile in (("order_blocks","order_block_profile"),("area_of_interest","area_of_interest_profile")):
+        intraday = (raw.get("macro_15m") or {}).get(key)
+        if intraday or raw.get(key):
+            trade[profile] = dict(intraday or raw[key],timeframe="15m" if intraday else "1h")
     require(not raw.get("news_blocked"), "NEWS_VETO")
     news = o._collect_news_sentiment_safe()
     if news is None:

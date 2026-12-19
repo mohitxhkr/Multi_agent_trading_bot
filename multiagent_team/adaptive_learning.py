@@ -280,7 +280,7 @@ class AdaptiveLearningEngine:
             else:
                 gross_pnl = (entry_price - exit_price) * contracts * c_val
 
-        fees = abs(float(raw_trade.get("fees") or raw_trade.get("fee_usd") or 0.0))
+        fees = float(raw_trade.get("fees") or raw_trade.get("fee_usd") or 0.0)
         slippage = abs(float(raw_trade.get("slippage") or raw_trade.get("slippage_usd") or 0.0))
         funding = float(raw_trade.get("funding") or raw_trade.get("funding_usd") or 0.0)
 
@@ -309,6 +309,7 @@ class AdaptiveLearningEngine:
         mae_r = float(raw_trade.get("mae_r") or raw_trade.get("mae") or min(0.0, net_r))
 
         verified_record: Dict[str, Any] = {
+            "pattern_key": raw_trade.get("pattern_key"),
             "trade_id": trade_id,
             "symbol": symbol,
             "side": side,
@@ -1032,6 +1033,10 @@ class AdaptiveLearningEngine:
             "strategy": spec.get("strategy", "Scalp"),
             "confluence_score": spec.get("confluence_score", 85)
         }
+        for key in ("pattern_key", "fees", "funding", "gross_pnl", "entry_timestamp", "exit_timestamp",
+                    "holding_duration_seconds", "contract_value", "mfe_r", "mae_r"):
+            if key in spec:
+                trade_payload[key] = spec[key]
         self.ingest_trade_record(trade_payload)
 
         # Legacy-compatible scoring & diagnosis
@@ -1040,7 +1045,7 @@ class AdaptiveLearningEngine:
         scoring = self.score_trade(symbol, side, realized_pnl, r_multiple, exit_reason, spec)
         diagnosis = self.diagnose_root_cause(symbol, side, is_win, is_be, r_multiple, spec)
 
-        pattern_key = self._derive_pattern_key(symbol, side, spec.get("strategy", ""), spec.get("confluence", {}))
+        pattern_key = spec.get("pattern_key") or self._derive_pattern_key(symbol, side, spec.get("strategy", ""), spec.get("confluence", {}))
         pat_data = self.memory["patterns"].get(pattern_key, {
             "pattern_key": pattern_key,
             "status": "EVALUATING",
@@ -1076,7 +1081,7 @@ class AdaptiveLearningEngine:
         outcome = trade["outcome"]
         r = trade["net_r"]
 
-        pattern_key = self._derive_pattern_key(sym, side, trade.get("strategy", ""), {})
+        pattern_key = trade.get("pattern_key") or self._derive_pattern_key(sym, side, trade.get("strategy", ""), {})
         pat = self.memory["patterns"].setdefault(pattern_key, {
             "pattern_key": pattern_key,
             "total_trades": 0,

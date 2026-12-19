@@ -6,6 +6,7 @@ Provides trailing stop alerts, position monitoring, and command handling (/statu
 
 from typing import Dict, Any, Optional, Tuple, List
 import os
+import math
 import sys
 import time
 import threading
@@ -13,7 +14,8 @@ import uuid
 import json
 import hashlib
 import logging
-import requests
+from src.telegram_transport import telegram_request
+from src.delta_client import account_error, verified_positions
 # pyrefly: ignore[missing-import]
 from dotenv import load_dotenv
 
@@ -188,8 +190,7 @@ class TelegramConfirmationBot:
             return
         try:
             url = f"{self.base_url}/getUpdates"
-            res = requests.get(url, params={"offset": -1, "timeout": 2}, timeout=5)
-            data = res.json()
+            data = telegram_request(url, params={"offset": -1, "timeout": 0})
             if data.get("ok") and data.get("result"):
                 self.last_update_id = data["result"][-1]["update_id"] + 1
         except Exception:
@@ -199,7 +200,8 @@ class TelegramConfirmationBot:
         self,
         text: str,
         reply_markup: Optional[Dict[str, Any]] = None,
-        chat_id: Optional[str] = None
+        chat_id: Optional[str] = None,
+        parse_mode: str = "HTML",
     ) -> Optional[int]:
         """Send formatted HTML message to Telegram. Returns message_id if successful."""
         if not self.is_configured:
@@ -216,17 +218,16 @@ class TelegramConfirmationBot:
             payload: Dict[str, Any] = {
                 "chat_id": str(target_chat),
                 "text": text,
-                "parse_mode": "HTML",
+                "parse_mode": parse_mode,
                 "disable_web_page_preview": True
             }
             if reply_markup:
                 payload["reply_markup"] = reply_markup
 
-            res = requests.post(url, json=payload, timeout=10)
-            data = res.json()
+            data = telegram_request(url, json=payload)
             if data.get("ok"):
                 return data["result"]["message_id"]
-            logger.error(f"Telegram sendMessage failed to {target_chat}: {data.get('description')}")
+            logger.error("Telegram sendMessage failed: %s", data.get("description"))
             return None
         except Exception as e:
             logger.error(f"Telegram network error: {e}")
@@ -234,7 +235,6 @@ class TelegramConfirmationBot:
 
     def send_alert(self, text: str, chat_id: Optional[str] = None) -> bool:
         """Alias for send_message to ensure compatibility with emergency alerts."""
-        # pyrefly: ignore[unexpected-keyword]
         return bool(self.send_message(text, parse_mode="Markdown", chat_id=chat_id))
 
     def send_photo(
@@ -265,16 +265,15 @@ class TelegramConfirmationBot:
 
             if isinstance(photo_path_or_bytes, (bytes, bytearray)):
                 files = {"photo": ("candlestick_chart.png", photo_path_or_bytes, "image/png")}
-                res = requests.post(url, data=data, files=files, timeout=25)
+                data_res = telegram_request(url, data=data, files=files)
             elif isinstance(photo_path_or_bytes, str) and os.path.exists(photo_path_or_bytes):
                 with open(photo_path_or_bytes, "rb") as f:
                     files = {"photo": (os.path.basename(photo_path_or_bytes), f, "image/png")}
-                    res = requests.post(url, data=data, files=files, timeout=25)
+                    data_res = telegram_request(url, data=data, files=files)
             else:
                 logger.error(f"TelegramConfirmationBot: Invalid photo path: {photo_path_or_bytes}")
                 return None
 
-            data_res = res.json()
             if data_res.get("ok"):
                 return data_res["result"]["message_id"]
             logger.warning(f"Telegram sendPhoto failed: {data_res.get('description')}")
@@ -361,13 +360,12 @@ class TelegramConfirmationBot:
             if reply_markup is not None:
                 payload["reply_markup"] = reply_markup
 
-            res = requests.post(url, json=payload, timeout=10)
-            return res.json().get("ok", False)
+            return telegram_request(url, json=payload).get("ok", False)
         except Exception as e:
             logger.error(f"Telegram editMessage error: {e}")
             return False
 
-    def answer_callback(self, callback_query_id: str, text: str) -> bool:
+    def answer_callback(self, callback_query_id: str, text: str, show_alert: bool = False) -> bool:
         """Acknowledge Telegram callback query."""
         if not self.is_configured:
             return False
@@ -377,318 +375,154 @@ class TelegramConfirmationBot:
             payload = {
                 "callback_query_id": callback_query_id,
                 "text": text,
-                "show_alert": False
+                "show_alert": show_alert
             }
-            res = requests.post(url, json=payload, timeout=10)
-            return res.json().get("ok", False)
+            return telegram_request(url, json=payload).get("ok", False)
         except Exception as e:
             logger.error(f"Telegram answerCallbackQuery error: {e}")
             return False
 
-    def format_trade_proposal_card(self, trade_spec: Dict[str, Any], timeout_seconds: int = 300) -> str:
-        """Format an institutional trade proposal card for Telegram presentation."""
-        symbol = trade_spec.get("symbol", "N/A")
-        side = trade_spec.get("side", "").upper()
-        emoji_dir = "🟢 LONG" if side == "BUY" else "🔴 SHORT"
-        entry = float(trade_spec.get("entry_price") or trade_spec.get("entry") or 0.0)
-        sl = float(trade_spec.get("stop_loss_price") or trade_spec.get("stop_loss") or 0.0)
-        tp = float(trade_spec.get("take_profit_price") or trade_spec.get("take_profit") or 0.0)
-        rr = float(trade_spec.get("reward_to_risk_ratio") or trade_spec.get("planned_rr_ratio") or 0.0)
-        if rr <= 0 and entry > 0 and sl > 0 and tp > 0 and abs(entry - sl) > 0:
-            rr = round(abs(tp - entry) / abs(entry - sl), 2)
-        if rr <= 0:
-            rr = 2.0
-        contracts = int(trade_spec.get("contracts") or 1)
-        leverage = int(float(trade_spec.get("leverage") or 25))
-        margin = float(trade_spec.get("required_margin_usd") or 0.0)
-        risk_usd = float(trade_spec.get("dollar_risk_usd") or 0.0)
-        risk_pct = float(trade_spec.get("risk_pct") or 0.0)
-        strategy = trade_spec.get("strategy") or trade_spec.get("strategy_name") or "High-Probability Edge"
-        confluence = trade_spec.get("confluence", {})
-
-        def fmt_p(p: float) -> str:
-            if p < 0.1:
-                return f"${p:,.6f}"
-            elif p < 1.0:
-                return f"${p:,.5f}"
-            elif p < 10.0:
-                return f"${p:,.4f}"
-            else:
-                return f"${p:,.2f}"
-
-        reward_usd = risk_usd * (rr if rr > 0 else 2.0)
-        tm = trade_spec.get("time_machine") or trade_spec.get("backtest") or trade_spec.get("backtest_data") or {}
-        if not isinstance(tm, dict):
-            tm = {}
-
-        wins = int(tm.get("wins", 0) or 0)
-        losses = int(tm.get("losses", 0) or 0)
-        sample_size = int(tm.get("sample_size") or (wins + losses) or tm.get("total_matches", 0) or 0)
-
-        win_rate = tm.get("win_rate_pct")
-        if win_rate is None:
-            win_rate = tm.get("win_rate")
-        if win_rate is None:
-            win_rate = trade_spec.get("win_rate_pct") or trade_spec.get("win_rate")
-
-        if win_rate is not None:
-            try:
-                win_rate = float(win_rate)
-            except (ValueError, TypeError):
-                win_rate = None
-
-        if sample_size <= 0 and (wins > 0 or losses > 0):
-            sample_size = wins + losses
-
-        ev_r = tm.get("expected_value_r")
-        if ev_r is not None:
-            try:
-                ev_r = float(ev_r)
-            except (ValueError, TypeError):
-                ev_r = None
-
-        pf = tm.get("profit_factor")
-        if pf is not None:
-            try:
-                pf = float(pf)
-            except (ValueError, TypeError):
-                pf = None
-
-        wilson = tm.get("wilson_ci_lower_pct")
-        if wilson is not None:
-            try:
-                wilson = float(wilson)
-            except (ValueError, TypeError):
-                wilson = None
-
-        # Display empirical backtest whenever win rate and/or samples exist (never suppress valid samples)
-        if win_rate is not None and win_rate > 0 and (sample_size > 0 or (wins + losses) > 0):
-            stat_parts = [f"<b>{win_rate:.0f}% Win Rate</b>"]
-            if sample_size > 0:
-                wl_str = f"({wins}W / {losses}L across <b>{sample_size} matches</b>)" if (wins > 0 or losses > 0) else f"(<b>{sample_size} matches</b>)"
-                stat_parts.append(wl_str)
-            stat_parts.append(f"<b>1:{rr:.1f} R:R</b>")
-            if ev_r is not None:
-                stat_parts.append(f"Net EV: <b>{ev_r:+.2f}R</b>")
-            if pf is not None and pf > 0:
-                stat_parts.append(f"PF: <b>{pf:.1f}x</b>")
-            if wilson is not None and wilson > 0:
-                stat_parts.append(f"Wilson: <b>{wilson:.0f}%</b>")
-
-            backtest_line = f"📊 <b>Empirical Backtest:</b> {' · '.join(stat_parts)}\n"
-        elif win_rate is not None and win_rate > 0:
-            backtest_line = f"📊 <b>Empirical Backtest:</b> <b>{win_rate:.0f}% Win Rate</b> · <b>1:{rr:.1f} R:R</b> (Walk-Forward Historical Edge)\n"
-        elif sample_size > 0:
-            backtest_line = f"📊 <b>Empirical Backtest:</b> Tested across <b>{sample_size} historical setups</b> · <b>1:{rr:.1f} R:R</b>\n"
-        else:
-            backtest_line = "📊 <b>Market Edge:</b> Multi-Timeframe SMC Confluence Aligned\n"
-
-        if tm.get("policy")=="REGULAR_DEMO":
-            label = tm["verdict"].replace("_"," ")
-            ev = f"{ev_r:+.3f}R" if ev_r is not None else "N/A"
-            wr = f"{win_rate:.1f}%" if win_rate is not None else "N/A"
-            backtest_line = (f"📊 <b>Time Machine · {label}</b>\n"
-                             f"15m · {tm.get('candles','?')} candles · {sample_size} trades · {wr} wins · net EV {ev}\n")
-        score = trade_spec.get("score", 85)
-        if score > 100 or score < 0:
-            from multiagent_team.strategy_agent import confluence_score
-            score = confluence_score(score)
-        clean_strat = strategy.replace("_", " ").title()
-
-        is_scale_in = bool(trade_spec.get("is_scale_in", False))
-        scale_parent = trade_spec.get("scale_in_parent", {})
-        existing_size = float(scale_parent.get("existing_size", 0))
-        unrealized_pnl = float(scale_parent.get("unrealized_pnl", 0.0))
-        title = "🔥 <b>[SCALE-IN: ADDING TO WINNER]</b>" if is_scale_in else "🎯 <b>[NEW TRADE PROPOSAL]</b>"
-
-        conv_mult = float(trade_spec.get("conviction_multiplier", 1.0))
-        boost_info = trade_spec.get("past_win_boost", {})
-        boost_reason = boost_info.get("reason")
-        boost_tag = f" · 🔥 <b>+{int(round((conv_mult - 1.0) * 100))}% Size Boost</b>" if conv_mult > 1.0 else ""
-        boost_line = ""
-        if conv_mult > 1.0:
-            boost_pct = int(round((conv_mult - 1.0) * 100))
-            r_str = f" · <i>{boost_reason}</i>" if boost_reason else ""
-            boost_line = f"🚀 <b>PAST WIN LOT BOOST:</b> <b>{conv_mult:.2f}x (+{boost_pct}% contracts)</b>{r_str}\n"
-
-        score_badge = "A+ PRIME CONVICTION" if score >= 90 else ("HIGH CONVICTION EDGE" if score >= 80 else "STANDARD")
-        rr_badge = trade_spec.get("risk_reward_badge") or "🟢 MIN RISK · MAX PROFIT"
-        rr_desc = trade_spec.get("risk_reward_desc") or "Asymmetric Institutional Alpha"
-
-        sent_info = trade_spec.get("sentiment_report") or {}
-        if not sent_info:
-            try:
-                from multiagent_team.news_sentiment_agent import NewsSentimentAgent
-                cached = NewsSentimentAgent().cached_report
-                if cached:
-                    sent_info = cached.model_dump() if hasattr(cached, "model_dump") else cached.dict()
-            except Exception:
-                sent_info = {}
-
-        fng_val = sent_info.get("fear_greed_index", 50)
-        fng_class = sent_info.get("fear_greed_classification", "Neutral")
-        sentiment_regime = sent_info.get("sentiment_regime", "NEUTRAL")
-        composite_score = sent_info.get("composite_score", 0.0)
-
-        if composite_score >= 0.15:
-            sent_tag = f"🟢 BULLISH BIAS ({composite_score:+.2f})"
-        elif composite_score <= -0.15:
-            sent_tag = f"🔴 BEARISH BIAS ({composite_score:+.2f})"
-        else:
-            sent_tag = f"⚪ NEUTRAL BIAS ({composite_score:+.2f})"
-
-        base_sym = symbol.replace("USD", "").replace("USDT", "").replace("-", "").replace("/", "").upper()
-        asset_sent = sent_info.get("asset_sentiment_map", {}).get(base_sym, {})
-        asset_sentiment_line = ""
-        if asset_sent:
-            a_bias = asset_sent.get("sentiment", "NEUTRAL")
-            a_emoji = "🟢" if a_bias == "BULLISH" else ("🔴" if a_bias == "BEARISH" else "⚪")
-            asset_sentiment_line = f" · {a_emoji} {base_sym} Sentiment: {a_bias} ({asset_sent.get('score', 0.0):+.2f})"
-
-        scale_in_block = (
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🏆 <b>ACTIVE TRADE GOING WELL:</b>\n"
-            f"• <b>Existing Position:</b> <code>{int(existing_size)} contracts</code> (PnL: <b>+${unrealized_pnl:.2f} USD</b>)\n"
-            f"• <b>Adding to Winner:</b> <code>+{contracts} contracts</code> (Second entry opportunity)\n"
-            f"• <b>New Combined Size:</b> <code>{int(existing_size + contracts)} contracts</code>\n"
-        ) if is_scale_in else ""
-
+    @staticmethod
+    def _zone_lines(spec):
+        """Keep the retested zone, otherwise show the nearest relevant range."""
         import html
-        dd_warnings = (
-            trade_spec.get("drawdown_warnings")
-            or (trade_spec.get("circuit_breaker") or {}).get("drawdown_warnings")
-            or []
-        )
-        dd_warning_block = ""
-        if dd_warnings:
-            warn_lines = "\n".join(f"• {html.escape(str(w))}" for w in dd_warnings)
-            dd_warning_block = (
-                f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"⚠️ <b>DRAWDOWN LIMIT NOTE:</b>\n"
-                f"{warn_lines}\n"
-            )
+        import math
+        lines = []
+        for key, title, active, levels in (
+            ("area_of_interest", "Area of interest", "active_retest_aoi",
+             (("nearest_demand_aoi","demand"),("nearest_supply_aoi","supply"))),
+            ("order_block", "Order block", "active_retest_ob",
+             (("nearest_bullish_ob","bullish"),("nearest_bearish_ob","bearish"))),
+        ):
+            profile = spec.get(key+"_profile") or {}
+            if not isinstance(profile,dict):
+                continue
+            frame = profile.get("timeframe")
+            label = title + (f" · {frame}" if frame in ("15m","1h") else "")
+            choices = levels if spec.get("side","").lower()=="buy" else levels[::-1]
+            hit = profile.get(active)
+            kind = str(profile.get("retest_type") or profile.get("bias") or "")
+            options = [(hit,levels[int("BEARISH" in kind)][1],"retest")] if hit else []
+            options.extend((profile.get(k),direction,"nearest") for k,direction in choices)
+            for zone,direction,state in options:
+                if not isinstance(zone,dict):
+                    continue
+                try:
+                    lo,hi = float(zone["low"]),float(zone["high"])
+                except (KeyError,TypeError,ValueError):
+                    continue
+                if 0 < lo <= hi and math.isfinite(hi):
+                    lines.append(f"{label} · {state} {direction}\n<code>${lo:,.2f} – ${hi:,.2f}</code>")
+                    break
+            else:
+                if frame:
+                    lines.append(f"{label} · no active zone")
+                else:
+                    detail = (spec.get("confluence") or {}).get(key+"_detail")
+                    if detail:
+                        lines.append(f"{title} · "+html.escape(str(detail)[:120]))
+        return lines
 
-        ob_detail = (confluence or {}).get("order_block_detail", "")
-        ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
-        aoi_detail = (confluence or {}).get("area_of_interest_detail", "")
-        aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
-        proposal_text = (
-            f"{title}\n"
-            f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u> ({score_badge})</b>{boost_tag}\n"
-            f"💎 <b>PROFILE:</b> <b>{rr_badge}</b> <i>({rr_desc})</i>\n"
-            f"{boost_line}"
-            f"{dd_warning_block}"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
-            f"• <b>Setup:</b> <i>{clean_strat}</i>\n"
-            f"{scale_in_block}"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🧠 <b>MARKET SENTIMENT &amp; MACRO PULSE:</b>\n"
-            f"• <b>Fear &amp; Greed:</b> <code>{fng_val}/100 ({fng_class})</code>\n"
-            f"• <b>Sentiment Polarity:</b> <b>{sent_tag}</b> [{sentiment_regime}]{asset_sentiment_line}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💵 <b>Total Risk:</b> <b>${risk_usd:,.2f} USD</b> <i>(Max loss if Stop Loss hits)</i>\n"
-            f"💰 <b>Total Reward:</b> <b>${reward_usd:,.2f} USD</b> <i>(Profit if Target hits)</i>\n"
-            f"⚖️ <b>Risk to Reward Ratio:</b> <b>1 : {rr:.1f}</b> <i>(Win ${rr:.1f} for every $1 risked)</i>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📍 <b>Entry:</b> <code>{fmt_p(entry)}</code>\n"
-            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>\n"
-            f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💼 <b>Order Size:</b> <code>{contracts} contracts</code> ({leverage}x Isolated | Margin: ~${margin:,.2f})\n"
-            f"{backtest_line}"
-            f"{aoi_line}"
-            f"{ob_line}"
-            f"🛡️ <b>Protection:</b> Risk Slashed at +0.80R · Green Profit Locked at +1.10R\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"<i>Tap below to approve or decline (Expires in {timeout_seconds // 60}m):</i>"
-        )
-        from multiagent_team.proposal_history import section
-        advisory = section(trade_spec)
-        if len(proposal_text)+len(advisory) >= 4000:
-            for optional in (aoi_line,ob_line,boost_line):
-                if optional:
-                    proposal_text = proposal_text.replace(optional,"",1)
-        proposal_text = proposal_text.replace(backtest_line,backtest_line+advisory,1)
-        return proposal_text
+    def format_trade_proposal_card(self, trade_spec: Dict[str, Any], timeout_seconds: int = 300) -> str:
+        return self._proposal_text(trade_spec,timeout_seconds,owner=True)
 
     def format_subscriber_trade_proposal_card(self, trade_spec: Dict[str, Any]) -> str:
-        """
-        Format a read-only public trade signal proposal for bot subscribers.
-        Strictly omits private account details (balance, margin, contracts, leverage,
-        dollar risk, active position/scale-in info) and provides NO execution authority.
-        """
-        symbol = trade_spec.get("symbol", "N/A")
-        side = str(trade_spec.get("side", "")).upper()
-        emoji_dir = "🟢 LONG" if side == "BUY" else "🔴 SHORT"
-        entry = float(trade_spec.get("entry_price") or trade_spec.get("entry") or 0.0)
-        sl = float(trade_spec.get("stop_loss_price") or trade_spec.get("stop_loss") or 0.0)
-        tp = float(trade_spec.get("take_profit_price") or trade_spec.get("take_profit") or 0.0)
-        rr = float(trade_spec.get("reward_to_risk_ratio") or trade_spec.get("planned_rr_ratio") or 0.0)
-        if rr <= 0 and entry > 0 and sl > 0 and tp > 0 and abs(entry - sl) > 0:
-            rr = round(abs(tp - entry) / abs(entry - sl), 2)
-        if rr <= 0:
-            rr = 1.8
-        strategy = trade_spec.get("strategy") or trade_spec.get("strategy_name") or "High-Probability Edge"
-        clean_strat = str(strategy).replace("_", " ").title()
-        score = trade_spec.get("score", 85)
-        if score > 100 or score < 0:
-            from multiagent_team.strategy_agent import confluence_score
-            score = confluence_score(score)
-        confluence = trade_spec.get("confluence") or {}
+        return self._proposal_text(trade_spec,0,owner=False)
 
-        def fmt_p(p: float) -> str:
-            if p < 0.1:
-                return f"${p:,.6f}"
-            elif p < 1.0:
-                return f"${p:,.5f}"
-            elif p < 10.0:
-                return f"${p:,.4f}"
-            else:
-                return f"${p:,.2f}"
+    def _proposal_text(self, spec, seconds, *, owner):
+        import html
+        import re
+        from multiagent_team.proposal_history import section
+        from multiagent_team.strategy_agent import confluence_score
 
-        tm = trade_spec.get("time_machine") or trade_spec.get("backtest") or {}
-        if not isinstance(tm, dict):
+        def safe(value,limit=80):
+            return html.escape(" ".join(str(value).split())[:limit])
+
+        signal = spec.get("market_signal") or {}
+        prices = spec if owner else {**spec, **signal}
+        symbol = safe(spec.get("symbol",""),16)
+        side = "LONG" if spec.get("side","").lower()=="buy" else "SHORT"
+        strategy = str(spec.get("strategy") or spec.get("strategy_name") or "Setup")
+        strategy = re.sub(r"_\d+(?:\.\d+)?pts$", "", strategy).removeprefix("Institutional_")
+        score = spec.get("score")
+        setup = safe(strategy.replace("_"," "))
+        if score is not None:
+            score = float(score)
+            score = confluence_score(score) if not 0 <= score <= 100 else score
+            setup += f" · {score:g}/100"
+        lines = [f"<b>{symbol} · {side}</b>",setup]
+        if owner and signal:
+            lines.append(f"<b>TESTNET ORDER</b> · live signal ${signal['entry_price']:,.2f}")
+        entry = float(prices.get("entry_price") or prices.get("entry") or 0)
+        sl = float(prices.get("stop_loss_price") or prices.get("stop_loss") or 0)
+        tp = float(prices.get("take_profit_price") or prices.get("take_profit") or 0)
+        rr = abs(tp-entry)/abs(entry-sl) if entry!=sl else 0
+        lines.extend(["",f"Entry   <code>${entry:,.2f}</code>   ·   1:{rr:.2f}",
+                      f"Stop    <code>${sl:,.2f}</code>",f"Target  <code>${tp:,.2f}</code>"])
+        if owner:
+            qty = int(spec.get("contracts") or 0)
+            if spec.get("is_scale_in"):
+                existing = abs(int((spec.get("scale_in_parent") or {}).get("existing_size") or 0))
+                lines.append(f"<b>Scale-in</b> · {existing} + {qty} → {existing+qty} contracts")
+            size = f"{qty} contract" + ("s" if qty!=1 else "")
+            if spec.get("leverage"):
+                size += f" · {int(float(spec['leverage']))}x"
+            if spec.get("required_margin_usd") is not None:
+                size += f" · margin ${float(spec['required_margin_usd']):,.2f}"
+            lines.append(size)
+            if spec.get("dollar_risk_usd") is not None:
+                lines.append(f"Estimated risk ${float(spec['dollar_risk_usd']):,.2f}")
+            mult = float(spec.get("conviction_multiplier") or 1)
+            if mult>1:
+                lines.append(f"Size multiplier · {mult:.2f}x")
+            warnings = spec.get("drawdown_warnings") or (spec.get("circuit_breaker") or {}).get("drawdown_warnings")
+            if warnings:
+                lines.append("<b>DRAWDOWN LIMIT NOTE</b>\n"+safe(" · ".join(map(str,warnings)),300))
+
+        sentiment = spec.get("sentiment_report") or {}
+        if owner and sentiment:
+            index = sentiment.get("fear_greed_index")
+            bias = sentiment.get("composite_score")
+            asset = symbol.removesuffix("USD")
+            local = (sentiment.get("asset_sentiment_map") or {}).get(asset) or {}
+            if index is not None:
+                lines.append(f"Fear &amp; Greed · {index}/100 ({safe(sentiment.get('fear_greed_classification',''))})")
+            if bias is not None:
+                tag = "BULLISH" if bias >= .15 else "BEARISH" if bias <= -.15 else "NEUTRAL"
+                text = f"{tag} BIAS ({bias:+.2f})"
+                if local.get("sentiment"):
+                    text += f" · {asset} Sentiment: {safe(local['sentiment'])}"
+                lines.append(text)
+
+        zones = self._zone_lines(spec)
+        if zones:
+            lines.extend(["","<b>Live market zones</b>",*zones])
+        tm = spec.get("time_machine") or spec.get("backtest") or spec.get("backtest_data") or {}
+        if not isinstance(tm,dict):
             tm = {}
-        wins = int(tm.get("wins", 0) or 0)
-        losses = int(tm.get("losses", 0) or 0)
-        sample_size = int(tm.get("sample_size") or (wins + losses) or tm.get("total_matches", 0) or 0)
-        win_rate = tm.get("win_rate_pct") if tm.get("win_rate_pct") is not None else tm.get("win_rate")
-        ev_r = tm.get("expected_value_r")
-        if win_rate is not None and float(win_rate) > 0:
-            parts = [f"<b>{float(win_rate):.0f}% Win Rate</b>"]
-            if sample_size > 0:
-                parts.append(f"({wins}W/{losses}L · {sample_size} setups)" if (wins > 0 or losses > 0) else f"({sample_size} setups)")
-            parts.append(f"<b>1:{rr:.1f} R:R</b>")
-            if ev_r is not None:
-                parts.append(f"EV: <b>{float(ev_r):+.2f}R</b>")
-            backtest_line = f"📊 <b>Backtest Result:</b> {' · '.join(parts)}\n"
+        n = tm.get("sample_size") or tm.get("total_matches") or (tm.get("wins") or 0)+(tm.get("losses") or 0)
+        wr = tm.get("win_rate_pct",tm.get("win_rate",spec.get("win_rate_pct",spec.get("win_rate"))))
+        lines.extend(["","<b>Time Machine · recent</b>"])
+        if tm.get("candles"):
+            lines.append(f"{int(tm['candles'])} × 15m · "+safe(tm.get("verdict","").replace("_"," ").lower()))
+        stats = [f"{int(n)} trades"] if n else []
+        for value,fmt in ((wr,"{:.1f}% wins"),(tm.get("expected_value_r"),"EV {:+.2f}R"),
+                          (tm.get("profit_factor"),"PF {:.2f}")):
+            if value is not None:
+                try:
+                    stats.append(fmt.format(float(value)))
+                except (TypeError, ValueError):
+                    continue
+        lines.append(" · ".join(stats) if stats else "No completed matches")
+        lines.extend(["",section(spec).rstrip(),""])
+        if owner:
+            if spec.get("trade_id"):
+                lines.append("<code>"+safe(spec["trade_id"],40)+"</code>")
+            expiry = f"{seconds//60}m" if seconds%60 == 0 else f"{seconds}s"
+            lines.append(f"<i>Tap below to approve or decline (expires in {expiry}).</i>")
         else:
-            backtest_line = f"📊 <b>Backtest Result:</b> Multi-Timeframe SMC Confluence Aligned · <b>1:{rr:.1f} R:R</b>\n"
-
-        ob_detail = confluence.get("order_block_detail", "")
-        aoi_detail = confluence.get("area_of_interest_detail", "")
-        aoi_line = f"📍 <b>Area of Interest (AOI):</b> <i>{aoi_detail}</i>\n" if aoi_detail else ""
-        ob_line = f"🧱 <b>Order Block:</b> <i>{ob_detail}</i>\n" if ob_detail else ""
-
-        return (
-            f"📢 <b>[TRADE SIGNAL PROPOSAL]</b>\n"
-            f"⭐ <b>QUALITY SCORE:</b> <b><u>{score}/100</u></b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
-            f"• <b>Setup:</b> <i>{clean_strat}</i>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📍 <b>Entry:</b> <code>{fmt_p(entry)}</code>\n"
-            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>\n"
-            f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"
-            f"⚖️ <b>Risk : Reward:</b> <b>1 : {rr:.1f}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"{aoi_line}"
-            f"{ob_line}"
-            f"{backtest_line}"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📡 <i>Read-only trade proposal · Signal broadcast only.</i>"
-        )
+            lines.append("<i>Read-only signal</i>")
+        return "\n".join(lines)
 
     def send_sample_proposal(self, chat_id: Optional[str] = None) -> Optional[int]:
         """Send an interactive demonstration trade proposal card to Telegram."""
@@ -807,6 +641,12 @@ class TelegramConfirmationBot:
         import re
         prompt_pattern = r"<i>Tap below to approve or decline.*?</i>"
 
+        # Bind India demo approval to the configured private owner and card chat.
+        from src.config import india_demo
+        if india_demo(client) and (not self.chat_id.isdecimal() or str(user_info.get("id")) != self.chat_id
+                                   or str(chat_id) != self.chat_id or str(target_chat) != self.chat_id):
+            self.answer_callback(cb_id,"Only the demo owner can decide this proposal.")
+            return False
         # 1. Authenticate sender
         if not self._is_user_authorized(user_info, chat_id=chat_id or target_chat):
             logger.warning(f"SECURITY VETO: Unauthorized callback query from user {user_info} in chat {chat_id}")
@@ -836,7 +676,7 @@ class TelegramConfirmationBot:
             # 4. Mandatory Revalidation with Fresh Live Market Data
             if client:
                 try:
-                    t_res = client.get_ticker(symbol)
+                    t_res = client.get_ticker(symbol, use_execution_venue=True)
                     if not t_res or not t_res.get("success"):
                         self.answer_callback(cb_id, "❌ Execution rejected: Live market ticker unavailable.")
                         self._record_approval_audit(trade_id, user_info, "REJECTED_STALE_TICKER", "Live ticker refresh failed", trade_spec)
@@ -851,7 +691,7 @@ class TelegramConfirmationBot:
                         return False
 
                     cur_mark = float(t_res.get("result", {}).get("mark_price") or 0.0)
-                    if cur_mark <= 0:
+                    if not math.isfinite(cur_mark) or cur_mark <= 0:
                         self.answer_callback(cb_id, "❌ Execution rejected: Invalid mark price from exchange.")
                         self._record_approval_audit(trade_id, user_info, "REJECTED_INVALID_MARK", "Zero mark price", trade_spec)
                         result_holder["confirmed"] = False
@@ -923,13 +763,18 @@ class TelegramConfirmationBot:
         [Confirm] or [Reject], or until timeout.
         Returns True ONLY if user explicitly clicked Confirm and pre-execution validation passes!
         """
+        trade_spec.pop("telegram_delivery_failed", None)
         if not self.is_configured:
             logger.error("❌ Telegram is not configured! Refusing to trade without user permission.")
             return False
 
         target_chat = chat_id or getattr(self, "_active_command_chat_id", None) or self.chat_id
 
-        from src.config import ENTRY_SYMBOLS
+        from src.config import ENTRY_SYMBOLS, india_demo
+        if india_demo(client):
+            if not self.chat_id.isdecimal() or (chat_id and str(chat_id)!=self.chat_id):
+                return False
+            target_chat = self.chat_id
         if trade_spec.get("symbol") not in ENTRY_SYMBOLS:
             return False
         trade_id = trade_spec.get("trade_id") or f"trade_{uuid.uuid4().hex[:8]}"
@@ -959,6 +804,7 @@ class TelegramConfirmationBot:
         }
 
         # Send directional candlestick projection chart (auto-generate if caller didn't attach one)
+        signal = trade_spec.get("market_signal") or trade_spec
         chart_path = trade_spec.get("chart_path")
         if not chart_path or not os.path.exists(str(chart_path)):
             try:
@@ -993,9 +839,9 @@ class TelegramConfirmationBot:
                     if c_dict:
                         side_str = str(trade_spec.get("side", "")).upper()
                         is_buy = side_str in ("BUY", "LONG")
-                        sl_p = float(trade_spec.get("stop_loss_price") or 0.0)
-                        tp_p = float(trade_spec.get("take_profit_price") or 0.0)
-                        cur_p = float(trade_spec.get("entry_price") or c_dict["c"][-1])
+                        sl_p = float(signal.get("stop_loss_price") or 0.0)
+                        tp_p = float(signal.get("take_profit_price") or 0.0)
+                        cur_p = float(signal.get("entry_price") or c_dict["c"][-1])
                         chart_kl = {
                             "breakout_level": cur_p if is_buy else tp_p,
                             "breakdown_level": sl_p if is_buy else cur_p,
@@ -1006,7 +852,7 @@ class TelegramConfirmationBot:
                                 "entry": cur_p,
                                 "sl": sl_p,
                                 "tp": tp_p,
-                                "rr": float(trade_spec.get("planned_rr_ratio") or 2.0),
+                                "rr": float(signal.get("planned_rr_ratio") or 2.0),
                             },
                             "bullish_breakout_plan": {
                                 "take_profit_price": tp_p if is_buy else 0.0,
@@ -1018,6 +864,8 @@ class TelegramConfirmationBot:
                             },
                             "order_blocks": trade_spec.get("order_block_profile") or {},
                             "area_of_interest": trade_spec.get("area_of_interest_profile") or {},
+                            "box_theory": trade_spec.get("box_theory_profile") or {},
+                            "candlestick_footprints": trade_spec.get("candlestick_footprints_profile") or {},
                         }
                         chart_path = generate_candlestick_chart(c_dict, sym_c, key_levels=chart_kl, timeframe_label="15m")
                         trade_spec["chart_path"] = chart_path
@@ -1028,11 +876,11 @@ class TelegramConfirmationBot:
             try:
                 sym_c = str(trade_spec.get("symbol", "")).upper()
                 side_c = str(trade_spec.get("side", "")).upper()
-                entry_c = float(trade_spec.get("entry_price") or 0.0)
-                sl_c = float(trade_spec.get("stop_loss_price") or 0.0)
-                tp_c = float(trade_spec.get("take_profit_price") or 0.0)
+                entry_c = float(signal.get("entry_price") or 0.0)
+                sl_c = float(signal.get("stop_loss_price") or 0.0)
+                tp_c = float(signal.get("take_profit_price") or 0.0)
                 chart_cap = (
-                    f"📊 <b>{sym_c} {side_c} Position Projection (15m)</b>\n"
+                    f"📊 <b>{sym_c} {side_c} Market Signal (15m)</b>\n"
                     f"Entry: <code>${entry_c:,.2f}</code> | SL: <code>${sl_c:,.2f}</code> | TP: <code>${tp_c:,.2f}</code>"
                 )
                 self.send_photo(chart_path, caption=chart_cap, chat_id=target_chat)
@@ -1044,6 +892,7 @@ class TelegramConfirmationBot:
         else:
             msg_id = self.send_message(proposal_text, reply_markup=reply_markup)
         if not msg_id:
+            trade_spec["telegram_delivery_failed"] = True
             logger.error("Failed to post proposal message to Telegram!")
             return False
 
@@ -1346,8 +1195,7 @@ class TelegramConfirmationBot:
 
             url = f"{self.base_url}/getUpdates"
             params = {"offset": self.last_update_id, "timeout": 2}
-            res = requests.get(url, params=params, timeout=5)
-            data = res.json()
+            data = telegram_request(url, params=params)
             if data.get("ok"):
                 updates = data.get("result", [])
                 if updates:
@@ -1537,44 +1385,41 @@ class TelegramConfirmationBot:
 
             try:
                 wallet = client.get_wallet_balances()
-                avail_usd = 0.0
-                if isinstance(wallet, dict) and wallet.get("result"):
-                    for a in wallet["result"]:
-                        if a.get("asset_symbol") in ["USD", "USDT", "USDC"]:
-                            avail_usd += float(a.get("available_balance", "0") or 0.0)
-                elif isinstance(wallet, dict) and wallet.get("meta", {}).get("net_equity"):
-                    avail_usd = float(wallet["meta"]["net_equity"])
-
                 pos_res = client.get_positions()
-                active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0] if pos_res.get("success") else []
+                active_pos = verified_positions(pos_res)
                 orders_res = client.get_open_orders()
-                open_orders = orders_res.get("result", []) if orders_res.get("success") else []
+                orders = orders_res.get("result") if orders_res.get("success") else None
+                balances = wallet.get("result") if wallet.get("success") else None
+                cash = "Unknown"
+                if isinstance(balances, list):
+                    values = [float(a["available_balance"]) for a in balances
+                              if a.get("asset_symbol") in ("USD", "USDT", "USDC")
+                              and a.get("available_balance") is not None]
+                    if values and math.isfinite(sum(values)):
+                        cash = f"${sum(values):,.2f} USD"
 
                 status_lines = [
-                    "🤖 <b>[DELTA 24/7 CLOUD BOT STATUS]</b>",
-                    "━━━━━━━━━━━━━━━━━━━━━━",
-                    "• <b>Cloud Status:</b> 🟢 <b>SCANNING 24/7 (SILENT MODE)</b>",
-                    f"• <b>Available Cash:</b> <code>${avail_usd:,.2f} USD</code>",
-                    f"• <b>Active Positions:</b> <b>{len(active_pos)}</b> | <b>Open Orders:</b> <b>{len(open_orders)}</b>",
-                    "• <b>Notifications:</b> ⚡ <b>Only on Trade Signals & Exits</b>",
-                    "• <b>Core Focus:</b> 🌟 <b>BTC, ETH</b>"
+                    "<b>Delta bot status</b>",
+                    f"Available cash: <code>{cash}</code>",
+                    f"Active positions: {len(active_pos) if active_pos is not None else 'Unknown'}",
+                    f"Open orders: {len(orders) if isinstance(orders, list) else 'Unknown'}",
                 ]
-
-                if not pos_res.get("success"):
-                    err = pos_res.get("error", {})
-                    err_code = err.get("code") if isinstance(err, dict) else str(err)
-                    if "ip_not_whitelisted" in err_code:
-                        client_ip = err.get("context", {}).get("client_ip", "") if isinstance(err, dict) else ""
-                        status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-                        status_lines.append(f"⚠️ <b>DELTA API WARNING:</b> IP Whitelisting active on your key.")
-                        status_lines.append(f"  <i>Please edit your key on Delta Exchange and leave Allowed IPs blank so cloud IP <code>{client_ip}</code> is permitted.</i>")
+                if cash == "Unknown":
+                    status_lines.append(f"Wallet: {account_error(wallet)}")
+                if active_pos is None:
+                    status_lines.append(f"Positions: {account_error(pos_res)}")
+                if not isinstance(orders, list):
+                    status_lines.append(f"Orders: {account_error(orders_res)}")
+                if active_pos is None or cash == "Unknown":
+                    status_lines.append("New proposals paused until the account can be verified.")
+                status_lines.append(orchestrator.system_monitor.scan_summary())
 
                 if active_pos:
                     status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
                     status_lines.append("📊 <b>ACTIVE RUNNING POSITION:</b>")
                     for p in active_pos:
-                        sym = p.get("product_symbol")
-                        raw_size = int(p.get("size", 0))
+                        sym = p.get("product_symbol") or p.get("symbol")
+                        raw_size = float(p["size"])
                         dir_tag = "🟢 LONG" if raw_size > 0 else "🔴 SHORT"
                         ent = float(p.get("entry_price", 0))
                         mark = float(p.get("mark_price", 0))
@@ -1587,7 +1432,7 @@ class TelegramConfirmationBot:
                 status_lines.append("⚡ <i>Type /positions for active trades, /trade to propose, or /levels for chart.</i>")
                 reply("\n".join(status_lines))
             except Exception as e:
-                reply(f"⚠️ Error fetching status: {e}")
+                reply("Could not verify account status. Check Delta directly.")
 
         elif cmd in ["/scan", "/market"]:
             # Route to breakout levels which gives clear, structured market plans and candlestick chart
@@ -1605,34 +1450,24 @@ class TelegramConfirmationBot:
 
             try:
                 pos_res = client.get_positions()
-                if not pos_res.get("success"):
-                    err = pos_res.get("error", "Failed to query Delta Exchange API")
-                    err_code = err.get("code") if isinstance(err, dict) else str(err)
-                    if "ip_not_whitelisted" in err_code:
-                        client_ip = err.get("context", {}).get("client_ip", "") if isinstance(err, dict) else ""
-                        reply(
-                            f"🔒 <b>[DELTA EXCHANGE IP RESTRICTION DETECTED]</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                            f"• <b>Issue:</b> Your Delta API Key has IP Whitelisting enabled.\n"
-                            f"• <b>Cloud Server IP:</b> <code>{client_ip}</code>\n"
-                            f"• <b>Quick Fix:</b> Log into Delta Exchange (Settings → API Keys), edit your key and <b>leave the Allowed IPs / IP Whitelist field completely blank</b> (or allow all IPs).\n"
-                            f"• Once saved, your cloud bot will instantly access positions and execute trades 24/7!"
-                        )
-                    else:
-                        reply(f"⚠️ <b>Could not fetch positions from Delta Exchange:</b>\n<code>{err}</code>")
+                active_pos = verified_positions(pos_res)
+                if active_pos is None:
+                    reply(f"<b>Open positions unknown.</b> {account_error(pos_res)}. "
+                          "Check positions and protective orders directly on Delta.")
                     return
-
-                active_pos = [p for p in pos_res.get("result", []) if int(p.get("size", 0)) != 0]
-                orders_res = client.get_open_orders()
-                open_orders = orders_res.get("result", []) if orders_res.get("success") else []
-
                 if not active_pos:
-                    reply("📊 <b>No open positions.</b> Capital is 100% in cash USD.")
+                    reply("<b>No open positions.</b>")
                 else:
-                    lines = ["📊 <b>[ACTIVE OPEN POSITIONS]</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
+                    orders_res = client.get_open_orders()
+                    open_orders = orders_res.get("result") if orders_res.get("success") else None
+                    orders_known = isinstance(open_orders, list)
+                    lines = ["<b>Active open positions</b>"]
+                    if not orders_known:
+                        lines.append(f"Protective orders unknown. {account_error(orders_res)}")
+                        open_orders = []
                     for p in active_pos:
-                        sym = p.get("product_symbol")
-                        raw_size = int(p.get("size", 0))
+                        sym = p.get("product_symbol") or p.get("symbol")
+                        raw_size = float(p["size"])
                         dir_str = "🟢 LONG" if raw_size > 0 else "🔴 SHORT"
                         contracts = abs(raw_size)
                         ent = float(p.get("entry_price", 0))
@@ -1641,8 +1476,7 @@ class TelegramConfirmationBot:
 
                         # Look up active bracket SL and TP orders
                         pid = p.get("product_id")
-                        sl_price = "None"
-                        tp_price = "None"
+                        sl_price = tp_price = "None" if orders_known else "Unknown"
                         for o in open_orders:
                             if o.get("product_id") == pid:
                                 s_type = o.get("stop_order_type")
@@ -1668,7 +1502,7 @@ class TelegramConfirmationBot:
                     lines.append("🛡️ <i>Actively monitored by Trailing Stop Manager (+0.50R BE Shield).</i>")
                     reply("\n".join(lines))
             except Exception as e:
-                reply(f"⚠️ Error fetching positions: {e}")
+                reply("Could not verify positions. Check Delta directly.")
 
         elif cmd in ["/trade", "/proposal", "/propose", "/scalp", "/findtrade", "/find_trade"]:
             if not is_admin:
@@ -1763,6 +1597,8 @@ class TelegramConfirmationBot:
                 try:
                     if hasattr(orchestrator, "propose_on_demand_trade"):
                         res = orchestrator.propose_on_demand_trade(symbol=target_sym, side=requested_side, chat_id=target_chat)
+                        if not isinstance(res, dict):
+                            res = {"status": "FAILED", "reason": "No trade response returned."}
                         status = res.get("status", "")
                         code = res.get("code", "")
                         if res.get("notified"):

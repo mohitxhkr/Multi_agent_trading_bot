@@ -16,7 +16,7 @@ import json
 import threading
 from datetime import datetime, timezone
 
-from src.delta_client import DeltaExchangeClient
+from src.delta_client import DeltaExchangeClient, account_error, verified_positions
 from src.config import system_config
 from src.state_manager import StateManager
 from src.risk_manager import RiskManager
@@ -283,22 +283,22 @@ class PortfolioMonitorAgent:
 
             # 1. Fetch live exchange wallet balances
             wallet_res = self._fetch_with_retry(self.client.get_wallet_balances)
-            if not wallet_res.get("success"):
-                err_msg = f"Failed to poll wallet balances: {wallet_res.get('error', 'Network error')}"
+            if not wallet_res.get("success") or not isinstance(wallet_res.get("result"), list):
+                err_msg = f"Failed to poll wallet balances: {account_error(wallet_res)}"
                 logger.error(f"PortfolioMonitor: {err_msg}")
                 return self._build_fail_closed_status("UNKNOWN", err_msg, now_ts)
 
             # 2. Fetch live exchange open positions
             pos_res = self._fetch_with_retry(self.client.get_positions)
-            if not pos_res.get("success"):
-                err_msg = f"Failed to poll positions: {pos_res.get('error', 'Network error')}"
+            if verified_positions(pos_res) is None:
+                err_msg = f"Failed to poll positions: {account_error(pos_res)}"
                 logger.error(f"PortfolioMonitor: {err_msg}")
                 return self._build_fail_closed_status("UNKNOWN", err_msg, now_ts)
 
             # 3. Fetch live exchange open orders (for protective stop audit)
             orders_res = self._fetch_with_retry(self.client.get_open_orders)
-            if not orders_res.get("success"):
-                err_msg = f"Failed to poll open orders: {orders_res.get('error', 'Network error')}"
+            if not orders_res.get("success") or not isinstance(orders_res.get("result"), list):
+                err_msg = f"Failed to poll open orders: {account_error(orders_res)}"
                 logger.error(f"PortfolioMonitor: {err_msg}")
                 return self._build_fail_closed_status("UNKNOWN", err_msg, now_ts)
 
@@ -909,11 +909,19 @@ class PortfolioMonitorAgent:
         """
         Record a newly executed trade into the persistent journal memory.
         """
+        if execution_res.get("is_scale_in"):
+            # TrailingStopManager reconciles all the entry fills as one position.
+            from src.journal import log_trade_event
+            parent = (approved_decision.get("scale_in_parent") or {}).get("trade_id")
+            log_trade_event(parent or execution_res["trade_id"], "SCALE_IN", {
+                "symbol": approved_decision["symbol"], "contracts": approved_decision["contracts"],
+                "order_id": execution_res.get("order_id"), "entry_price": execution_res.get("entry_price")})
+            return {"trade_id": parent or execution_res["trade_id"], "status": "SCALE_IN"}
         trade_id = execution_res.get("trade_id", f"trade_{int(time.time())}")
         symbol = approved_decision["symbol"]
         side = approved_decision["side"]
         contracts = approved_decision["contracts"]
-        entry = approved_decision["entry_price"]
+        entry = execution_res.get("entry_price") or approved_decision["entry_price"]
         sl = approved_decision["stop_loss_price"]
         tp = approved_decision["take_profit_price"]
         thesis = approved_decision.get("thesis", "Algorithmic momentum execution")
@@ -1008,6 +1016,8 @@ class PortfolioMonitorAgent:
                 res = fetch_fn(*args, **kwargs)
                 if isinstance(res, dict) and res.get("success"):
                     return res
+                if isinstance(res, dict) and res.get("status_code") in (429, 502, 503, 504):
+                    return res  # DeltaExchangeClient already retried this read.
                 if attempt == max_retries:
                     return res if isinstance(res, dict) else {"success": False, "error": str(res)}
             except Exception as e:

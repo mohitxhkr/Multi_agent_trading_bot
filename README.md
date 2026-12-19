@@ -1,3 +1,5 @@
+> **BTC/ETH India demo** — See the [current rules and rollback audit](docs/rollback-audit.md) for the active gates and Telegram reports. Older examples below describe previous configurations.
+
 # ⚡ Delta Exchange Multi-Agent Quantitative Trading System
 
 <div align="center">

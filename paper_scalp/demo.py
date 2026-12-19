@@ -152,7 +152,9 @@ def validate(o, trade, confirmed=False):
         gate = copy(gate)
         gate.last_trade_time = {}
     decision = gate.evaluate_candidate(
-        dict(trade, spread_pct=spread, order_flow_profile=flow), leverage=trade["leverage"],
+        dict(trade, spread_pct=spread, order_flow_profile=flow,
+             tracked_positions={p["symbol"]:dict(contracts=abs(p["size"]),dollar_risk_usd=p["dollar_risk"])
+                                for p in active}), leverage=trade["leverage"],
         reserved_entries=pending)
     if decision.get("gate_decision") != "APPROVED":
         import logging
@@ -166,7 +168,9 @@ def validate(o, trade, confirmed=False):
         verify_parent(c,trade,confirmed)
         require(abs(time.time()-stamp)<10, "stale add")
     safety = o.demo_safety.validate_and_issue_token(
-        dict(trade), equity, active+pending, market_data=dict(spread_pct=spread,data_timestamp=stamp),
+        dict(trade, estimated_liquidation_price=decision["estimated_liquidation_price"],
+             risk_cost_rate=decision["risk_cost_rate"],risk_budget=decision["risk_budget"]),
+        equity, active+pending, market_data=dict(spread_pct=spread,data_timestamp=stamp),
         telegram_approval={"approved":True} if confirmed else None)
     require(safety.get("passed") is True, "safety gate")
     return safety["token"]

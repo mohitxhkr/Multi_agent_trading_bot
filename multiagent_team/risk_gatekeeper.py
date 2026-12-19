@@ -8,6 +8,8 @@ portfolio correlation limits, and maximum cumulative open-risk constraints.
 from typing import Dict, Any, Optional, List
 import os
 import logging
+import math
+from src.trade_policy import MIN_NET_EV, reserved_cost
 from src.risk_manager import RiskManager
 from src.delta_client import DeltaExchangeClient
 from src.config import config
@@ -152,10 +154,16 @@ class RiskGatekeeperAgent:
         from src.config import ENTRY_SYMBOLS
         if symbol not in ENTRY_SYMBOLS:
             return {"gate_decision":"REJECTED", "reason":"Only BTCUSD and ETHUSD entries are enabled."}
+        posture = setup.get("exposure_posture") or {}
+        if posture.get("cash_priority"):
+            return {"gate_decision": "REJECTED", "reason": "Cash priority is active"}
+        if not all(math.isfinite(x) and x > 0 for x in (entry, stop, tp)) or not (
+                (side == "buy" and stop < entry < tp) or (side == "sell" and tp < entry < stop)):
+            return {"gate_decision": "REJECTED", "reason": "Invalid price geometry"}
 
         # 1. Fetch live account balances
         balances_res = self.client.get_wallet_balances()
-        if not balances_res.get("success"):
+        if not balances_res.get("success") or not isinstance(balances_res.get("result"), list):
             return {
                 "gate_decision": "REJECTED",
                 "reason": "Unable to verify live account balances with Delta Exchange."
@@ -172,14 +180,7 @@ class RiskGatekeeperAgent:
                     total_usdt = bal
                     available_usdt = avail
 
-        if total_usdt <= 0:
-            meta = balances_res.get("meta", {})
-            net_eq = float(meta.get("net_equity", 0.0) or 0.0)
-            if net_eq > 0:
-                total_usdt = net_eq
-                available_usdt = net_eq
-
-        if total_usdt <= 0:
+        if not math.isfinite(total_usdt) or not math.isfinite(available_usdt) or total_usdt <= 0:
             return {
                 "gate_decision": "REJECTED",
                 "reason": "Account USD/USDT balance is zero or depleted."
@@ -202,7 +203,7 @@ class RiskGatekeeperAgent:
         if isinstance(tm_meta, dict) and tm_meta:
             from src.config import india_demo
             practical = india_demo(self.client) and tm_meta.get("policy")=="REGULAR_DEMO"
-            if tm_meta.get("passed") is not True or (practical and tm_meta.get("verdict") not in
+            if tm_meta.get("paper_only") or tm_meta.get("passed") is not True or (practical and tm_meta.get("verdict") not in
                     ("INSUFFICIENT_DATA","CAUTION","POSITIVE_SAMPLE")):
                 return {
                     "gate_decision": "REJECTED",
@@ -220,7 +221,7 @@ class RiskGatekeeperAgent:
             if not practical and tm_ev < 0.30:
                 return {
                     "gate_decision": "REJECTED",
-                    "reason": f"Low Expectancy Veto: Net EV {tm_ev:+.2f}R is below the mandatory +0.30R minimum."
+                    "reason": f"Low Expectancy Veto: Net EV {tm_ev:+.2f}R is below the mandatory +{min_ev_req:.2f}R minimum."
                 }
 
         # 1.5. Selective Post-Trade Cooldown Check (Prevents overtrading the same symbol)
@@ -236,7 +237,7 @@ class RiskGatekeeperAgent:
 
         # 1.6. Order Book Liquidity & Spread Gate (Hard Veto on Illiquid Books)
         spread_pct = float(setup.get("spread_pct") or 0.0)
-        if spread_pct > 0.15:
+        if not math.isfinite(spread_pct) or not 0 <= spread_pct <= 0.15 or setup.get("quote_valid") is False:
             return {
                 "gate_decision": "REJECTED",
                 "reason": f"Order Book Liquidity Veto: Bid-ask spread ({spread_pct:.3f}%) exceeds safety ceiling (0.150%). High slippage risk."
@@ -269,6 +270,8 @@ class RiskGatekeeperAgent:
                 return {"gate_decision": "REJECTED", "reason": "Position snapshot unavailable"}
             active_positions.extend(reserved_entries)
 
+        if any(not math.isfinite(float(p.get("size", "nan"))) for p in raw_positions):
+            return {"gate_decision": "REJECTED", "reason": "Invalid position quantity"}
         is_scale_in = bool(setup.get("is_scale_in", False))
 
         manager = getattr(self,"position_manager",None)
@@ -291,13 +294,12 @@ class RiskGatekeeperAgent:
                         "reason": f"Active position already exists for symbol {symbol}."
                     }
 
-        # Correlated Exposure Limit (max 2 concurrent directional crypto positions)
         crypto_symbols = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA"]
         is_crypto = any(c in symbol.upper() for c in crypto_symbols)
         if is_crypto and not is_scale_in:
             same_side_crypto = 0
             for p in active_positions:
-                p_sym = p.get("symbol", "")
+                p_sym = p.get("symbol") or p.get("product_symbol") or ""
                 p_size = float(p.get("size", 0))
                 p_side = "buy" if p_size > 0 else "sell"
                 if any(c in p_sym.upper() for c in crypto_symbols) and p_side == side:
@@ -308,6 +310,14 @@ class RiskGatekeeperAgent:
                     "gate_decision": "REJECTED",
                     "reason": f"Correlated exposure limit reached ({same_side_crypto} active {side.upper()} crypto positions)."
                 }
+
+        # Check max_allowed_positions from exposure_posture
+        max_allowed = posture.get("max_allowed_positions", float('inf'))
+        if not is_scale_in and len(active_positions) >= max_allowed:
+            return {
+                "gate_decision": "REJECTED",
+                "reason": f"Position limit reached: {len(active_positions)} active positions, max allowed is {max_allowed}."
+            }
 
         # 3. Check Account Circuit Breaker
         cb_res = self.risk_manager.check_circuit_breaker(
@@ -324,8 +334,10 @@ class RiskGatekeeperAgent:
 
         # 4. Product Specs & Precision
         pinfo = self.client.get_product_info(symbol)
-        contract_value = float(pinfo.get("contract_value", "0.001")) if pinfo else 0.001
-        lot_size = int(pinfo.get("lot_size", 1)) if pinfo else 1
+        contract_value = float((pinfo or {}).get("contract_value") or 0)
+        lot_size = int((pinfo or {}).get("lot_size") or 1)
+        if not math.isfinite(contract_value) or contract_value <= 0 or lot_size <= 0:
+            return {"gate_decision": "REJECTED", "reason": "Missing or invalid product specifications"}
 
         # 5. Sizing Engine: Fixed Dollar Risk Model ($2.00 - $4.00 USD)
         usable_capital = max(available_usdt, 0.0)
@@ -399,6 +411,9 @@ class RiskGatekeeperAgent:
             self.risk_manager.max_risk_per_trade_pct if is_primary else (self.risk_manager.max_risk_per_trade_pct * 0.75)
         )
         
+        dd_risk_scalar *= max(0.0, min(1.0, float(posture.get("risk_multiplier", 1.0))))
+        if risk_pct_override is not None:
+            target_risk_pct = min(target_risk_pct, max(0, float(risk_pct_override)))
         # Baseline dollar risk budget (scales up on winning streak, but strictly bounded by hard_dollar_risk_cap)
         baseline_cap = hard_dollar_risk_cap * 0.75 if is_primary else hard_dollar_risk_cap * 0.60
         base_dollar_risk = min(
@@ -422,26 +437,33 @@ class RiskGatekeeperAgent:
 
         # Boost scales up from base risk toward hard risk cap, strictly NEVER exceeding hard_dollar_risk_cap
         calculated_dollar_risk = min(
-            hard_dollar_risk_cap * dd_risk_scalar,
+            min(hard_dollar_risk_cap, total_usdt * target_risk_pct) * dd_risk_scalar,
             base_dollar_risk * conviction_multiplier
         )
 
-        # Include estimated round-trip taker fees (0.10%) + slippage (0.06%) into risk unit
-        friction_per_contract = per_contract_notional * 0.0016
+        risk_cost_rate = max(reserved_cost(setup), reserved_cost(tm_meta if isinstance(tm_meta, dict) else {}))
+        friction_per_contract = per_contract_notional * risk_cost_rate
         risk_per_contract = (contract_value * stop_distance) + friction_per_contract
 
-        if risk_per_contract <= 0:
+        if not math.isfinite(risk_per_contract) or risk_per_contract <= 0:
             return {"gate_decision": "REJECTED", "reason": "Invalid zero or negative risk per contract."}
 
+        parent_risk = 0.0
+        if is_scale_in and "scalp_history" not in setup:
+            parents = [p for p in active_positions if (p.get("product_symbol") or p.get("symbol")) == symbol]
+            if len(parents) != 1 or (float(parents[0]["size"]) > 0) != (side == "buy"):
+                return {"gate_decision": "REJECTED", "reason": "Scale-in requires a matching open position"}
+            parent_risk = float(parents[0].get("dollar_risk") or
+                                (setup.get("tracked_positions") or {}).get(symbol, {}).get("dollar_risk_usd", 0))
+            if not math.isfinite(parent_risk) or parent_risk <= 0:
+                return {"gate_decision": "REJECTED", "reason": "Missing parent risk"}
+            calculated_dollar_risk = max(0, calculated_dollar_risk - parent_risk)
         raw_contracts = int(calculated_dollar_risk / risk_per_contract)
         # Align strictly with lot size steps
         aligned_contracts = (raw_contracts // lot_size) * lot_size
 
-        # Ensure boosted sizing is at least base sizing
         base_raw = int(base_dollar_risk / risk_per_contract)
         base_contracts = (base_raw // lot_size) * lot_size
-        if aligned_contracts < base_contracts:
-            aligned_contracts = base_contracts
 
         # CRITICAL SAFETY RULE: Never force a minimum contract quantity if it exceeds the permitted risk budget!
         if aligned_contracts < lot_size:
@@ -456,10 +478,9 @@ class RiskGatekeeperAgent:
                 "reason": f"NO_TRADE: Minimum tradable quantity ({lot_size} contracts, risk ${min_contract_risk:.2f}) exceeds permitted risk budget (${calculated_dollar_risk:.2f})."
             }
 
-        contracts = aligned_contracts
+        contracts = 1 if "scalp_history" in setup else aligned_contracts
 
-        # 6. Instrument-Specific Dynamic Leverage & Liquidation Buffer Calculation
-        # Dynamically compute optimal leverage per trade within [10x, 50x] (respecting product & safety ceilings)
+        # 6. Fixed 25x Leverage (clamped only by product/config max & liquidation safety buffer)
         prod_max_lev = 50
         if self.client and hasattr(self.client, "get_max_leverage"):
             try:
@@ -482,9 +503,7 @@ class RiskGatekeeperAgent:
         notional_total = contracts * per_contract_notional
         target_margin = max(usable_capital * 0.55, 1e-6)
         if leverage is None or int(leverage) <= 0:
-            # Dynamic leverage per trade: deploy ~55% capital margin for the 2% risk-capped notional
-            dynamic_lev = int(round(notional_total / target_margin))
-            leverage = max(min_lev_floor, min(dynamic_lev, max_lev_ceiling))
+            leverage = min(25, max_lev_ceiling)
         else:
             leverage = max(min_lev_floor, min(int(leverage), max_lev_ceiling))
         
@@ -504,7 +523,7 @@ class RiskGatekeeperAgent:
             if fixed_demo:
                 return {"gate_decision":"REJECTED", "reason":"Unsafe liquidation buffer at fixed 25x"}
             # Deterministic de-leverage within [min_lev_floor, max_lev_ceiling] until liquidation buffer is safe
-            needed_imr = (required_liq_buffer / entry) * (1.0 - mmr) + mmr
+            needed_imr = (required_liq_buffer / entry) * (1.0 - mmr if side == "buy" else 1.0 + mmr) + mmr
             safe_leverage = max(min_lev_floor, min(int(1.0 / needed_imr) if needed_imr > 0 else min_lev_floor, max_lev_ceiling))
             if safe_leverage < leverage:
                 logger.info(f"RiskGatekeeper: Clamping leverage on {symbol} from {leverage}x to {safe_leverage}x for liquidation safety buffer.")
@@ -517,7 +536,7 @@ class RiskGatekeeperAgent:
                     est_liq_price = entry * (1.0 + imr) / max(0.001, 1.0 + mmr)
                     est_liq_distance = max(0.0, est_liq_price - entry)
 
-            if est_liq_distance < (1.5 * stop_distance):
+            if est_liq_distance + 1e-9 < required_liq_buffer:
                 return {
                     "gate_decision": "REJECTED",
                     "reason": f"Liquidation distance (${est_liq_distance:.2f}) is too close to Stop Loss (${stop_distance:.2f}) even at minimum leverage."
@@ -527,7 +546,11 @@ class RiskGatekeeperAgent:
         max_margin_pct = 0.70 if is_primary else 0.65
         min_margin_pct = 0.50
         max_allowed_margin = min(usable_capital * max_margin_pct, usable_capital)
-        target_margin = usable_capital * 0.60
+        if "exposure_ceiling_pct" in posture:
+            ceiling = total_usdt * float(posture["exposure_ceiling_pct"]) / 100
+            used = sum(abs(float(p.get("margin") or 0)) for p in active_positions)
+            max_allowed_margin = min(max_allowed_margin, max(0, ceiling - used))
+        target_margin = min(max_allowed_margin, usable_capital * 0.60)
 
         req_margin = (contracts * per_contract_notional) / leverage
         if req_margin > max_allowed_margin:
@@ -539,29 +562,27 @@ class RiskGatekeeperAgent:
                 }
             contracts = capped_contracts
             req_margin = (contracts * per_contract_notional) / leverage
-        elif 0 < usable_capital <= 300.0 and leverage > min_lev_floor and req_margin < (usable_capital * min_margin_pct):
-            # Tune leverage within [25x, 50x] floor/ceiling to deploy higher margin while keeping SL risk at 5%
-            notional_total = contracts * per_contract_notional
-            optimal_lev = max(min_lev_floor, min(leverage, int(round(notional_total / max(target_margin, 1e-6)))))
-            if optimal_lev < leverage:
-                leverage = optimal_lev
-                req_margin = notional_total / leverage
-                imr = 1.0 / leverage
-                if side == "buy":
-                    est_liq_price = entry * (1.0 - imr) / max(0.001, 1.0 - mmr)
-                    est_liq_distance = max(0.0, entry - est_liq_price)
-                else:
-                    est_liq_price = entry * (1.0 + imr) / max(0.001, 1.0 + mmr)
-                    est_liq_distance = max(0.0, est_liq_price - entry)
 
-        if req_margin > usable_capital:
+        if req_margin > max_allowed_margin:
             return {
                 "gate_decision": "REJECTED",
                 "reason": f"Required margin (${req_margin:.2f}) exceeds available balance (${usable_capital:.2f})."
             }
 
         # 7. Check Portfolio Total Open Risk Limit
-        current_open_risk = sum(float(p.get("dollar_risk", 2.0)) for p in active_positions)
+        current_open_risk = 0.0
+        for position in active_positions:
+            existing = position.get("dollar_risk")
+            if existing is None:
+                symbol_p = position.get("product_symbol") or position.get("symbol")
+                tracked = (setup.get("tracked_positions") or {}).get(symbol_p, {})
+                if abs(float(position["size"])) == tracked.get("contracts"):
+                    existing = tracked.get("dollar_risk_usd")
+                if not existing:
+                    return {"gate_decision": "REJECTED", "reason": f"Unknown existing risk for {symbol_p}"}
+            if not math.isfinite(float(existing)) or float(existing) < 0:
+                return {"gate_decision": "REJECTED", "reason": "Invalid existing risk"}
+            current_open_risk += float(existing)
         total_risk_with_trade = current_open_risk + (contracts * risk_per_contract)
         if total_risk_with_trade > self.max_portfolio_open_risk_usd:
             return {
@@ -601,13 +622,13 @@ class RiskGatekeeperAgent:
                 "reason": f"Setup classified as MAX RISK · MIN PROFIT (Stop: {stop_dist_pct}%, R:R: {rr_ratio}:1). Toxic asymmetry strictly banned."
             }
 
-        if rr_ratio < self.risk_manager.min_reward_to_risk:
+        if profit_distance / stop_distance + 1e-9 < max(2.0 if fixed_demo else config.min_reward_to_risk, self.risk_manager.min_reward_to_risk):
             return {
                 "gate_decision": "REJECTED",
                 "reason": f"Reward-to-Risk ratio {rr_ratio:.2f}:1 is below required minimum of {self.risk_manager.min_reward_to_risk:.1f}:1"
             }
 
-        final_liq_price = round(est_liq_price, 2)
+        final_liq_price = est_liq_price
 
         liq_conf = setup.get("confluence", {}).get("liquidity_detail", "")
         if spread_pct <= 0.04:
@@ -623,7 +644,22 @@ class RiskGatekeeperAgent:
             "gate_decision": "APPROVED",
             "symbol": symbol,
             "side": side,
-            "strategy": setup.get("strategy_name"),
+            "strategy": setup.get("strategy_id") or setup.get("strategy_name"),
+            "strategy_name": setup.get("strategy_name"),
+            "pattern_key": setup.get("pattern_key"),
+            "regime": setup.get("regime"),
+            "contract_value": contract_value,
+            "lot_size": lot_size,
+            "risk_budget": min(calculated_dollar_risk, self.max_portfolio_open_risk_usd - current_open_risk),
+            "risk_fraction_limit": target_risk_pct * dd_risk_scalar,
+            "parent_risk": parent_risk,
+            "positions_at_sizing": sorted((p.get("product_symbol") or p.get("symbol"), float(p["size"]))
+                                          for p in active_positions),
+            "planned_rr_ratio": rr_ratio,
+            "is_high_volatility": setup.get("is_high_volatility", False),
+            "is_scale_in": is_scale_in,
+            "scale_in_parent": setup.get("scale_in_parent"),
+            "exposure_posture": posture,
             "thesis": setup.get("thesis"),
             "score": setup.get("score", 75),
             "spread_pct": spread_pct,
@@ -656,8 +692,13 @@ class RiskGatekeeperAgent:
             "risk_reward_badge": rr_badge,
             "risk_reward_desc": rr_desc,
             "stop_distance_pct": stop_dist_pct,
-            "confluence": setup.get("confluence", {}),
+            "confluence": setup.get("confluence") or {},
+            "box_theory_profile": setup.get("box_theory_profile") or {},
+            "candlestick_footprints_profile": setup.get("candlestick_footprints_profile") or {},
+            "order_block_profile": setup.get("order_block_profile") or {},
+            "area_of_interest_profile": setup.get("area_of_interest_profile") or {},
             "time_machine": setup.get("time_machine", {}),
+            "market_signal": setup.get("market_signal"),
             "conviction_multiplier": round(conviction_multiplier, 2),
             "conviction_tier": conviction_tier,
             "conviction_boost_pct": int(round((conviction_multiplier - 1.0) * 100)),
@@ -677,6 +718,8 @@ class RiskGatekeeperAgent:
             "take_profit_price": tp,
             "reward_to_risk_ratio": rr_ratio,
             "dollar_risk_usd": dollar_risk,
+            "initial_risk_usd": contracts * risk_per_contract,
+            "risk_cost_rate": risk_cost_rate,
             "risk_pct": risk_pct,
             "required_margin_usd": round(req_margin, 2),
             "estimated_liquidation_price": final_liq_price,

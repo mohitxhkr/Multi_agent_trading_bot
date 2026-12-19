@@ -45,7 +45,7 @@ scanner_status = {
         "authenticated": None,
         "auth_message": "Initializing background diagnostics",
         "positions_success": None,
-        "active_positions_count": 0,
+        "active_positions_count": None,
         "active_symbols": [],
         "positions_error": None,
         "updated_at": None,
@@ -66,6 +66,7 @@ _HEALTH_PATHS = frozenset(["/", "/health", "/status", "/ping", "/healthz"])
 
 def _fetch_exchange_diagnostics(client=None) -> dict:
     """Query Delta Exchange API for authentication and active positions diagnostics."""
+    from src.delta_client import account_error, verified_positions
     conn_auth = False
     conn_msg = "Not tested"
     pos_success = False
@@ -85,22 +86,21 @@ def _fetch_exchange_diagnostics(client=None) -> dict:
         conn_msg = conn.get("message", "")
 
         pos = api_client.get_positions()
-        pos_success = pos.get("success", False)
-        if pos_success:
-            raw_pos = pos.get("result", [])
-            active = [p for p in raw_pos if abs(float(p.get("size", 0.0) or 0.0)) > 0]
-        else:
-            pos_error = str(pos.get("error"))
-    except Exception as e:
-        conn_msg = f"Diagnostics error: {str(e)}"
-        pos_error = str(e)
+        active = verified_positions(pos)
+        pos_success = active is not None
+        if not pos_success:
+            pos_error = account_error(pos)
+    except Exception:
+        if not conn_auth:
+            conn_msg = "Delta account diagnostics unavailable"
+        pos_error = "Delta position diagnostics unavailable"
 
     return {
         "authenticated": conn_auth,
         "auth_message": conn_msg,
         "positions_success": pos_success,
-        "active_positions_count": len(active),
-        "active_symbols": [p.get("product_symbol") or p.get("symbol") for p in active],
+        "active_positions_count": len(active) if pos_success else None,
+        "active_symbols": [p.get("product_symbol") or p.get("symbol") for p in active] if pos_success else None,
         "positions_error": pos_error,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     }
@@ -172,6 +172,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         clean_path, query = self._parse_request()
         if clean_path in _HEALTH_PATHS:
+            from src.telegram_transport import telegram_health
+
             live_flag = any(
                 val.lower() in ("1", "true", "yes")
                 for key in ("live", "diag", "full")
@@ -188,6 +190,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             response_data = {
                 "bot": "Delta Exchange Multi-Agent 24/7 Trading Bot",
                 "version": "2.0.0-institutional",
+                "revision": os.getenv("RENDER_GIT_COMMIT", "")[:12] or None,
                 "architecture": "6-Layer 11-Agent System",
                 "status": scanner_status["status"],
                 "cycles_completed": scanner_status["cycle_count"],
@@ -196,7 +199,14 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "revision": os.getenv("RENDER_GIT_COMMIT","")[:10],
                 "demo_leverage": DEMO_LEVERAGE if _active_orchestrator and india_demo(_active_orchestrator.client) else None,
                 "entry_symbols": list(_active_orchestrator.symbols) if _active_orchestrator else [],
+                "last_scan_status": scanner_status.get("last_scan_status"),
+                "daily": scanner_status.get("daily"),
                 "last_scan": scanner_status["last_scan_time"],
+                "telegram": {
+                    "configured": scanner_status.get("telegram_configured"),
+                    "startup_acknowledged": scanner_status.get("telegram_startup_ack"),
+                    "methods": telegram_health(),
+                },
                 "uptime_started": scanner_status["uptime_started"],
                 "diagnostics_mode": diag_mode,
                 "diagnostics_updated_at": diag.get("updated_at"),
@@ -204,7 +214,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "auth_message": diag.get("auth_message"),
                 "news_sentiment": _read_cached_sentiment(),
                 "positions_success": diag.get("positions_success"),
-                "active_positions_count": diag.get("active_positions_count", 0),
+                "active_positions_count": diag.get("active_positions_count"),
                 "active_symbols": diag.get("active_symbols", []),
                 "positions_error": diag.get("positions_error"),
             }
@@ -260,6 +270,20 @@ def _check_scheduled_broadcasts(orchestrator):
         logger.warning(f"Scheduled key levels check error: {ke}")
 
 
+def _send_startup_when_available(telegram, message):
+    """Defer this one startup notice while normal polling shows a gateway outage."""
+    from src.telegram_transport import telegram_health
+
+    if not telegram.enabled:
+        return
+    while True:
+        error = telegram_health().get("getUpdates", {}).get("last_error")
+        if error not in {"read_timeout", "connect_timeout", "network_error", "http_502", "http_503", "http_504"}:
+            break
+        time.sleep(5)
+    scanner_status["telegram_startup_ack"] = telegram.send_message(message)
+
+
 def run_scanner_loop():
     """Background scanner thread that runs the 24/7 multi-agent trading loop."""
     global _active_orchestrator, DeltaExchangeClient
@@ -272,6 +296,7 @@ def run_scanner_loop():
 
     client = DeltaExchangeClient()
     telegram = TelegramNotifier()
+    scanner_status["telegram_configured"] = telegram.enabled
     orchestrator = MultiAgentTradingOrchestrator(client=client, interactive=False)
     _active_orchestrator = orchestrator
     from multiagent_team import proposal_history
@@ -310,7 +335,8 @@ def run_scanner_loop():
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         "⚡ <i>Actively scanning charts 24/7. Capital is protected.</i>"
     )
-    telegram.send_message(startup_msg)
+    threading.Thread(target=_send_startup_when_available, args=(telegram, startup_msg),
+                     daemon=True, name="telegram-startup").start()
 
     # Immediately verify scheduled daily news / levels broadcasts on startup
     _check_scheduled_broadcasts(orchestrator)
@@ -320,14 +346,15 @@ def run_scanner_loop():
 
     while True:
         try:
+            result = orchestrator.run_trading_cycle()
             scanner_status["cycle_count"] += 1
             scanner_status["last_scan_time"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-
-            # Runs market cycle: only alerts Telegram when a qualified setup (score >= 75) is found!
-            result = orchestrator.run_trading_cycle()
-            scanner_status["last_result"] = result
+            scanner_status["last_scan_status"] = result.get("code") or result.get("status")
+            scanner_status["daily"] = orchestrator.system_monitor.daily_report()
             scanner_status["exchange_diag"] = _fetch_exchange_diagnostics(client)
         except Exception as e:
+            scanner_status["last_scan_status"] = "ERROR"
+            scanner_status["daily"] = orchestrator.system_monitor.daily_report()
             logger.error(f"Scanner exception: {e}", exc_info=True)
         finally:
             gc.collect()

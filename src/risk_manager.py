@@ -8,6 +8,8 @@ from typing import Dict, Any, Optional
 import json
 import os
 import time
+import threading
+from functools import wraps
 import datetime
 from src.config import system_config
 
@@ -89,6 +91,17 @@ def save_circuit_breaker_state(state: Dict[str, Any]):
     with open(temp_file, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
     os.replace(temp_file, CIRCUIT_BREAKER_STATE_FILE)
+
+
+_state_lock = threading.RLock()
+
+
+def _serialized_update(method):
+    @wraps(method)
+    def update(*args, **kwargs):
+        with _state_lock:
+            return method(*args, **kwargs)
+    return update
 
 
 class RiskManager:
@@ -191,11 +204,19 @@ class RiskManager:
 
         return {"status": "SUCCESS", "message": f"Circuit breaker reset by {authorized_by}.", "state": state}
 
-    def record_trade_outcome(self, realized_pnl_usd: float):
+    @_serialized_update
+    def record_trade_outcome(self, realized_pnl_usd: float, trade_id: Optional[str] = None):
         """Update consecutive loss counter and cooldown timestamp."""
         state = load_circuit_breaker_state()
         now_ts = time.time()
         _, _, _, iso_now = _get_current_timestamps()
+
+        if trade_id:
+            recorded = state.setdefault("recorded_outcomes", [])
+            if trade_id in recorded:
+                return
+            recorded.append(trade_id)
+            state["recorded_outcomes"] = recorded[-1000:]
 
         if realized_pnl_usd < -0.01:
             losses = state.get("consecutive_losses", 0) + 1
@@ -214,6 +235,7 @@ class RiskManager:
 
         save_circuit_breaker_state(state)
 
+    @_serialized_update
     def check_circuit_breaker(
         self,
         current_equity: float,

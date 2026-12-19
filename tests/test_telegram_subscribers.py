@@ -65,7 +65,7 @@ class TestTelegramSubscriberManager(unittest.TestCase):
         self.mgr.register_subscriber("123456789", role="admin")
         self.mgr.register_subscriber("77777777", role="guest")
 
-        with patch("requests.post") as mock_post:
+        with patch("requests.Session.post") as mock_post:
             mock_post.return_value.json.return_value = {"ok": True, "result": {"message_id": 123}}
             delivered = notifier.broadcast_message("<b>Pre-Trade Breakout Radar</b>")
             self.assertEqual(delivered, 2)

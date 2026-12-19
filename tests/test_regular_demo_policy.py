@@ -46,7 +46,9 @@ def test_regular_entry_bar_and_streak(side):
     assert result["policy"]=="REGULAR_DEMO" and not result["passed"]
     assert result["verdict"]=="RECENT_LOSS_STREAK"
     assert result["losses"]==result["ambiguous_cases"]==5
-    assert result["expected_value_r"] < -1
+    # Both the outcome and initial risk include the same trading-cost reserve.
+    assert result["expected_value_r"] == pytest.approx(-1,abs=.002)
+    assert result["risk_cost_rate"] > 0
 
 
 def test_no_matches_and_bad_feed_are_distinct():
@@ -116,3 +118,38 @@ def test_card_and_advisory_isolation(monkeypatch):
         assert "90d · 90 trades" in text and "180d · 100 trades" in text
         assert "Monte Carlo" in text and "1000 paths" in text
     assert trade==proposal()
+
+
+def test_new_card_keeps_live_zones_and_owner_privacy(monkeypatch):
+    monkeypatch.setattr(history,"_snapshots",{})
+    trade = dict(proposal(), trade_id="id-A",contracts=3,required_margin_usd=72,
+                 dollar_risk_usd=4, strategy_name="Institutional_Test_142pts",
+                 area_of_interest_profile={"timeframe":"15m","nearest_demand_aoi":{"low":97,"high":98}},
+                 order_block_profile={"timeframe":"1h","retest_type":"BEARISH_OB_RETEST",
+                                      "active_retest_ob":{"low":104,"high":106}},
+                 time_machine=dict(candles=400,verdict="INSUFFICIENT_DATA",sample_size=0))
+    bot = TelegramConfirmationBot.__new__(TelegramConfirmationBot)
+    owner = bot.format_trade_proposal_card(trade,90)
+    public = bot.format_subscriber_trade_proposal_card(trade)
+    for card in (owner,public):
+        assert "142pts" not in card and "96.34/100" in card
+        assert "15m · nearest demand" in card and "$97.00 – $98.00" in card
+        assert "1h · retest bearish" in card and "$104.00 – $106.00" in card
+        assert "400 × 15m" in card and "No completed matches" in card
+        assert "0.0% wins" not in card
+    for private in ("id-A","$72.00","$4.00","25x","3 contracts","Tap below","90s"):
+        assert private in owner and private not in public
+
+
+def test_demo_minimum_and_account_cap(monkeypatch):
+    from src.config import system_config
+    from multiagent_team.orchestrator import MultiAgentTradingOrchestrator
+    monkeypatch.setattr(system_config,"min_reward_to_risk",2.2)
+    bot = MultiAgentTradingOrchestrator(client=demo(),interactive=False)
+    assert bot.risk_manager.min_reward_to_risk == bot.strategy_agent.target_rr_ratio == 2
+    assert bot.safety_controller.minimum_rr() == 2
+    assert set(bot.symbols)=={"BTCUSD","ETHUSD"}
+    bot.client.get_positions.return_value=dict(success=True,result=[
+        dict(product_symbol="A",size=1),dict(product_symbol="B",size=1)])
+    result = bot.risk_gatekeeper.evaluate_candidate(proposal())
+    assert result["gate_decision"]=="REJECTED" and "concurrency" in result["reason"]

@@ -300,13 +300,9 @@ class TestLotBoostAndScaleIn(unittest.TestCase):
 
         card = bot.format_trade_proposal_card(spec)
 
-        self.assertIn("[SCALE-IN: ADDING TO WINNER]", card)
-        self.assertIn("ACTIVE TRADE GOING WELL", card)
-        self.assertIn("<b>Existing Position:</b> <code>10 contracts</code>", card)
-        self.assertIn("<b>Adding to Winner:</b> <code>+5 contracts</code>", card)
-        self.assertIn("<b>New Combined Size:</b> <code>15 contracts</code>", card)
-        self.assertIn("PAST WIN LOT BOOST:", card)
-        self.assertIn("1.30x (+30% contracts)", card)
+        self.assertIn("Scale-in",card)
+        self.assertIn("10 + 5 → 15 contracts",card)
+        self.assertIn("Size multiplier · 1.30x", card)
 
 
 if __name__ == "__main__":

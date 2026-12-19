@@ -99,29 +99,31 @@ def section(trade,scalp=False):
     try:
         symbol = trade["symbol"]
         end,_ = _snapshots[symbol,scalp]
+        signal = trade.get("market_signal") or trade
         windows = report(symbol,scalp,end,trade.get("sideways"),
-                         trade.get("strategy_name") or trade.get("strategy"),trade["side"],
-                         trade["entry_price"],trade["stop_loss_price"],trade["take_profit_price"])
-        model = "SC29 base only" if scalp else "15m strategy proxy"
-        lines = [heading, f"{model} · standard costs · to {time.strftime('%Y-%m-%d',time.gmtime(end))} UTC",
-                 "Monte Carlo · IID · 1% risk per trade"]
+                         trade.get("strategy") or trade.get("strategy_name"),trade["side"],
+                         signal["entry_price"],signal["stop_loss_price"],signal["take_profit_price"])
+        model = "SC29 base" if scalp else "15m strategy proxy"
+        lines = [heading, f"{model} · standard costs · {time.strftime('%Y-%m-%d',time.gmtime(end))} UTC"]
+        simulations = ["","<b>Monte Carlo</b> · 1% risk per trade"]
         for days,s in windows.items():
             n = s["trades"]
             text = f"{days}d · {n} trades"
             if n:
-                text += f" · {s['win_rate_pct']:.1f}% wins · EV {s['ev_r']:+.2f}R"
+                text += f" · {s['win_rate_pct']:.1f}% wins\nEV {s['ev_r']:+.2f}R"
                 if s["profit_factor"] is not None:
                     text += f" · PF {s['profit_factor']:.2f}"
+                text += f" · drawdown {s['max_drawdown_r']:.1f}R"
+            lines.append(text)
             mc = s["mc"]
             if mc["simulations"]:
-                text += (f"\n{mc['simulations']} paths × {n} · profit {mc['probability_profit']:.1%}"
-                         f" · median {mc['median_final_equity']-1:+.1%} · P5 {mc['final_equity']['p5']-1:+.1%}"
-                         f" · DD &gt;10% {mc['probability_drawdown_exceeded']:.1%}"
-                         f" · halve {mc['risk_of_ruin']:.1%}")
+                simulations.extend([
+                    f"{days}d · {mc['simulations']} paths · profit {mc['probability_profit']:.1%}",
+                    f"Median {mc['median_final_equity']-1:+.1%} · 5th percentile {mc['final_equity']['p5']-1:+.1%}",
+                    f"DD &gt;10% {mc['probability_drawdown_exceeded']:.1%} · ruin {mc['risk_of_ruin']:.1%}"])
             else:
-                text += " · MC insufficient data" if n<12 else " · MC unavailable"
-            lines.append(text)
-        return "\n".join(lines)+"\n"
+                simulations.append(f"{days}d · "+("fewer than 12 trades" if n<12 else "unavailable"))
+        return "\n".join(lines+simulations+["<i>Ruin = equity falls 50% from start.</i>"])+"\n"
     except KeyError:
         return heading+" · Monte Carlo / history unavailable or loading\n"
     except Exception:

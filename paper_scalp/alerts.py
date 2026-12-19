@@ -81,13 +81,18 @@ class Gate:
                     f"Original exit {clock(parent['deadline'])}. Close if protection fails.\n"
                     f"Approve before {clock(min(expires,parent['deadline']-60))}.")
             expires = min(expires,parent["deadline"]-60)
+        from src.telegram_bot import TelegramConfirmationBot
+        zones = TelegramConfirmationBot._zone_lines(trade)
+        if zones:
+            text += "\n\n<b>Live market zones</b>\n"+"\n".join(zones)
         tm = trade["scalp_history"]
-        text += (f"\n{html.escape(trade['posture'])} · Time Machine · {tm['status']}\n"
-                 f"29m base replay · {tm['sample_size']} samples · standard fees")
+        text += (f"\n\n<b>Time Machine · recent</b>\n"
+                 f"{html.escape(trade['posture'].replace('_',' ').lower())} · {tm['status'].replace('_',' ').lower()}\n"
+                 f"29m base · standard fees\n{tm['sample_size']} trades")
         if tm["sample_size"]:
             text += f" · {tm['win_rate_pct']:.1f}% wins · {tm['expected_value_r']:+.2f}R EV"
         from multiagent_team.proposal_history import section
-        text += "\n"+section(trade,scalp=True)
+        text += "\n\n"+section(trade,scalp=True)
         buttons = [[{"text":"Confirm add" if trade.get("parent") else "Confirm demo order","callback_data":"sc29:yes:"+key},
                     {"text":"Reject","callback_data":"sc29:no:"+key}]]
         mid = self.send(text, {"inline_keyboard":buttons})

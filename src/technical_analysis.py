@@ -193,10 +193,17 @@ def aggregate_monthly_candles(daily_candles: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def calculate_ema(prices: List[float], period: int) -> List[float]:
-    """Calculate Exponential Moving Average."""
+    """Calculate Exponential Moving Average.
+
+    Returns a list padded with the first valid EMA value for the warm-up region
+    (indices before `period - 1`), so callers never read a misleading 0.0.
+    """
     if len(prices) < period or period <= 0:
-        return [0.0] * len(prices)
-    
+        # Not enough data: pad with the last known price so trend checks
+        # degrade to "no signal" (price == ema) instead of "always bullish".
+        pad = prices[-1] if prices else 0.0
+        return [pad] * len(prices)
+
     ema = [0.0] * len(prices)
     multiplier = 2.0 / (period + 1.0)
     
@@ -978,6 +985,38 @@ def analyze_liquidity_pools_and_sweeps(
             if sweep_detected:
                 break
 
+    # Fast 1-Bar SL-Hunt / Sweep Wick Detection against immediate 15-bar range high/low
+    if not sweep_detected and len(closes) >= 12:
+        _o_last = opens[-1] if (opens and len(opens) == n) else closes[-2]
+        _h_last, _l_last, _c_last = highs[-1], lows[-1], closes[-1]
+        _v_last = volumes[-1] if (volumes and len(volumes) == n) else 0.0
+        _rng_last = max(_h_last - _l_last, 1e-6)
+        _uw_ratio = (_h_last - max(_o_last, _c_last)) / _rng_last
+        _lw_ratio = (min(_o_last, _c_last) - _l_last) / _rng_last
+        _ref_win = min(15, n - 1)
+        _rec_high = max(highs[-_ref_win - 1 : -1])
+        _rec_low = min(lows[-_ref_win - 1 : -1])
+        _vol_surge = (avg_volume <= 0) or (_v_last >= 1.05 * avg_volume)
+
+        if _h_last > _rec_high and _c_last < _rec_high and _uw_ratio >= 0.45 and _vol_surge:
+            sweep_detected = True
+            sweep_type = "BEARISH_BSL_SWEEP"
+            swept_level = round(_rec_high, 2)
+            sweep_wick_extreme = round(_h_last, 2)
+            target_liquidity = nearest_ssl
+            bias = "DOWNSIDE"
+            volume_confirmed = True
+            narrative = f"Fast SL-Hunt Upper Wick above ${_rec_high:,.2f} ({_uw_ratio * 100:.0f}% rejection wick)."
+        elif _l_last < _rec_low and _c_last > _rec_low and _lw_ratio >= 0.45 and _vol_surge:
+            sweep_detected = True
+            sweep_type = "BULLISH_SSL_SWEEP"
+            swept_level = round(_rec_low, 2)
+            sweep_wick_extreme = round(_l_last, 2)
+            target_liquidity = nearest_bsl
+            bias = "UPSIDE"
+            volume_confirmed = True
+            narrative = f"Fast SL-Hunt Lower Wick below ${_rec_low:,.2f} ({_lw_ratio * 100:.0f}% rejection wick)."
+
     if not sweep_detected:
         narrative = f"Price balancing between BSL (${nearest_bsl:.2f}) and SSL (${nearest_ssl:.2f})."
         bias = "EQUILIBRIUM"
@@ -1207,8 +1246,8 @@ def detect_fair_value_gaps(
     # 1. Bullish FVG Retest Check
     for bf in active_bullish:
         # Latest bar testing FVG or previous bar dipped in and current bar bounced
-        tested_curr = (bar_l <= bf["gap_top"] and bar_c >= bf["gap_bottom"])
-        tested_prev = (bar_l_prev <= bf["gap_top"] and bar_c_prev >= bf["gap_bottom"] and bar_c > bf["ce"])
+        tested_curr = bf["formed_idx"] < n - 1 and (bar_l <= bf["gap_top"] and bar_c >= bf["gap_bottom"])
+        tested_prev = bf["formed_idx"] < n - 2 and (bar_l_prev <= bf["gap_top"] and bar_c_prev >= bf["gap_bottom"] and bar_c > bf["ce"])
 
         if tested_curr or tested_prev:
             retest_active = True
@@ -1226,8 +1265,8 @@ def detect_fair_value_gaps(
     # 2. Bearish FVG Retest Check
     if not retest_active:
         for bsf in active_bearish:
-            tested_curr = (bar_h >= bsf["gap_bottom"] and bar_c <= bsf["gap_top"])
-            tested_prev = (bar_h_prev >= bsf["gap_bottom"] and bar_c_prev <= bsf["gap_top"] and bar_c < bsf["ce"])
+            tested_curr = bsf["formed_idx"] < n - 1 and (bar_h >= bsf["gap_bottom"] and bar_c <= bsf["gap_top"])
+            tested_prev = bsf["formed_idx"] < n - 2 and (bar_h_prev >= bsf["gap_bottom"] and bar_c_prev <= bsf["gap_top"] and bar_c < bsf["ce"])
 
             if tested_curr or tested_prev:
                 retest_active = True
@@ -1598,6 +1637,109 @@ def detect_area_of_interest(
     }
 
 
+def detect_price_box(
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    opens: Optional[List[float]] = None,
+    volumes: Optional[List[float]] = None,
+    lookback: int = 36,
+) -> Dict[str, Any]:
+    """
+    Detect Darvas / Consolidation Box Theory price structure and breakout/breakdown state.
+    Evaluates the prior consolidation window (excluding the latest trigger bar) to identify
+    box_high, box_low, box_mid, touch_count, and current breakout/bounce/rejection state.
+    """
+    empty_box: Dict[str, Any] = {
+        "box_detected": False,
+        "box_high": 0.0,
+        "box_low": 0.0,
+        "box_mid": 0.0,
+        "box_range_pct": 0.0,
+        "touch_count": 0,
+        "box_state": "NONE",
+        "bias": "NEUTRAL",
+        "narrative": "No active consolidation box detected.",
+    }
+    n = len(closes)
+    if n < 15:
+        return empty_box
+
+    window = min(lookback, n - 2)
+    # Inspect bars [-window-1 : -1] as the reference consolidation box
+    ref_h = highs[-window - 1 : -1]
+    ref_l = lows[-window - 1 : -1]
+    ref_c = closes[-window - 1 : -1]
+    if not ref_h or not ref_l:
+        return empty_box
+
+    # Use 85th/15th percentile-trimmed or swing-cluster box bounds to ignore single outlier wicks
+    sorted_h = sorted(ref_h)
+    sorted_l = sorted(ref_l)
+    trim = max(0, len(ref_h) // 12)
+    box_high = float(sorted_h[-1 - trim])
+    box_low = float(sorted_l[trim])
+    if box_high <= box_low or box_low <= 0:
+        return empty_box
+
+    box_mid = (box_high + box_low) / 2.0
+    box_range = box_high - box_low
+    box_range_pct = (box_range / box_mid) * 100.0
+
+    # Valid consolidation box: 0.25% to 2.80% width
+    if not (0.25 <= box_range_pct <= 2.80):
+        return empty_box
+
+    tol = box_range * 0.15
+    top_touches = sum(1 for h_v in ref_h if abs(h_v - box_high) <= tol)
+    bot_touches = sum(1 for l_v in ref_l if abs(l_v - box_low) <= tol)
+    touch_count = top_touches + bot_touches
+    if touch_count < 3:
+        return empty_box
+
+    cur_c = float(closes[-1])
+    cur_h = float(highs[-1])
+    cur_l = float(lows[-1])
+    cur_o = float(opens[-1]) if (opens and len(opens) == n) else float(closes[-2])
+    vol_ok = True
+    if volumes and len(volumes) >= 12:
+        avg_v = sum(volumes[-11:-1]) / 10.0
+        vol_ok = (avg_v <= 0) or (volumes[-1] >= 1.05 * avg_v)
+
+    box_state = "CONSOLIDATING_IN_BOX"
+    bias = "NEUTRAL"
+    if cur_c > box_high and (vol_ok or (cur_c > cur_o)):
+        box_state = "BULLISH_BOX_BREAKOUT"
+        bias = "BULLISH"
+        narrative = f"Bullish Box Breakout above ${box_high:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f}, {touch_count} touches)."
+    elif cur_c < box_low and (vol_ok or (cur_c < cur_o)):
+        box_state = "BEARISH_BOX_BREAKDOWN"
+        bias = "BEARISH"
+        narrative = f"Bearish Box Breakdown below ${box_low:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f}, {touch_count} touches)."
+    elif cur_l <= (box_low + tol) and cur_c > box_low and cur_c > cur_o:
+        box_state = "BOX_BOTTOM_BOUNCE"
+        bias = "MILD_BULLISH"
+        narrative = f"Box Bottom Support Bounce at ${box_low:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f})."
+    elif cur_h >= (box_high - tol) and cur_c < box_high and cur_c < cur_o:
+        box_state = "BOX_TOP_REJECTION"
+        bias = "MILD_BEARISH"
+        narrative = f"Box Top Resistance Rejection at ${box_high:,.2f} (Box: ${box_low:,.2f}-${box_high:,.2f})."
+    else:
+        narrative = f"Consolidating inside Box [${box_low:,.2f} - ${box_high:,.2f}] ({box_range_pct:.2f}% width, {touch_count} touches)."
+
+    return {
+        "box_detected": True,
+        "box_high": round(box_high, 4),
+        "box_low": round(box_low, 4),
+        "box_mid": round(box_mid, 4),
+        "box_range_pct": round(box_range_pct, 3),
+        "touch_count": touch_count,
+        "box_state": box_state,
+        "bias": bias,
+        "narrative": narrative,
+    }
+
+
 def calculate_volume_profile(
     highs: List[float],
     lows: List[float],
@@ -1871,6 +2013,154 @@ def calculate_cumulative_volume_delta(
         "cvd_slope": round(cvd_slope, 4),
         "cvd_trend": cvd_trend,
         "divergence": divergence,
+        "narrative": narrative
+    }
+
+
+def analyze_candlestick_footprints(
+    opens: List[float],
+    highs: List[float],
+    lows: List[float],
+    closes: List[float],
+    volumes: List[float],
+    lookback: int = 20
+) -> Dict[str, Any]:
+    """
+    Candlestick Footprint & Order-Flow Anatomy Engine (OHLCV Microstructure):
+    Decomposes each candle into estimated aggressive buyer vs seller volume,
+    delta imbalance, passive absorption wicks, and trapped-trader reversals:
+      - Bar Delta & Delta %: estimated (buy_vol - sell_vol) / total_vol
+      - 3-Bar Cumulative Delta %: short-term aggressor pressure
+      - Signals:
+          * BULLISH_ABSORPTION: high volume + long lower wick + upper-half close
+          * BEARISH_ABSORPTION: high volume + long upper wick + lower-half close
+          * BULLISH_IMBALANCE: strong bullish body + high positive delta + volume surge
+          * BEARISH_IMBALANCE: strong bearish body + high negative delta + volume surge
+          * BULLISH_TRAPPED_SELLERS / BEARISH_TRAPPED_BUYERS: reversal engulfing prior high-vol bar
+    """
+    n = len(closes)
+    if n < 5 or not volumes or sum(volumes[-min(n, lookback):]) <= 0:
+        return {
+            "signal": "NEUTRAL",
+            "bias": "NEUTRAL",
+            "delta_pct": 0.0,
+            "delta_3bar_pct": 0.0,
+            "vol_ratio": 1.0,
+            "absorption_detected": False,
+            "imbalance_detected": False,
+            "trapped_traders": "NONE",
+            "buy_vol_pct": 50.0,
+            "sell_vol_pct": 50.0,
+            "narrative": "Footprint: NEUTRAL (Insufficient volume data)"
+        }
+
+    win = min(lookback, n)
+    avg_vol = sum(volumes[-win:]) / float(win)
+    avg_vol = avg_vol if avg_vol > 0 else 1.0
+
+    bar_deltas: List[float] = []
+    bar_vols: List[float] = []
+    start_idx = max(0, n - 5)
+    for idx in range(start_idx, n):
+        h = highs[idx]
+        l = lows[idx]
+        c = closes[idx]
+        o = opens[idx] if opens and len(opens) > idx else c
+        v = volumes[idx]
+        rng = max(h - l, 1e-6)
+        wick_factor = (2.0 * (c - l) - (h - l)) / rng
+        body_factor = (c - o) / rng
+        d_ratio = max(-1.0, min(1.0, 0.55 * wick_factor + 0.45 * body_factor))
+        bar_deltas.append(d_ratio * v)
+        bar_vols.append(v)
+
+    last_h = highs[-1]
+    last_l = lows[-1]
+    last_c = closes[-1]
+    last_o = opens[-1] if opens and len(opens) >= n else last_c
+    last_v = volumes[-1]
+    last_rng = max(last_h - last_l, 1e-6)
+
+    upper_wick = last_h - max(last_o, last_c)
+    lower_wick = min(last_o, last_c) - last_l
+    body = abs(last_c - last_o)
+    close_pos = (last_c - last_l) / last_rng
+    vol_ratio = last_v / avg_vol
+
+    last_delta = bar_deltas[-1]
+    delta_pct = (last_delta / last_v * 100.0) if last_v > 0 else 0.0
+    vol_3bar = sum(bar_vols[-3:])
+    delta_3bar_pct = (sum(bar_deltas[-3:]) / vol_3bar * 100.0) if vol_3bar > 0 else 0.0
+
+    buy_vol_pct = max(0.0, min(100.0, 50.0 + 0.5 * delta_pct))
+    sell_vol_pct = 100.0 - buy_vol_pct
+
+    signal = "NEUTRAL"
+    bias = "NEUTRAL"
+    absorption_detected = False
+    imbalance_detected = False
+    trapped_traders = "NONE"
+
+    # 1. Passive Absorption Detection (high volume + prominent rejection wick)
+    if vol_ratio >= 1.20 and (lower_wick / last_rng) >= 0.38 and close_pos >= 0.45:
+        signal = "BULLISH_ABSORPTION"
+        bias = "BULLISH"
+        absorption_detected = True
+    elif vol_ratio >= 1.20 and (upper_wick / last_rng) >= 0.38 and close_pos <= 0.55:
+        signal = "BEARISH_ABSORPTION"
+        bias = "BEARISH"
+        absorption_detected = True
+    # 2. Aggressive Initiative Imbalance (strong directional body + volume + delta)
+    elif vol_ratio >= 1.15 and (body / last_rng) >= 0.48 and delta_pct >= 25.0 and last_c > last_o:
+        signal = "BULLISH_IMBALANCE"
+        bias = "BULLISH"
+        imbalance_detected = True
+    elif vol_ratio >= 1.15 and (body / last_rng) >= 0.48 and delta_pct <= -25.0 and last_c < last_o:
+        signal = "BEARISH_IMBALANCE"
+        bias = "BEARISH"
+        imbalance_detected = True
+
+    # 3. Trapped Traders Detection (previous high-volume candle immediately reversed)
+    if len(bar_deltas) >= 2 and n >= 2:
+        prev_v = volumes[-2]
+        prev_c = closes[-2]
+        prev_o = opens[-2] if opens and len(opens) >= n else prev_c
+        if prev_v >= 1.20 * avg_vol:
+            if prev_c < prev_o and last_c > prev_o and delta_pct >= 15.0:
+                trapped_traders = "TRAPPED_SELLERS"
+                if signal == "NEUTRAL":
+                    signal = "BULLISH_TRAPPED_SELLERS"
+                    bias = "BULLISH"
+            elif prev_c > prev_o and last_c < prev_o and delta_pct <= -15.0:
+                trapped_traders = "TRAPPED_BUYERS"
+                if signal == "NEUTRAL":
+                    signal = "BEARISH_TRAPPED_BUYERS"
+                    bias = "BEARISH"
+
+    if bias == "NEUTRAL":
+        if delta_3bar_pct >= 15.0:
+            bias = "BULLISH"
+        elif delta_3bar_pct <= -15.0:
+            bias = "BEARISH"
+
+    narrative = (
+        f"Footprint: {signal} (Delta {delta_pct:+.0f}% | 3B {delta_3bar_pct:+.0f}% | "
+        f"Vol {vol_ratio:.1f}x | Buy/Sell {buy_vol_pct:.0f}%/{sell_vol_pct:.0f}%)"
+    )
+    if trapped_traders != "NONE":
+        narrative += f" [{trapped_traders}]"
+
+    return {
+        "signal": signal,
+        "bias": bias,
+        "delta_pct": round(delta_pct, 1),
+        "delta_3bar_pct": round(delta_3bar_pct, 1),
+        "vol_ratio": round(vol_ratio, 2),
+        "absorption_detected": absorption_detected,
+        "imbalance_detected": imbalance_detected,
+        "trapped_traders": trapped_traders,
+        "buy_vol_pct": round(buy_vol_pct, 1),
+        "sell_vol_pct": round(sell_vol_pct, 1),
         "narrative": narrative
     }
 
@@ -2236,8 +2526,14 @@ def analyze_market_structure(
         fvg_data=fvg_data,
     )
 
+    # Consolidation Box Theory Engine
+    box_data = detect_price_box(highs=highs, lows=lows, closes=closes, opens=opens, volumes=volumes)
+
     # Cumulative Volume Delta (CVD) Engine
     cvd_data = calculate_cumulative_volume_delta(opens, highs, lows, closes, volumes)
+
+    # Candlestick Footprint & Order-Flow Anatomy Engine
+    footprint_data = analyze_candlestick_footprints(opens, highs, lows, closes, volumes)
 
     # Level-2 Order Book Imbalance (OBI) Engine
     obi_data = calculate_order_book_imbalance(orderbook)
@@ -2266,6 +2562,12 @@ def analyze_market_structure(
     if "BULLISH" in regime and aoi_data.get("retest_type") == "BULLISH_AOI_RETEST":
         conf_score += 8
     elif "BEARISH" in regime and aoi_data.get("retest_type") == "BEARISH_AOI_RETEST":
+        conf_score += 8
+
+    # Box Theory Breakout / Breakdown Alignment
+    if "BULLISH" in regime and box_data.get("box_state") in ("BULLISH_BOX_BREAKOUT", "BOX_BOTTOM_BOUNCE"):
+        conf_score += 8
+    elif "BEARISH" in regime and box_data.get("box_state") in ("BEARISH_BOX_BREAKDOWN", "BOX_TOP_REJECTION"):
         conf_score += 8
 
     # Order Flow Alignment (CVD Divergence, OBI Imbalance, Volume Profile Stance)
@@ -2324,8 +2626,10 @@ def analyze_market_structure(
         "fvg": fvg_data,
         "order_blocks": ob_data,
         "area_of_interest": aoi_data,
+        "box_theory": box_data,
         "volume_profile": volume_profile,
         "cvd": cvd_data,
+        "candlestick_footprints": footprint_data,
         "order_book_imbalance": obi_data,
         "patterns": patterns_info,
         "candlestick_pattern": patterns_info["candlestick_pattern"],
@@ -2342,7 +2646,8 @@ def analyze_multi_timeframe(
     candles_1w: Optional[Dict[str, Any]] = None,
     candles_15m: Optional[Dict[str, Any]] = None,
     symbol: Optional[str] = None,
-    orderbook: Optional[Dict[str, Any]] = None
+    orderbook: Optional[Dict[str, Any]] = None,
+    closed_periods: bool = False
 ) -> Dict[str, Any]:
     """
     Multi-Timeframe Institutional Confluence Matrix with Intraday Scalp Engine:
@@ -2397,6 +2702,10 @@ def analyze_multi_timeframe(
         "ema_21": round(ema21_15m, 2),
         "atr_14": round(atr_15m, 4),
         "liquidity": liq_15m,
+        "box_theory": (analysis_15m or {}).get("box_theory", {}),
+        "candlestick_footprints": (analysis_15m or {}).get("candlestick_footprints", {}),
+        "order_blocks": (analysis_15m or {}).get("order_blocks", {}),
+        "area_of_interest": (analysis_15m or {}).get("area_of_interest", {}),
         "fvg": fvg_15m,
         "volume_profile": vp_15m,
         "cvd": cvd_15m,
@@ -2437,14 +2746,15 @@ def analyze_multi_timeframe(
     ema21_1d = htf_1d["ema_21"]
     ema50_1d = htf_1d["ema_50"]
     ema200_1d = htf_1d["ema_200"]
+    previous = -1 if closed_periods else -2
     pdh = 0.0
     pdl = 0.0
 
     if candles_1d and len(candles_1d.get('h', [])) >= 2 and len(candles_1d.get('l', [])) >= 2:
         c1d_highs = [float(x) for x in candles_1d.get('h', [])]
         c1d_lows = [float(x) for x in candles_1d.get('l', [])]
-        pdh = round(c1d_highs[-2], 2)
-        pdl = round(c1d_lows[-2], 2)
+        pdh = round(c1d_highs[previous], 2)
+        pdl = round(c1d_lows[previous], 2)
 
     analysis_1h["macro_daily"] = {
         "regime": daily_regime,
@@ -2478,8 +2788,8 @@ def analyze_multi_timeframe(
         ema21_1w = calculate_ema(cw_closes, 21)[-1] if len(cw_closes) >= 21 else cw_closes[-1]
 
         if len(cw_highs) >= 2:
-            pwh = round(cw_highs[-2], 2)
-            pwl = round(cw_lows[-2], 2)
+            pwh = round(cw_highs[previous], 2)
+            pwl = round(cw_lows[previous], 2)
 
         pw = cw_closes[-1]
         if pw > ema21_1w and rsi_1w >= 48.0:
@@ -2640,10 +2950,20 @@ def analyze_multi_timeframe(
 
     def _is_sweep_reversal_aligned(trade_side: str) -> bool:
         """
-        Liquidity Sweep & Trap Reversals (Priority A) intentionally trade AGAINST the prior trend
-        once stop-hunt liquidity is absorbed and MSS confirms the reversal flow.
+        Liquidity Sweep & Trap Reversals (Priority A) intentionally trade AGAINST the prior
+        short-term trend once stop-hunt liquidity is absorbed and MSS confirms reversal flow.
+        They are still vetoed when they fight BOTH higher timeframes: fading a strong
+        4H+Daily macro trend off a single 15m sweep wick has the worst R:R profile.
         """
-        return trade_side in ("buy", "sell")
+        if trade_side == "buy":
+            if "BEARISH" in h4_reg_upper and "BEARISH" in d1_reg_upper:
+                return False
+            return True
+        if trade_side == "sell":
+            if "BULLISH" in h4_reg_upper and "BULLISH" in d1_reg_upper:
+                return False
+            return True
+        return False
 
     setup_qualified = False
     setup_side = None

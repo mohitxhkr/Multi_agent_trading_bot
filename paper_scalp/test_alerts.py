@@ -207,7 +207,7 @@ def test_listener_to_bracket(case,monkeypatch):
     cb={"data":data,"id":"abc","from":{"id":123},"message":{"message_id":42,"chat":{"id":123}}}
     response=Mock()
     response.json.return_value={"ok":True,"result":[{"update_id":i,"callback_query":cb} for i in (1,2)]}
-    monkeypatch.setattr("src.telegram_bot.requests.get",Mock(return_value=response))
+    monkeypatch.setattr("src.telegram_bot.telegram_request",response.json)
     bot.process_incoming_commands()
     worker.join(2)
     assert not worker.is_alive()

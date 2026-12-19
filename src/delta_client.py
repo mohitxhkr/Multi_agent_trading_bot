@@ -9,6 +9,7 @@ import hmac
 import hashlib
 import json
 import os
+import math
 import urllib.parse
 from typing import Dict, List, Any, Optional, Union
 import requests
@@ -16,6 +17,54 @@ import requests
 from dotenv import load_dotenv
 
 load_dotenv()
+
+
+def account_error(response):
+    """Short, Telegram-safe diagnostics without gateway HTML or credential context."""
+    response = response if isinstance(response, dict) else {}
+    status = response.get("status_code")
+    error = response.get("error")
+    code = error.get("code") if isinstance(error, dict) else error
+    if isinstance(status, int) and status >= 500:
+        return f"Delta account service unavailable (HTTP {status})"
+    if status == 429:
+        return "Delta rate limit reached (HTTP 429)"
+    if code == "ip_not_whitelisted":
+        return "Delta rejected the server IP. Check the allowed outbound IPs for this key"
+    if code in ("invalid_api_key", "MISSING_API_CREDENTIALS"):
+        return "Check the Delta API key and account environment"
+    if code in ("SignatureExpired", "signature_expired"):
+        return "Delta signature expired. Check server clock and network delay"
+    if code == "NETWORK_ERROR":
+        return "Delta account connection failed"
+    if isinstance(status, int) and status >= 400:
+        return f"Delta account request failed (HTTP {status})"
+    return "Delta account response missing or invalid"
+
+
+def verified_positions(response):
+    """Return active rows or None. Only a valid empty snapshot means flat."""
+    if not isinstance(response, dict) or response.get("success") is not True:
+        return None
+    rows = response.get("result")
+    if not isinstance(rows, list):
+        return None
+    active = []
+    for row in rows:
+        if not isinstance(row, dict) or isinstance(row.get("size"), bool):
+            return None
+        try:
+            size = float(row.get("size"))
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not math.isfinite(size):
+            return None
+        if size:
+            symbol = row.get("product_symbol") or row.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                return None
+            active.append(row)
+    return active
 
 
 class DeltaExchangeClient:
@@ -57,7 +106,11 @@ class DeltaExchangeClient:
             market_url = self.ENV_URLS["india"]
         self.market_data_base_url = (market_url or self.base_url).rstrip("/")
         self.session = requests.Session()
+        proxy_url = (os.getenv("DELTA_PROXY_URL") or "").strip()
+        if proxy_url:
+            self.session.proxies.update({"http": proxy_url, "https": proxy_url})
         self._products_cache: Dict[str, Dict[str, Any]] = {}
+        self._market_products_cache = {}
         self._product_id_map: Dict[str, int] = {}
         self._cache_timestamp = 0
 
@@ -118,13 +171,14 @@ class DeltaExchangeClient:
                         "message": "Delta Exchange API Key and API Secret must be set in .env or passed to client."
                     }
                 }
-            timestamp = str(int(time.time()))
-            signature = self._generate_signature(method, timestamp, path, query_string, body)
             headers["api-key"] = self.api_key
-            headers["timestamp"] = timestamp
-            headers["signature"] = signature
 
         for attempt in range(2):
+            if authenticated:
+                # Delta expires signed requests after five seconds. Sign each attempt.
+                timestamp = str(int(time.time()))
+                headers = {**headers, "timestamp": timestamp,
+                           "signature": self._generate_signature(method, timestamp, path, query_string, body)}
             try:
                 response = self.session.request(
                     method=method,
@@ -134,6 +188,9 @@ class DeltaExchangeClient:
                     timeout=self.timeout
                 )
 
+                if method == "GET" and response.status_code in (502, 503, 504) and attempt == 0:
+                    time.sleep(1.0)
+                    continue
                 if response.status_code == 429 and attempt == 0 and not single_attempt:
                     time.sleep(1.5)
                     continue
@@ -144,8 +201,12 @@ class DeltaExchangeClient:
                     return {
                         "success": False,
                         "status_code": response.status_code,
-                        "error": {"code": "INVALID_JSON", "message": response.text}
+                        "error": {"code": "INVALID_JSON", "message": f"Non-JSON exchange response (HTTP {response.status_code})"}
                     }
+
+                if not isinstance(data, dict):
+                    return {"success": False, "status_code": response.status_code,
+                            "error": {"code": "INVALID_RESPONSE"}}
 
                 if response.status_code >= 400:
                     return {
@@ -157,7 +218,8 @@ class DeltaExchangeClient:
                 return data
 
             except requests.exceptions.RequestException as e:
-                if attempt == 0 and not single_attempt:
+                # A timed-out order may already have been accepted by the venue.
+                if method == "GET" and attempt == 0:
                     time.sleep(1.0)
                     continue
                 return {
@@ -224,6 +286,31 @@ class DeltaExchangeClient:
         """Get product metadata by symbol (e.g. 'BTCUSDT' or 'BTCUSD')."""
         resolved = self.resolve_symbol(symbol)
         return self._products_cache.get(resolved)
+
+    @property
+    def india_demo_with_live_data(self) -> bool:
+        """Only the known India demo endpoint may translate live signal prices."""
+        return (self.base_url == self.ENV_URLS["testnet_india"]
+                and self.market_data_base_url == self.ENV_URLS["india"])
+
+    def get_market_product_info(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Use the same venue and contract as get_candles and get_funding_history."""
+        if self.market_data_base_url == self.base_url:
+            return self.get_product_info(symbol)
+        resolved = self.resolve_symbol(symbol)
+        key = (self.market_data_base_url, resolved)
+        now = time.monotonic()
+        cached = self._market_products_cache.get(key)
+        if cached and now - cached[0] < 3600:
+            return cached[1]
+        response = self._request(
+            "GET", f"/v2/products/{urllib.parse.quote(resolved, safe='')}",
+            authenticated=False, base_url_override=self.market_data_base_url)
+        product = response.get("result") if response and response.get("success") else None
+        if not isinstance(product, dict) or product.get("symbol") != resolved:
+            return None
+        self._market_products_cache[key] = (now, product)
+        return product
 
     def get_product_id(self, symbol: str) -> Optional[int]:
         """Convert symbol to product_id integer."""
@@ -325,12 +412,12 @@ class DeltaExchangeClient:
         
         if self.api_key and self.api_secret:
             auth_res = self._request("GET", "/v2/wallet/balances", authenticated=True)
-            if auth_res.get("success"):
+            if auth_res.get("success") and isinstance(auth_res.get("result"), list):
                 auth_ok = True
                 auth_msg = "Authenticated successfully with Delta Exchange."
                 account_data = auth_res.get("result")
             else:
-                auth_msg = str(auth_res.get("error", "Authentication failed"))
+                auth_msg = account_error(auth_res)
         else:
             auth_msg = "API credentials not configured yet."
 
@@ -372,6 +459,28 @@ class DeltaExchangeClient:
                 params["product_id"] = pid
         return self._request("GET", "/v2/orders/history", params=params, authenticated=True)
 
+    def get_funding_cost(self, symbol: str, start: float, end: float) -> Optional[float]:
+        """Return net funding paid in settlement currency, or None if incomplete."""
+        product = self.get_product_id(symbol)
+        if not product:
+            return None
+        params = {"start_time": int(start * 1e6), "end_time": int(end * 1e6),
+                  "transaction_types": "funding", "page_size": 100}
+        response = self._request("GET", "/v2/wallet/transactions", params=params, authenticated=True)
+        rows = response.get("result")
+        if (not response.get("success") or not isinstance(rows, list)
+                or (response.get("meta") or {}).get("after") or len(rows) >= 100):
+            return None
+        cost = 0.0
+        for row in rows:
+            if row.get("transaction_type") != "funding" or not row.get("product_id"):
+                return None
+            if str(row["product_id"]) == str(product):
+                if row.get("asset_symbol") not in ("USD", "USDT"):
+                    return None
+                cost -= float(row["amount"])
+        return cost
+
     def get_fills(self, symbol: Optional[str] = None, page_size: int = 20) -> Dict[str, Any]:
         """Get recent trade fills, filtered by symbol if specified."""
         params = {"page_size": page_size}
@@ -408,6 +517,30 @@ class DeltaExchangeClient:
         resolved = self.resolve_symbol(symbol)
         base_override = getattr(self, "market_data_base_url", self.base_url)
         return self._request("GET", f"/v2/l2orderbook/{resolved}", authenticated=False, base_url_override=base_override)
+
+    def get_funding_history(self, symbol: str, start: int, end: int) -> Dict[int, float]:
+        """Hourly FUNDING closes in percentage points, keyed by UTC seconds."""
+        resolved = self.resolve_symbol(symbol)
+        rates = {}
+        while start <= end:
+            last = min(end, start + 1900 * 3600 - 1)
+            response = self._request(
+                "GET", "/v2/history/candles", authenticated=False,
+                base_url_override=getattr(self, "market_data_base_url", self.base_url),
+                params={"symbol": f"FUNDING:{resolved}", "resolution": "1h",
+                        "start": start, "end": last})
+            if not response or not response.get("success"):
+                raise ValueError("Funding history unavailable")
+            for row in response["result"]:
+                ts, rate = int(row["time"]), float(row["close"])
+                if not start <= ts <= last:
+                    continue
+                if (ts % 3600 or not math.isfinite(rate) or abs(rate) >= 100
+                        or rates.get(ts, rate) != rate):
+                    raise ValueError("Invalid funding history")
+                rates[ts] = rate
+            start = last + 1
+        return rates
 
     def get_candles(
         self,

@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import urllib.request
+from email.utils import parsedate_to_datetime
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pydantic import BaseModel, Field
@@ -81,6 +82,11 @@ BULLISH_KEYWORDS = {
     "blackrock": 0.7, "fidelity": 0.6, "microstrategy": 0.7, "saylor": 0.6,
     "strategic reserve": 1.0, "treasury reserve": 0.9, "sovereign adoption": 0.95,
     "rate cut": 0.85, "fed pivots": 0.8, "dovish": 0.75, "easing": 0.7,
+    "cpi cools": 0.85, "cpi lower": 0.85, "inflation cools": 0.85, "inflation slows": 0.80,
+    "disinflation": 0.75, "pce cools": 0.80, "ppi cools": 0.75, "nfp miss": 0.70,
+    "weak jobs": 0.65, "unemployment rises": 0.65, "fed pause": 0.70, "dovish powell": 0.80,
+    "rate cut odds": 0.75, "yields fall": 0.65, "dxy drops": 0.65, "dollar weakens": 0.60,
+    "soft landing": 0.65, "liquidity injection": 0.80,
     # Price Momentum & Breakouts (+0.5 to +0.8)
     "all-time high": 0.9, "ath": 0.85, "surge": 0.7, "surges": 0.7, "breakout": 0.75,
     "rally": 0.65, "rallies": 0.65, "soar": 0.75, "soars": 0.75, "skyrockets": 0.8,
@@ -102,6 +108,11 @@ BEARISH_KEYWORDS = {
     "subpoena": -0.75, "investigation": -0.7, "criminal charges": -0.95, "sanction": -0.85,
     "sanctions": -0.85, "ban": -0.9, "banned": -0.9, "crackdown": -0.8,
     "rate hike": -0.8, "hawkish": -0.75, "tightening": -0.7, "cpi hot": -0.75,
+    "cpi hotter": -0.85, "hot inflation": -0.80, "inflation rises": -0.75, "sticky inflation": -0.75,
+    "pce hot": -0.80, "ppi hot": -0.75, "nfp beat": -0.65, "strong jobs": -0.60,
+    "payrolls beat": -0.65, "fed hawkish": -0.80, "powell hawkish": -0.80,
+    "higher for longer": -0.75, "no rate cut": -0.75, "yields surge": -0.70,
+    "dxy surges": -0.70, "dollar strengthens": -0.60,
     # Price Collapse & Capitulation (-0.5 to -0.8)
     "crash": -0.85, "crashes": -0.85, "plunge": -0.75, "plunges": -0.75,
     "dump": -0.7, "dumps": -0.7, "drop": -0.5, "drops": -0.5,
@@ -126,9 +137,12 @@ CRITICAL_MARKET_MOVER_PHRASES = [
     "etf approved", "etf approval", "etf rejected", "sec approved", "sec approves", "sec rejects",
     "spot etf", "sec lawsuit", "sec charges", "criminal charges", "indictment", "indicted",
     "subpoena", "ban", "banned", "crackdown", "sanction", "sanctions", "sanctioned",
-    # Tier-1 Macroeconomic Central Bank Events
+    # Tier-1 Macroeconomic Central Bank & Inflation/Jobs Events
     "rate cut", "rate hike", "fed cut", "fed hike", "interest rate cut", "interest rate hike",
-    "fomc", "cpi inflation spike", "cpi inflation drops",
+    "fed rate decision", "interest rate decision", "federal reserve", "jerome powell", "powell",
+    "fomc", "fomc minutes", "fomc meeting", "nfp", "nonfarm payroll", "non-farm payroll",
+    "jobs report", "unemployment rate", "cpi", "consumer price index", "cpi inflation spike",
+    "cpi inflation drops", "pce", "ppi", "treasury yield",
     # Severe Protocol Exploits & Exchange Insolvency
     "hack", "hacked", "exploit", "exploited", "stolen", "drained", "drain",
     "insolvent", "insolvency", "bankruptcy", "bankrupt", "chapter 11",
@@ -162,13 +176,16 @@ class NewsSentimentAgent:
         "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
         "CoinTelegraph": "https://cointelegraph.com/rss",
         "Decrypt": "https://decrypt.co/feed",
-        "Google News Crypto": "https://news.google.com/rss/search?q=crypto+OR+bitcoin+when:24h&hl=en-US&gl=US&ceid=US:en"
+        "Google News Crypto": "https://news.google.com/rss/search?q=crypto+OR+bitcoin+when:24h&hl=en-US&gl=US&ceid=US:en",
+        "Macro & Fed (CPI/NFP/FOMC)": "https://news.google.com/rss/search?q=(CPI+OR+NFP+OR+FOMC+OR+%22Fed+rate%22+OR+%22Federal+Reserve%22+OR+%22nonfarm+payrolls%22+OR+PCE+OR+Powell)+when:24h&hl=en-US&gl=US&ceid=US:en",
+        "Crypto & Gold Macro Catalysts": "https://news.google.com/rss/search?q=(bitcoin+OR+crypto+OR+gold)+(CPI+OR+FOMC+OR+NFP+OR+%22rate+cut%22+OR+%22rate+hike%22+OR+ETF)+when:24h&hl=en-US&gl=US&ceid=US:en"
     }
 
     FEAR_GREED_API = "https://api.alternative.me/fng/?limit=1"
 
     def __init__(self, timeout: int = 8):
         self.timeout = timeout
+        self._feed_retry_at = {}
         os.makedirs(STATE_DIR, exist_ok=True)
         self.posted_news_cache: Set[str] = self._load_posted_news_cache()
         self.cached_report: Optional[MarketSentimentReport] = self._load_cached_report()
@@ -238,7 +255,9 @@ class NewsSentimentAgent:
             return {"value": 50, "classification": "Neutral"}
 
     def fetch_rss_feed(self, source_name: str, url: str) -> List[Dict[str, str]]:
-        """Fetch and parse an RSS feed with fail-safe error handling."""
+        """Delay a rate-limited source without blocking other feeds."""
+        if self._feed_retry_at.get(url, 0) > time.time():
+            return []
         articles = []
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
@@ -269,6 +288,13 @@ class NewsSentimentAgent:
                             "summary": clean_desc[:250] if clean_desc else title
                         })
         except Exception as e:
+            if getattr(e, "code", None) == 429:
+                retry = (getattr(e, "headers", None) or {}).get("Retry-After", "")
+                try:
+                    delay = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+                except (AttributeError, ValueError, TypeError, OverflowError):
+                    delay = 900
+                self._feed_retry_at[url] = time.time() + max(60, delay)
             logger.warning(f"NewsSentimentAgent: Failed to fetch feed '{source_name}': {e}")
         return articles
 
@@ -347,10 +373,15 @@ class NewsSentimentAgent:
         else:
             sentiment_label = "NEUTRAL"
 
+        def mentions(phrase):
+            if phrase.isalpha():
+                return phrase in clean_words
+            return re.search(r"\b" + re.escape(phrase) + r"\b", combined_text) is not None
+
         # 3. Catalyst Classification
-        if any(w in combined_text for w in ["sec", "cftc", "lawsuit", "subpoena", "court", "ruling", "regulation", "bill", "ban"]):
+        if any(mentions(w) for w in ["sec", "cftc", "lawsuit", "subpoena", "court", "ruling", "regulation", "bill", "ban", "banned", "bans"]):
             catalyst_cat = "REGULATORY"
-        elif any(w in combined_text for w in ["fed", "powell", "inflation", "rate cut", "interest rate", "cpi", "macro", "treasury"]):
+        elif any(mentions(w) for w in ["fed", "powell", "fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "inflation", "rate cut", "rate hike", "interest rate", "rate decision", "jobs report", "unemployment", "macro", "treasury", "yield"]):
             catalyst_cat = "MACRO_FED"
         elif any(w in combined_text for w in ["hack", "exploit", "stolen", "drain", "insolvent", "fraud", "bankruptcy", "scam"]):
             catalyst_cat = "SECURITY_EXPLOIT"
@@ -362,7 +393,15 @@ class NewsSentimentAgent:
             catalyst_cat = "GENERAL_CRYPTO"
 
         # 4. Market Impact Rating
-        if catalyst_cat in ("SECURITY_EXPLOIT", "REGULATORY", "MACRO_FED") and abs(normalized_score) >= 0.40:
+        is_tier1_macro = catalyst_cat == "MACRO_FED" and any(
+            mentions(m) for m in ["fomc", "nfp", "nonfarm", "non-farm", "cpi", "pce", "ppi", "fed rate", "rate cut", "rate hike", "rate decision", "interest rate", "powell", "jobs report"]
+        )
+        is_upcoming_macro = is_tier1_macro and any(
+            u in combined_text for u in ["tomorrow", "today", "ahead of", "await", "upcoming", "will decide", "preview", "expected", "this week", "braces for", "watch", "focus", "countdown", "before"]
+        )
+        if is_tier1_macro or is_upcoming_macro:
+            impact = "HIGH"
+        elif catalyst_cat in ("SECURITY_EXPLOIT", "REGULATORY", "MACRO_FED") and abs(normalized_score) >= 0.40:
             impact = "HIGH"
         elif "etf" in combined_text or abs(normalized_score) >= 0.60:
             impact = "HIGH"
@@ -371,15 +410,17 @@ class NewsSentimentAgent:
         else:
             impact = "LOW"
 
-        # 5. Critical Market-Mover Determination (Strictly for Telegram Alerts)
+        # 5. Critical Market-Mover Determination (Alerts BEFORE & DURING big macro/crypto moves)
         is_noise = any(np in combined_text for np in CLICKBAIT_NOISE_PHRASES)
         is_critical = False
         if not is_noise and impact == "HIGH":
-            has_phrase = any(cp in combined_text for cp in CRITICAL_MARKET_MOVER_PHRASES)
+            has_phrase = any(mentions(cp) for cp in CRITICAL_MARKET_MOVER_PHRASES)
             has_etf_catalyst = "etf" in combined_text and any(w in combined_text for w in ["approv", "reject", "inflow", "filing"])
             has_security_breach = any(w in combined_text for w in ["hack", "exploit", "stolen", "drained", "insolvent", "bankruptcy"])
 
-            if (has_phrase or has_etf_catalyst or has_security_breach) and abs(normalized_score) >= 0.40:
+            if is_upcoming_macro or (is_tier1_macro and (abs(normalized_score) >= 0.20 or has_phrase)):
+                is_critical = True
+            elif (has_phrase or has_etf_catalyst or has_security_breach) and abs(normalized_score) >= 0.40:
                 is_critical = True
             elif catalyst_cat in ("SECURITY_EXPLOIT", "REGULATORY", "MACRO_FED") and abs(normalized_score) >= 0.65:
                 is_critical = True
@@ -545,6 +586,7 @@ class NewsSentimentAgent:
 
         target_report = report if report is not None else (self.cached_report or self.generate_sentiment_report())
         alerts_sent = 0
+        attempted = 0
 
         # Strictly notify ONLY for genuine tier-1 critical market movers
         eligible_critical_news = [
@@ -560,40 +602,68 @@ class NewsSentimentAgent:
             if art.id in self.posted_news_cache:
                 continue
 
-            if alerts_sent >= max_alerts_per_cycle:
+            # Bound the work even if every API request times out. Failed articles
+            # stay eligible on the next scan, provided they are still relevant.
+            if attempted >= max_alerts_per_cycle:
                 break
+            attempted += 1
 
-            # Format the Telegram Critical Market-Mover Card
-            sentiment_emoji = "🟢 BULLISH" if "BULLISH" in art.sentiment_label else ("🔴 BEARISH" if "BEARISH" in art.sentiment_label else "⚪ NEUTRAL")
-            impact_badge = "🚨 CRITICAL MARKET-MOVER"
+            # Format the Telegram Critical Market-Mover / Upcoming Macro Alert Card
+            import html as _html
+            from datetime import timezone, timedelta
+            ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d %b · %I:%M %p IST")
+            combined_low = f"{art.title} {art.summary}".lower()
+            if "fomc minutes" in combined_low:
+                ist_window = "11:30 PM – 12:30 AM IST (FOMC Minutes)"
+            elif any(k in combined_low for k in ["fomc", "fed rate", "rate cut", "rate hike", "rate decision", "interest rate", "powell"]):
+                ist_window = "11:30 PM – 01:00 AM IST (Fed / FOMC & Powell)"
+            elif any(k in combined_low for k in ["nfp", "nonfarm", "non-farm", "jobs report", "unemployment"]):
+                ist_window = "06:00 PM – 07:30 PM IST (US NFP / Jobs Release)"
+            elif any(k in combined_low for k in ["cpi", "ppi", "pce", "inflation"]):
+                ist_window = "06:00 PM – 07:30 PM IST (US Inflation Release)"
+            else:
+                ist_window = f"Immediate – Next 2h (Alerted {ist_now})"
+
+            sentiment_emoji = "🟢 BULLISH" if "BULLISH" in art.sentiment_label else ("🔴 BEARISH" if "BEARISH" in art.sentiment_label else "⚪ HIGH-VOLATILITY WATCH")
+            is_pre_event = art.catalyst_category == "MACRO_FED" and abs(art.sentiment_score) < 0.20
+            header_title = "⏰ <b>[UPCOMING MACRO EVENT ALERT — BEFORE PRICE MOVE]</b>" if is_pre_event else "🚨 <b>[CRITICAL MARKET-MOVING CRYPTO ALERT]</b>"
+            impact_badge = "⚡ HIGH-IMPACT MACRO CATALYST" if is_pre_event else "🚨 CRITICAL MARKET-MOVER"
             assets_str = ", ".join(f"#{a}" for a in art.affected_assets)
+            safe_title = _html.escape(art.title)
+            safe_summary = _html.escape(art.summary)
+            safe_source = _html.escape(art.source)
+            safe_link = _html.escape(art.link, quote=True) if art.link else ""
 
             msg = (
-                f"🚨 <b>[CRITICAL MARKET-MOVING CRYPTO ALERT]</b>\n"
+                f"{header_title}\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"⭐ <b>EVENT SEVERITY:</b> <b><u>{impact_badge}</u></b>\n"
-                f"🏷️ <b>CATALYST:</b> <code>{art.catalyst_category}</code> · <b>Source:</b> <i>{art.source}</i>\n"
+                f"🏷️ <b>CATALYST:</b> <code>{art.catalyst_category}</code> · <b>Source:</b> <i>{safe_source}</i>\n"
+                f"🕒 <b>Volatility Window (IST):</b> <code>{ist_window}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📌 <b>Headline:</b> <b>{art.title}</b>\n"
+                f"📌 <b>Headline:</b> <b>{safe_title}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Sentiment Polarity:</b> <b>{sentiment_emoji} ({art.sentiment_score:+.2f})</b>\n"
                 f"🎯 <b>Affected Assets:</b> <code>{assets_str}</code>\n"
-                f"📝 <b>Synopsis:</b> <i>{art.summary}</i>\n"
+                f"📝 <b>Synopsis:</b> <i>{safe_summary}</i>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"🤖 <b>AGENT POSTURE IMPACT:</b>\n"
                 f"• <b>Risk Multiplier:</b> <code>{target_report.leverage_risk_multiplier:.2f}x</code>\n"
-                f"• <b>Guidance:</b> <i>{target_report.trading_posture_recommendation.split(':')[0]}</i>\n"
-                f"• <b>Fear &amp; Greed:</b> <code>{target_report.fear_greed_index}/100 ({target_report.fear_greed_classification})</code>\n"
+                f"• <b>Guidance:</b> <i>{_html.escape(target_report.trading_posture_recommendation.split(':')[0])}</i>\n"
+                f"• <b>Fear &amp; Greed:</b> <code>{target_report.fear_greed_index}/100 ({_html.escape(target_report.fear_greed_classification)})</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"🔗 <a href=\"{art.link}\">Read Full Article Source</a>"
+                f"🔗 <a href=\"{safe_link}\">Read Full Article Source</a>"
             )
 
             try:
-                success = notifier.send_message(msg)
+                if hasattr(notifier, "broadcast_message"):
+                    success = notifier.broadcast_message(msg, parse_mode="HTML", topic="news") > 0
+                else:
+                    success = notifier.send_message(msg)
                 if success:
                     self.posted_news_cache.add(art.id)
                     alerts_sent += 1
-                    logger.info(f"NewsSentimentAgent: Dispatched breaking news alert to Telegram: '{art.title[:50]}'")
+                    logger.info(f"NewsSentimentAgent: Broadcasted macro/breaking news alert to Admin & Subscribers: '{art.title[:50]}'")
             except Exception as e:
                 logger.error(f"NewsSentimentAgent: Failed to dispatch Telegram news alert: {e}")
 

@@ -12,11 +12,12 @@ high-conviction trade setups using deterministic Smart Money Concepts (SMC):
 - Asymmetric Risk-to-Reward (Net R:R >= 2.2:1) & Technical Invalidation Stop Loss.
 """
 
-from email import encoders
 import json
+import os
 from typing import Dict, Any, List, Optional, Tuple
 import time
 import math
+from src.config import system_config
 import logging
 
 from multiagent_team.adaptive_learning import AdaptiveLearningEngine
@@ -336,6 +337,22 @@ def analyze_1h_market_context(
 # STRATEGY AGENT CORE IMPLEMENTATION
 # =============================================================================
 
+def confirmed_sweep(liquidity, side):
+    expected = "BULLISH_SSL_SWEEP" if side == "buy" else "BEARISH_BSL_SWEEP"
+    return liquidity.get("sweep_type") == expected and bool(
+        liquidity.get("mss_confirmed") or
+        (liquidity.get("liquidity_structure") == "SWEEP_WICK_REJECTION" and liquidity.get("volume_confirmed"))
+    )
+
+
+def reversal_trap(side, op, high, low, close):
+    span = max(high - low, 1e-6)
+    upper, lower = high - max(op, close), min(op, close) - low
+    if side == "buy":
+        return (upper / span >= 0.4 and upper >= 1.8 * lower) or (op - close) / span >= 0.55
+    return (lower / span >= 0.4 and lower >= 1.8 * upper) or (close - op) / span >= 0.55
+
+
 class StrategyAgent:
     """
     Agent 4: Strategy Agent (Alpha Generator).
@@ -347,9 +364,10 @@ class StrategyAgent:
         self,
         target_rr_ratio: float = 2.0,
         max_allowed_spread_pct: float = 0.15,
-        adaptive_learner: Optional[AdaptiveLearningEngine] = None
+        adaptive_learner: Optional[AdaptiveLearningEngine] = None, *, demo_costs: bool = False
     ):
-        self.target_rr_ratio = target_rr_ratio
+        self.demo_costs = demo_costs
+        self.target_rr_ratio = max(target_rr_ratio, 2.0 if demo_costs else system_config.min_reward_to_risk)
         self.max_allowed_spread_pct = max_allowed_spread_pct
         self.adaptive_learner = adaptive_learner or AdaptiveLearningEngine()
         self.last_rejections: Dict[str, Dict[str, Any]] = {}
@@ -374,7 +392,9 @@ class StrategyAgent:
         self,
         analysis: Dict[str, Any],
         candles_5m: Optional[Dict[str, Any]] = None,
-        candles_1m: Optional[Dict[str, Any]] = None
+        candles_1m: Optional[Dict[str, Any]] = None,
+        forced_side: Optional[str] = None,
+        skip_sweep_reversal: bool = False
     ) -> Optional[Dict[str, Any]]:
         """
         Evaluate a single symbol analysis and generate a trade proposal ONLY if high-probability edge exists.
@@ -390,6 +410,10 @@ class StrategyAgent:
         hp_setup = analysis.get("high_probability_setup") or {}
         has_hp = bool(hp_setup.get("qualified"))
 
+        if analysis.get("quote_valid") is False:
+            issue = analysis.get("quote_issue", "unavailable")
+            self._record_rejection(symbol, f"Exchange quote rejected ({issue})", "QUOTE_VETO")
+            return None
         current_price = float(analysis.get("current_price") or hp_setup.get("entry_price") or 0.0)
         spread_pct = float(analysis.get("spread_pct") or 0.0)
 
@@ -404,7 +428,7 @@ class StrategyAgent:
 
         # Hard Veto B: Excessive bid-ask spread / illiquid book
         max_spread = cfg["max_spread_pct"]
-        if spread_pct > max_spread:
+        if not math.isfinite(spread_pct) or not 0 <= spread_pct <= min(max_spread, self.max_allowed_spread_pct):
             reason = f"Spread {spread_pct}% exceeds asset maximum allowed {max_spread}%"
             self._record_rejection(symbol, reason, "SPREAD_VETO", {"spread_pct": spread_pct, "max_spread": max_spread})
             return None
@@ -450,14 +474,8 @@ class StrategyAgent:
         liq_ctx = analysis.get("liquidity") or {}
         liq_15m_ctx = macro_15m.get("liquidity") or {}
         hp_strat_upper = str(hp_setup.get("strategy") or hp_setup.get("strategy_name") or "").upper()
-        ssl_sweep_mss = (
-            (liq_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and liq_ctx.get("mss_confirmed"))
-            or (liq_15m_ctx.get("sweep_type") == "BULLISH_SSL_SWEEP" and liq_15m_ctx.get("mss_confirmed"))
-        )
-        bsl_sweep_mss = (
-            (liq_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and liq_ctx.get("mss_confirmed"))
-            or (liq_15m_ctx.get("sweep_type") == "BEARISH_BSL_SWEEP" and liq_15m_ctx.get("mss_confirmed"))
-        )
+        ssl_sweep_mss = any(confirmed_sweep(ctx, "buy") for ctx in (liq_ctx, liq_15m_ctx))
+        bsl_sweep_mss = any(confirmed_sweep(ctx, "sell") for ctx in (liq_ctx, liq_15m_ctx))
 
         v_15m = [float(x) for x in candles_15m.get("v", [])]
         # Fast Sure-Shot Counter-Trend Reversal Detector (strong displacement + volume surge + structural/OB/MACD flip)
@@ -483,7 +501,16 @@ class StrategyAgent:
                 fast_bear_rev = True
 
         is_fast_reversal = False
-        side = hp_setup.get("side")
+        side = forced_side or hp_setup.get("side")
+        if (forced_side and hp_setup.get("side") and hp_setup.get("side") != forced_side) or skip_sweep_reversal:
+            has_hp = False
+            hp_setup = {}
+        if skip_sweep_reversal:
+            ssl_sweep_mss = False
+            bsl_sweep_mss = False
+            fast_bull_rev = False
+            fast_bear_rev = False
+            hp_strat_upper = ""
         if not side:
             if ssl_sweep_mss:
                 side = "buy"
@@ -594,24 +621,39 @@ class StrategyAgent:
                 return None
         if is_reversal_trade:
             # Reversal Trap Verification: ensure the sweep reversal itself is NOT a fake bounce/drop trap
-            sweep_extreme = float(liq_ctx.get("sweep_wick_extreme") or liq_15m_ctx.get("sweep_wick_extreme") or 0.0)
+            expected_sweep = "BULLISH_SSL_SWEEP" if side == "buy" else "BEARISH_BSL_SWEEP"
+            sweep_extreme = 0.0
+            if liq_15m_ctx.get("sweep_type") == expected_sweep and liq_15m_ctx.get("sweep_wick_extreme"):
+                sweep_extreme = float(liq_15m_ctx.get("sweep_wick_extreme") or 0.0)
+            elif liq_ctx.get("sweep_type") == expected_sweep and liq_ctx.get("sweep_wick_extreme"):
+                sweep_extreme = float(liq_ctx.get("sweep_wick_extreme") or 0.0)
             if sweep_extreme > 0:
                 if (side == "buy" and current_price < sweep_extreme) or (side == "sell" and current_price > sweep_extreme):
                     reason = f"Reversal Trap detected on {symbol}: price (${current_price:.2f}) violated sweep extreme (${sweep_extreme:.2f})."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
+                    if forced_side is None and ((side == "buy" and (h1_dir == "BEARISH" or "BEARISH" in macro_4h_reg)) or (side == "sell" and (h1_dir == "BULLISH" or "BULLISH" in macro_4h_reg))):
+                        return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side=("sell" if side == "buy" else "buy"))
                     return None
             if len(c_15m) >= 2:
                 _h15, _l15, _o15, _c15 = h_15m[-1], l_15m[-1], o_15m[-1], c_15m[-1]
-                _rng15 = max(_h15 - _l15, 1e-6)
-                _uw15 = _h15 - max(_o15, _c15)
-                _lw15 = min(_o15, _c15) - _l15
-                if side == "buy" and ((_uw15 / _rng15 >= 0.40 and _uw15 >= 1.8 * _lw15) or (_c15 < _o15 and (_o15 - _c15) / _rng15 >= 0.55)):
+                trapped = reversal_trap(side, _o15, _h15, _l15, _c15)
+                if side == "buy" and trapped:
                     reason = f"Reversal Trap detected on {symbol}: BUY reversal rejected by upper wick or strong bearish 15m close."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
+                    if forced_side is None:
+                        if h1_dir == "BEARISH" or "BEARISH" in macro_4h_reg:
+                            return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side="sell", skip_sweep_reversal=True)
+                        elif h1_dir == "BULLISH" or "BULLISH" in macro_4h_reg:
+                            return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side="buy", skip_sweep_reversal=True)
                     return None
-                if side == "sell" and ((_lw15 / _rng15 >= 0.40 and _lw15 >= 1.8 * _uw15) or (_c15 > _o15 and (_c15 - _o15) / _rng15 >= 0.55)):
+                if side == "sell" and trapped:
                     reason = f"Reversal Trap detected on {symbol}: SELL reversal absorbed by lower wick or strong bullish 15m close."
                     self._record_rejection(symbol, reason, "REVERSAL_TRAP_VETO")
+                    if forced_side is None:
+                        if h1_dir == "BULLISH" or "BULLISH" in macro_4h_reg:
+                            return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side="buy", skip_sweep_reversal=True)
+                        elif h1_dir == "BEARISH" or "BEARISH" in macro_4h_reg:
+                            return self.evaluate_setup(analysis, candles_5m=candles_5m, candles_1m=candles_1m, forced_side="sell", skip_sweep_reversal=True)
                     return None
             logger.info(f"StrategyAgent: Allowing {symbol} {side.upper()} Liquidity Sweep Reversal against prior trend.")
 
@@ -631,6 +673,13 @@ class StrategyAgent:
                 # Calibrate execution entry to current_price for instant actionable fill
                 entry = current_price
 
+        if analysis.get("quote_valid"):
+            executable = float(analysis["ask_price" if side == "buy" else "bid_price"])
+            if abs(executable - entry) * 100 > entry * system_config.max_price_drift_pct:
+                self._record_rejection(symbol, "Quote moved beyond entry tolerance", "ENTRY_DRIFT_VETO")
+                return None
+            entry = executable
+
         # Determine Technical Invalidation Stop Loss
         sl = float(hp_setup.get("stop_loss_price") or 0.0)
         tp = float(hp_setup.get("take_profit_price") or 0.0)
@@ -644,18 +693,22 @@ class StrategyAgent:
         if sl <= 0 or sl == entry:
             if side == "buy":
                 if active_ob_pre and active_ob_pre.get("type") == "BULLISH_OB" and float(active_ob_pre.get("low", 0)) < entry:
-                    sl = float(active_ob_pre["low"]) - (0.08 * atr_15m)
+                    sl = float(active_ob_pre["low"]) - (0.15 * atr_15m)
                 else:
                     raw_support = smc_15m["recent_swing_low"] if smc_15m["recent_swing_low"] > 0 else (entry - 0.70 * atr_15m)
-                    sl = max(raw_support - (0.08 * atr_15m), entry - (0.95 * atr_15m))
-                    sl = min(sl, entry - (0.35 * atr_15m))
+                    sl = max(raw_support - (0.15 * atr_15m), entry - (0.95 * atr_15m))
+                    sl = min(sl, entry - min(max(0.55 * atr_15m, entry * 0.0065), 1.50 * atr_15m))
+                if is_reversal_trade and sweep_extreme > 0 and (entry - sweep_extreme) <= (1.60 * atr_15m):
+                    sl = min(sl, sweep_extreme - (0.15 * atr_15m))
             else:
                 if active_ob_pre and active_ob_pre.get("type") == "BEARISH_OB" and float(active_ob_pre.get("high", 0)) > entry:
-                    sl = float(active_ob_pre["high"]) + (0.08 * atr_15m)
+                    sl = float(active_ob_pre["high"]) + (0.15 * atr_15m)
                 else:
                     raw_resistance = smc_15m["recent_swing_high"] if smc_15m["recent_swing_high"] > 0 else (entry + 0.70 * atr_15m)
-                    sl = min(raw_resistance + (0.08 * atr_15m), entry + (0.95 * atr_15m))
-                    sl = max(sl, entry + (0.35 * atr_15m))
+                    sl = min(raw_resistance + (0.15 * atr_15m), entry + (0.95 * atr_15m))
+                    sl = max(sl, entry + min(max(0.55 * atr_15m, entry * 0.0065), 1.50 * atr_15m))
+                if is_reversal_trade and sweep_extreme > 0 and (sweep_extreme - entry) <= (1.60 * atr_15m):
+                    sl = max(sl, sweep_extreme + (0.15 * atr_15m))
 
         # Hard Veto E: Stop Loss Orientation (must run before Tight SL Cap so inverted SLs are never silently flipped)
         if side == "buy" and sl >= entry:
@@ -667,8 +720,8 @@ class StrategyAgent:
             self._record_rejection(symbol, reason, "INVALID_SL_VETO")
             return None
 
-        # Tight SL Cap: keep SL low (<= min(1.30 * ATR, 0.90% of entry)) for maximum risk efficiency
-        max_sl_dist = min(1.30 * atr_15m, entry * 0.0090) if (atr_15m > 0 and entry > 0) else (entry * 0.0090)
+        # Tight SL Cap: keep SL low (<= min(1.30 * ATR, 0.95% of entry)) for maximum risk efficiency
+        max_sl_dist = min(1.30 * atr_15m, entry * 0.0095) if (atr_15m > 0 and entry > 0) else (entry * 0.0095)
         if entry > 0 and max_sl_dist > 0 and abs(entry - sl) > max_sl_dist:
             sl = round(entry - max_sl_dist, 4) if side == "buy" else round(entry + max_sl_dist, 4)
 
@@ -693,25 +746,16 @@ class StrategyAgent:
         # Take Profit and Achievable R:R Calibration (Strict minimum 1:2 R:R)
         atr_pct_15m = (atr_15m / entry) if entry > 0 else 0.005
         is_slow_grind = atr_pct_15m < 0.0045
-        base_target_rr = 2.0
-        target_rr = max(base_target_rr, min(cfg["target_rr_ratio"], 2.0))
-        planned_rr = abs(tp - entry) / stop_distance if stop_distance > 0 else 0.0
-
-        if planned_rr < target_rr or tp <= 0:
-            tp = round(entry + (target_rr * stop_distance), 4) if side == "buy" else round(entry - (target_rr * stop_distance), 4)
-            planned_rr = abs(tp - entry) / stop_distance
-
-        # Cap overly distant TPs while strictly preserving >= 2.0:1 R:R
-        max_tp_dist = max(2.00 * stop_distance, min(2.40 * atr_15m, entry * 0.0150) if (atr_15m > 0 and entry > 0) else (entry * 0.0150))
-        if entry > 0 and max_tp_dist > 0 and abs(tp - entry) > max_tp_dist:
-            tp = round(entry + max_tp_dist, 4) if side == "buy" else round(entry - max_tp_dist, 4)
-            planned_rr = abs(tp - entry) / stop_distance
-
-        # Hard Veto G: Minimum R:R ratio (1.95:1 floor for 1:2 target trades)
-        if planned_rr < 1.95:
-            reason = f"Planned R:R ({planned_rr:.2f}:1) is below 2.0:1 minimum threshold."
-            self._record_rejection(symbol, reason, "INSUFFICIENT_RR_VETO", {"planned_rr": planned_rr})
+        target_rr = max(self.target_rr_ratio, cfg["target_rr_ratio"])
+        sign = 1 if side == "buy" else -1
+        min_tp_dist = target_rr * stop_distance
+        max_tp_dist = max(min_tp_dist, min(2.40 * atr_15m, entry * 0.015))
+        if tp > 0 and sign * (tp - entry) <= 0:
+            self._record_rejection(symbol, f"Target outside viable range for {target_rr:g}R", "INSUFFICIENT_RR_VETO")
             return None
+        distance = min(max_tp_dist, max(min_tp_dist, sign * (tp - entry) if tp > 0 else 0))
+        tp = entry + sign * distance
+        planned_rr = distance / stop_distance
 
         # Hard Veto G2: Fee-Clearing Minimum Target Move (>= 0.45% so small slow-grind scalps clear round-trip fees)
         tp_move_pct = abs(tp - entry) / entry if entry > 0 else 0.0
@@ -919,6 +963,86 @@ class StrategyAgent:
             if dem_aoi_dist is not None and dem_aoi_dist <= 0.25:
                 aoi_boost -= 5
 
+        # Category D4: Consolidation Box Theory Breakout / Bounce / Rejection Confluence
+        box_1h = analysis.get("box_theory") or {}
+        box_15m = (macro_15m.get("box_theory") if macro_15m else {}) or {}
+        box_data = box_15m if (box_15m and box_15m.get("box_detected")) else box_1h
+        box_state = box_data.get("box_state", "NONE")
+        box_boost = 0
+        if box_data.get("box_detected"):
+            if side == "buy":
+                if box_state == "BULLISH_BOX_BREAKOUT":
+                    box_boost += 9
+                    if "BOX BREAKOUT" not in thesis:
+                        thesis = f"📦 [BULLISH BOX BREAKOUT] {thesis}"
+                elif box_state == "BOX_BOTTOM_BOUNCE":
+                    box_boost += 6
+                    if "BOX BOUNCE" not in thesis:
+                        thesis = f"📦 [BOX BOTTOM BOUNCE] {thesis}"
+                elif box_state == "BOX_TOP_REJECTION":
+                    box_boost -= 5
+            else:
+                if box_state == "BEARISH_BOX_BREAKDOWN":
+                    box_boost += 9
+                    if "BOX BREAKDOWN" not in thesis:
+                        thesis = f"📦 [BEARISH BOX BREAKDOWN] {thesis}"
+                elif box_state == "BOX_TOP_REJECTION":
+                    box_boost += 6
+                    if "BOX REJECTION" not in thesis:
+                        thesis = f"📦 [BOX TOP REJECTION] {thesis}"
+                elif box_state == "BOX_BOTTOM_BOUNCE":
+                    box_boost -= 5
+
+        # Category D5: Candlestick Footprint & Order-Flow Anatomy Confluence
+        fp_1h = analysis.get("candlestick_footprints") or {}
+        fp_15m = (macro_15m.get("candlestick_footprints") if macro_15m else {}) or {}
+        fp_data = fp_15m if (fp_15m and fp_15m.get("signal", "NEUTRAL") != "NEUTRAL") else (fp_15m or fp_1h)
+        fp_signal = fp_data.get("signal", "NEUTRAL")
+        fp_bias = fp_data.get("bias", "NEUTRAL")
+        fp_delta = float(fp_data.get("delta_pct") or 0.0)
+        fp_delta_3b = float(fp_data.get("delta_3bar_pct") or 0.0)
+        fp_vol_ratio = float(fp_data.get("vol_ratio") or 1.0)
+        fp_boost = 0
+        if side == "buy":
+            if fp_signal in ("BULLISH_ABSORPTION", "BULLISH_TRAPPED_SELLERS"):
+                fp_boost += 10
+                if "FOOTPRINT" not in thesis:
+                    thesis = f"👣 [FOOTPRINT {fp_signal}] {thesis}"
+            elif fp_signal == "BULLISH_IMBALANCE" or (fp_bias == "BULLISH" and fp_delta_3b >= 15.0):
+                fp_boost += 6
+            elif fp_signal in ("BEARISH_ABSORPTION", "BEARISH_TRAPPED_BUYERS"):
+                fp_boost -= 8
+            elif fp_delta <= -25.0 and fp_delta_3b <= -15.0:
+                fp_boost -= 6
+        else:
+            if fp_signal in ("BEARISH_ABSORPTION", "BEARISH_TRAPPED_BUYERS"):
+                fp_boost += 10
+                if "FOOTPRINT" not in thesis:
+                    thesis = f"👣 [FOOTPRINT {fp_signal}] {thesis}"
+            elif fp_signal == "BEARISH_IMBALANCE" or (fp_bias == "BEARISH" and fp_delta_3b <= -15.0):
+                fp_boost += 6
+            elif fp_signal in ("BULLISH_ABSORPTION", "BULLISH_TRAPPED_SELLERS"):
+                fp_boost -= 8
+            elif fp_delta >= 25.0 and fp_delta_3b >= 15.0:
+                fp_boost -= 6
+        if not is_reversal_trade and fp_vol_ratio < 0.65:
+            fp_boost -= 5
+
+        # Category D6: Session Liquidity Killzone Score Boost (London / NY high-liquidity hours, non-blocking)
+        from datetime import datetime, timezone
+        utc_hour = datetime.now(timezone.utc).hour
+        if 7 <= utc_hour < 10:
+            session_name = "LONDON_KILLZONE"
+            session_boost = 4
+        elif 12 <= utc_hour < 16:
+            session_name = "NY_OVERLAP_KILLZONE"
+            session_boost = 4
+        else:
+            session_name = "OFF_PEAK_24_7"
+            session_boost = 0
+        if session_boost > 0 and "KILLZONE" not in thesis:
+            thesis = f"🕒 [{session_name}] {thesis}"
+
         # Category E: 5M Entry Trigger, ATR Stop & VWAP Momentum
         atr_boost = 0
         if 0.70 <= atr_multiple <= 1.50:
@@ -1081,16 +1205,15 @@ class StrategyAgent:
             total_normalized_score = (
                 base_score + (10 if is_primary else 0) +
                 atr_boost + vwap_boost + macd_boost +
-                liq_boost + fvg_boost + ob_boost + aoi_boost + order_flow_boost + pat_adj
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost + session_boost + order_flow_boost + pat_adj
             )
         else:
             total_normalized_score = (
                 score_1h + score_15m +
-                liq_boost + fvg_boost + ob_boost + aoi_boost +
+                liq_boost + fvg_boost + ob_boost + aoi_boost + box_boost + fp_boost + session_boost +
                 (atr_boost + vwap_boost + macd_boost) +
                 order_flow_boost + (10 if is_primary else 0) + pat_adj
             )
-
         raw_score = total_normalized_score
         total_normalized_score = confluence_score(raw_score)
 
@@ -1109,14 +1232,13 @@ class StrategyAgent:
             min_score = max(74 if is_primary else 78, min_score - 5)
         try:
             from multiagent_team.exposure_coach import POSTURE_STATE_FILE
-            # pyrefly: ignore[unknown-name]
             if os.path.exists(POSTURE_STATE_FILE):
                 with open(POSTURE_STATE_FILE, "r", encoding="utf-8") as pf:
                     pdata = json.load(pf)
                     if pdata.get("posture") == "RECOVERY_POSTURE":
                         min_score = max(min_score, 83)
         except Exception:
-            pass
+            logger.exception("Failed to load exposure coach posture state; proceeding with default min_score")
         if total_normalized_score < min_score:
             reason = f"Confluence score ({total_normalized_score}/100) below required {min_score}/100 floor for {priority_tag} asset."
             self._record_rejection(symbol, reason, "CONFLUENCE_SCORE_VETO", {"score": total_normalized_score, "min_required": min_score})
@@ -1151,6 +1273,10 @@ class StrategyAgent:
         return {
             "symbol": symbol,
             "strategy_name": f"{raw_strat}_{total_normalized_score}pts",
+            "strategy_id": raw_strat,
+            "pattern_key": pat_check.get("pattern_key"),
+            "regime": analysis.get("regime"),
+            "is_high_volatility": analysis.get("volatility_state") == "HIGH_VOLATILITY",
             "side": side,
             "direction": side,
             "setup_type": structure_type if structure_type != "NORMAL" else ("SWEEP_REVERSAL" if "SWEEP" in sweep_type else "TREND_PULLBACK"),
@@ -1178,8 +1304,8 @@ class StrategyAgent:
             },
             "structure_confirmation": structure_type,
             "invalidation_reason": f"15m close beyond technical level (${sl:,.2f})",
-            "signal_timestamp": now_ts,
-            "data_timestamp": now_ts,
+            "signal_timestamp": analysis.get("signal_timestamp", now_ts),
+            "data_timestamp": analysis.get("data_timestamp", now_ts),
             "signal_expiry": expires_at,
             "no_trade_reason": None,
             "is_primary": is_primary,
@@ -1243,10 +1369,15 @@ class StrategyAgent:
                 "fvg_detail": f"Retest: {retest_type} (CE: {'YES' if ce_tested else 'NO'} | Wick: {'YES' if wick_rejection else 'NO'})",
                 "order_block_detail": f"OB: {ob_retest_type} (Wick: {'YES' if ob_wick_rej else 'NO'} | BullOBs: {ob_data.get('active_bullish_count', 0)} | BearOBs: {ob_data.get('active_bearish_count', 0)})",
                 "area_of_interest_detail": aoi_data.get("narrative") or f"AOI: {aoi_retest_type}",
+                "box_theory_detail": box_data.get("narrative") or f"Box: {box_state}",
+                "footprint_detail": fp_data.get("narrative") or f"Footprint: {fp_signal} ({fp_bias})",
+                "session_detail": f"{session_name} (+{session_boost}pts)" if session_boost > 0 else session_name,
                 "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})"
             },
-            "order_block_profile": ob_data,
-            "area_of_interest_profile": aoi_data
+            "order_block_profile": dict(ob_data,timeframe="15m" if ob_data is ob_15m else "1h"),
+            "area_of_interest_profile": dict(aoi_data,timeframe="15m" if aoi_data is aoi_15m else "1h"),
+            "box_theory_profile": box_data,
+            "candlestick_footprints_profile": fp_data
         }
 
     def evaluate_demo_scalp(self, analysis, trade):

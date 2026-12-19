@@ -109,6 +109,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             "symbol": "PAXGUSD",
             "side": "buy",
             "entry_price": 3870.0,
+            "contract_value": 0.1,
             "stop_loss_price": 3840.0,
             "take_profit_price": 3950.0,
             "contracts": 1,
@@ -122,7 +123,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
         with patch.object(system_config, "default_symbols", ["BTCUSD", "ETHUSD", "XAUUSD", "SOLUSD"]):
             res = controller.validate_and_issue_token(
                 trade_setup=candidate,
-                account_equity=100.0,
+                account_equity=1000.0,
                 active_positions=[],
                 telegram_approval={"approved": True, "expired": False}
             )
@@ -279,11 +280,11 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             }
         }
         card_text = bot.format_trade_proposal_card(spec_4_samples)
-        self.assertIn("Empirical Backtest", card_text)
-        self.assertIn("75% Win Rate", card_text)
-        self.assertIn("3W / 1L across <b>4 matches</b>", card_text)
-        self.assertIn("Net EV: <b>+1.25R</b>", card_text)
-        self.assertIn("PF: <b>2.5x</b>", card_text)
+        self.assertIn("Time Machine · recent", card_text)
+        self.assertIn("75.0% wins", card_text)
+        self.assertIn("4 trades", card_text)
+        self.assertIn("EV +1.25R", card_text)
+        self.assertIn("PF 2.50", card_text)
         self.assertNotIn("Market Edge: Multi-Timeframe SMC Confluence Aligned", card_text)
 
         # Test case 2: top-level win_rate_pct without nested dict
@@ -301,8 +302,8 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             "strategy": "FVG_Sweep"
         }
         card_text_top = bot.format_trade_proposal_card(spec_top_level)
-        self.assertIn("Empirical Backtest", card_text_top)
-        self.assertIn("68% Win Rate", card_text_top)
+        self.assertIn("Time Machine · recent", card_text_top)
+        self.assertIn("68.0% wins", card_text_top)
 
     def test_time_machine_breakeven_friction_does_not_artificially_veto_high_win_rate_trades(self):
         from multiagent_team.time_machine_agent import TimeMachineAgent

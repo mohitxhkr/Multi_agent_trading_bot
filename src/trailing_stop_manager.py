@@ -10,7 +10,7 @@ import sys
 import json
 import time
 from src.trade_policy import next_target, reserved_cost, target_at_rr, trailing_levels
-from src.fill_reconciliation import reconcile_exit
+from src.fill_reconciliation import bracket_fill, reconcile_exit
 from src.position_snapshot import original_bracket, positive, position_leverage
 import logging
 
@@ -277,7 +277,8 @@ class TrailingStopManager:
                 if chat not in seen:
                     seen.add(chat)
                     try:
-                        self.telegram.send_message(text, chat_id=chat)
+                        if self.telegram.send_message(text, chat_id=chat) is False:
+                            logger.warning("Telegram declined a subscriber level update")
                     except Exception:
                         logger.warning("Subscriber stop update failed", exc_info=True)
         except Exception:
@@ -374,6 +375,22 @@ class TrailingStopManager:
                 logger.warning("Could not reconcile %s (%s)", sym, type(exc).__name__)
                 settled = None
             if not settled:
+                if pos_state.get("risk_source") and not pos_state.get("exit_alerted"):
+                    try:
+                        hit = bracket_fill(self.client, sym, pos_state)
+                    except Exception as exc:
+                        logger.warning("Exit evidence unavailable for %s (%s)", sym, type(exc).__name__)
+                        hit = None
+                    if hit:
+                        label, price = hit
+                        text = f"🏁 <b>{sym} · {label} filled</b>\nExit ${price:,.2f} · Read only"
+                        self.owner_alert(self.telegram.send_message, text + " · Net P&amp;L unavailable")
+                        self._send_levels(text)
+                        pos_state.update(exit_alerted=True, pending_exit=True)
+                        if not pos_state.get("entry_order_ids"):
+                            self.state.pop(sym, None)
+                        self._save_state()
+                        continue
                 if not pos_state.get("pending_exit"):
                     pos_state["pending_exit"] = True
                     if pos_state.get("fill_notified") or pos_state.get("entry_order_ids") or pos_state.get("sl_order_id") or pos_state.get("tp_order_id"):
@@ -486,7 +503,8 @@ class TrailingStopManager:
             else:
                 self.owner_alert(self.telegram.send_message, f"{sym} closed at {exit_price:.4f}. Net result ${pnl:+.2f}.")
 
-            self._send_levels(f"🏁 <b>{sym} · Closed</b>\n{exit_reason.replace('_', ' ')} · Exit ${exit_price:,.2f}\n<i>Read only</i>")
+            if not pos_state.get("exit_alerted"):
+                self._send_levels(f"🏁 <b>{sym} · Closed</b>\n{exit_reason.replace('_', ' ')} · Exit ${exit_price:,.2f}\n<i>Read only</i>")
             logger.info(f"Position closed for {sym}: {exit_reason} @ ${exit_price} (PnL: ${pnl:.2f})")
 
             # ---------------------------------------------------------
@@ -512,6 +530,8 @@ class TrailingStopManager:
                 logger.error(f"Error during adaptive learning reflection: {e}")
 
             # Only the known sibling bracket can belong to this closed trade.
+            if pos_state.get("risk_source"):
+                continue  # recovered references are evidence only, never cancel by inference
             for key in ("sl_order_id", "tp_order_id"):
                 order = str(pos_state.get(key))
                 if order.isdigit() and order != settled["exit_order_id"]:
@@ -636,6 +656,12 @@ class TrailingStopManager:
                     if not venue_tp or sign*(venue_tp-entry_price) <= 3*(sign*(entry_price-venue_stop)):
                         initial_sl_val = venue_stop
                         source = "exchange stop"
+                if not initial_sl_val and venue_stop and venue_tp:
+                    from src.position_snapshot import deployment_risk
+                    saved = deployment_risk(self.client, symbol, size, entry_price, venue_tp, venue_stop)
+                    if saved:
+                        initial_sl_val = entry_price-sign*saved
+                        source = "verified deployment snapshot"
                 risk = abs(entry_price-initial_sl_val) if initial_sl_val else None
                 current_sl_val = venue_stop or initial_sl_val or 0
                 initial_tp_val = initial_tp_val or venue_tp or 0
@@ -664,7 +690,7 @@ class TrailingStopManager:
                     pos_state["verified_regular_entry"] = oid
                 self.state[symbol] = pos_state
                 logger.info("Recovered %s trailing risk from %s: %s", symbol, source, risk)
-            elif (pos_state.get("risk_source") in ("unverified", "exchange stop")
+            elif (pos_state.get("risk_source") in ("unverified", "exchange stop", "verified deployment snapshot")
                   and time.time() >= pos_state.get("next_recovery", 0)):
                 pos_state["next_recovery"] = time.time()+60
                 original = original_bracket(self.client, pos, symbol)
@@ -678,6 +704,11 @@ class TrailingStopManager:
                         self.owner_alert(self.telegram.send_message,
                             f"🛡️ {symbol} original risk recovered from the entry bracket. Trailing resumed.")
 
+            verified = pos_state.get("verified_regular_entry")
+            if verified and not pos_state.get("entry_order_ids") and symbol in ("BTCUSD", "ETHUSD"):
+                from src.trade_policy import PRODUCTS
+                pos_state.update(entry_order_ids=[str(verified)], contract_value=PRODUCTS[symbol][0],
+                                 levels_sent_size=abs(size), trade_id=f"recovered_{symbol}_{verified}")
             if sl_order:
                 pos_state["sl_order_id"] = sl_order.get("id")
             elif size != 0:

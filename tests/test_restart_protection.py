@@ -178,3 +178,69 @@ def test_split_entry_recovers_on_late_read_without_loosening(market):
     m.check_and_update_trailing_stops()
     assert m.state[symbol]["risk_per_unit"]==pytest.approx(risk)
     m.client.edit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("child", [1, 2])
+@pytest.mark.parametrize("known", [True, False])
+def test_recovered_close_alert_once(market, child, known, monkeypatch):
+    symbol, entry, risk, snapshot = market
+    m, pos, children, _ = snapshot(1)
+    m._send_levels = Mock()
+    c = m.client
+    if not known:
+        c.get_order_history.return_value = {"success": False}
+    m.check_and_update_trailing_stops()
+    m._send_levels.assert_not_called()
+    c.get_positions.return_value = dict(success=True, result=[])
+    fill = c.get_fills.return_value["result"][0]
+    fill["commission"] = 0.1
+    exit_fill = dict(fill, id=2, side="sell", order_id=child, created_at=time.time(),
+                     price=children[child-1]["stop_price"], size=1)
+    c.get_fills.return_value["result"].append(exit_fill)
+    c.get_funding_cost.return_value = 0
+    m.learner = Mock()
+    monkeypatch.setattr("src.journal.record_trade_exit", Mock())
+    m.check_and_update_trailing_stops()
+    m._send_levels.assert_not_called()
+    exit_fill["size"] = 17
+    m.check_and_update_trailing_stops()
+    m.check_and_update_trailing_stops()
+    m._send_levels.assert_called_once()
+    text = m._send_levels.call_args.args[0].lower()
+    assert ("stop loss" if child == 1 else "take profit") in text
+    assert "p&amp;l" not in text
+    assert symbol not in m.state
+    c.cancel_order.assert_not_called()
+    if known:
+        (m.telegram.notify_stop_loss_hit if child == 1 else m.telegram.notify_take_profit_hit).assert_called_once()
+    else:
+        assert "filled" in m.telegram.send_message.call_args.args[0]
+        m.learner.reflect_and_learn.assert_not_called()
+
+
+@pytest.mark.parametrize("child", [1, 2])
+def test_scalp_recovered_without_learning_invented_context(market, child, monkeypatch):
+    symbol, entry, risk, snapshot = market
+    m, pos, children, _ = snapshot(-1, 1)
+    c = m.client
+    o = SimpleNamespace(client=c, trailing_stop_manager=m, adaptive_learner=Mock())
+    info = dict(cid="sc29"+symbol+"1234567890", qty=1, side="sell", sign=-1, price=entry,
+                initial_stop=entry+risk, stop=entry+risk, target=entry-2*risk, protected=True,
+                deadline=time.time()+200, sl_id=1, tp_id=2, entry_order_ids=["12"])
+    monkeypatch.setattr(demo, "owned_position", lambda *a: info)
+    monkeypatch.setattr(demo, "orders", lambda c: children)
+    monkeypatch.setattr(demo, "positions", lambda c: [pos])
+    demo.reconcile(o, symbol)
+    m._send_levels = Mock()
+    fill = c.get_fills.return_value["result"][0]
+    fill["commission"] = 0.01
+    c.get_fills.return_value["result"].append(dict(fill, id=2, side="buy", order_id=child,
+                                                 created_at=time.time(), price=children[child-1]["stop_price"]))
+    c.get_funding_cost.return_value = 0
+    demo.learn_closed_scalp(o, symbol)
+    demo.learn_closed_scalp(o, symbol)
+    m._send_levels.assert_called_once()
+    label = "Stop loss filled" if child == 1 else "Take profit filled"
+    assert label in m._send_levels.call_args.args[0]
+    assert label in m.telegram.send_message.call_args.args[0]
+    o.adaptive_learner.ingest_trade_record.assert_not_called()

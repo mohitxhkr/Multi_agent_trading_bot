@@ -521,6 +521,10 @@ def reconcile(o, only_symbol=None, *, on_unprotected=None):
             continue
         cid = info["cid"]
         intent = getattr(o, "_scalp_intents", {}).get(symbol)
+        if not intent and info.get("entry_order_ids"):
+            from src.trade_policy import PRODUCTS
+            intent = dict(cid=cid, recovered=True, contract_value=PRODUCTS[symbol][0])
+            vars(o).setdefault("_scalp_intents", {})[symbol] = intent
         if intent and intent["cid"] == cid and info.get("entry_order_ids"):
             intent.update(entry_order_ids=info["entry_order_ids"], opened_contracts=int(info["qty"]),
                           side=info["side"], last_seen=now, sl_id=info.get("sl_id"), tp_id=info.get("tp_id"))
@@ -577,6 +581,22 @@ def learn_closed_scalp(o, symbol):
                 manager.telegram.send_message,
                 f"⏳ <b>{symbol} SC29</b> closed on Delta demo. Waiting for verified fills/funding before reporting final net P&amp;L and learning."
             )
+        return
+    if intent.get("recovered"):
+        # No strategy/rank metadata survived. Never invent an outcome for learning.
+        manager = getattr(o, "trailing_stop_manager", None)
+        if manager:
+            label = "Closed"
+            if result["exit_order_id"] == str(intent.get("tp_id")):
+                label = "Take profit filled"
+            elif result["exit_order_id"] == str(intent.get("sl_id")):
+                label = "Stop loss filled"
+            text = f"🏁 <b>{symbol} SC29 · {label}</b>\nExit ${result['exit_price']:,.2f}"
+            manager.owner_alert(manager.telegram.send_message,
+                                text + f"\nNet P&amp;L ${result['net_pnl']:+.4f}")
+            manager._send_levels(text + "\n<i>Read only</i>")
+        if intents.get(symbol) is intent:
+            intents.pop(symbol, None)
         return
     # Entry and exit are actual fills, so do not deduct modeled slippage again.
     record = dict(result, trade_id=intent["cid"], symbol=symbol, side=intent["side"],

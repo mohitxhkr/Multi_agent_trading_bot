@@ -195,6 +195,12 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "status": scanner_status["status"],
                 "cycles_completed": scanner_status["cycle_count"],
                 "paper_scalp": _paper_health(),
+                "regular_trailing_age_s": {
+                    s: int(time.time()-p["last_trailing_check"]) if p.get("last_trailing_check") else None
+                    for s, p in (dict(_active_orchestrator.trailing_stop_manager.state).items()
+                                 if _active_orchestrator else ())
+                    if s in ("BTCUSD", "ETHUSD") and not p.get("pending_exit")
+                },
                 "history_ready": proposal_history_status(),
                 "revision": os.getenv("RENDER_GIT_COMMIT","")[:10],
                 "demo_leverage": DEMO_LEVERAGE if _active_orchestrator and india_demo(_active_orchestrator.client) else None,

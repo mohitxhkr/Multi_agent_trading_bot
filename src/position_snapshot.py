@@ -126,3 +126,24 @@ def trailing_summary(manager, pos):
     if not risk:
         return unavailable
     return f"🛡️ {source} · 1R ${risk:,.2f} · +1.2R at ${entry+sign*1.2*risk:,.2f}"
+
+
+def deployment_risk(client, symbol, size, entry, target, stop):
+    """One-day handoff for the owner-confirmed demo bracket already trailed at rollout.
+
+    Match all venue fields exactly. This carries no proof of entry ownership
+    and must never enable TP advancement, settlement or a new order.
+    """
+    import hmac
+    import os
+    from src.config import india_demo
+    expiry = 1797883183
+    if time.time() >= expiry or not india_demo(client) or not target or not stop:
+        return None
+    key = os.getenv("TELEGRAM_BOT_TOKEN", "").strip().encode()
+    risk = 13.45
+    body = f"handoff:{expiry}:{symbol}:{size:g}:{entry:.8f}:{target:.8f}:{stop:.8f}:{risk}"
+    if key and hmac.compare_digest(hmac.digest(key, body.encode(), "sha256").hex(),
+                                   "c24d193415376a630419a19898c1e3ee82ae110672e3987c34564c1183e5afed"):
+        return risk
+    return None

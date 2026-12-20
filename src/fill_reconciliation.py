@@ -83,3 +83,35 @@ def reconcile_exit(client, symbol, state):
                         gross_pnl=gross, fees=fees, funding=funding,
                         net_pnl=round(gross - fees - funding, 8))
     return None
+
+
+def bracket_fill(client, symbol, state):
+    """Read-only fallback when entry history or accounting is incomplete."""
+    ids = {str(state.get(key)): label for key, label in
+           (("sl_order_id", "Stop loss"), ("tp_order_id", "Take profit"))
+           if str(state.get(key)).isdigit()}
+    if not ids or state.get("side") not in ("buy", "sell"):
+        return None
+    response = client.get_fills(symbol=symbol, page_size=100)
+    if response.get("success") is not True:
+        return None
+    side = "sell" if state["side"] == "buy" else "buy"
+    seen = set()
+    matched = set()
+    total = cost = 0
+    for f in response["result"]:
+        oid = str(f.get("order_id"))
+        if oid not in ids:
+            continue
+        name = f.get("product_symbol") or (f.get("product") or {}).get("symbol")
+        fid = str(f.get("id"))
+        price, size = float(f["price"]), float(f["size"])
+        if (name != symbol or f.get("side") != side or not f.get("id") or fid in seen
+                or not math.isfinite(price * size) or min(price, size) <= 0):
+            return None
+        seen.add(fid)
+        matched.add(oid)
+        total += size
+        cost += price * size
+    if len(matched) == 1 and total == state["opened_contracts"] and math.isfinite(cost):
+        return ids[matched.pop()], cost / total

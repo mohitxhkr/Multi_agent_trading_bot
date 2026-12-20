@@ -16,6 +16,20 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         orch.system_monitor.record_trade_rejection = MagicMock()
         return orch
 
+    def test_gate_uses_original_points_with_compressed_display_score(self):
+        from multiagent_team.strategy_agent import confluence_score
+        orch = self._make_orch()
+        scan = {"symbols_data": {"BTCUSD": {"directional_bias": "BULLISH",
+                "macro_4h": {"regime": "MACRO_NEUTRAL"}, "macro_15m": {"macd": {"bias": "BULLISH"}}}}}
+        for name, minimum in [("Trend", 93), ("FVG", 95), ("Impulse_Scalp", 95)]:
+            for points in (minimum - 1, minimum):
+                c = dict(symbol="BTCUSD", side="buy", strategy_name=name,
+                         score=confluence_score(points), confluence_breakdown={"raw_score": points},
+                         candlestick_footprints_profile={"bias": "BULLISH", "vol_ratio": 1.5})
+                self.assertEqual(orch._apply_trend_orderflow_gate([c], scan), [c] if points == minimum else [])
+            c["confluence_breakdown"]["raw_score"] = 140
+            self.assertEqual(orch._apply_trend_orderflow_gate([c], scan), [])
+
     def test_ed_filter_rejects_missing_footprint_and_zero_vol_ratio_without_bypass(self):
         orch = self._make_orch()
         scan_results = {

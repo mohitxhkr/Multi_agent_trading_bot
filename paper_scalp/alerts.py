@@ -1,7 +1,6 @@
 """Bounded BTC/ETH demo proposals. Only the configured private Telegram owner can accept."""
 from datetime import datetime
 import logging
-import html
 import os
 import secrets
 import threading
@@ -62,39 +61,17 @@ class Gate:
     def request(self, trade, end):
         key = secrets.token_hex(12)
         expires = end+240
-        text = (f"🧪 <b>INDIA DEMO ONLY · {trade['symbol']} SHORT</b>\n"
-                f"{trade['strategy_name']} · {trade['client_order_id']}\n"
-                f"1 contract · {trade['leverage']}x · post-only sell {trade['entry_price']:.2f}\n"
-                f"Stop {trade['stop_loss_price']:.2f} · Target {trade['take_profit_price']:.2f}\n"
-                f"1:2 before costs · Experimental\n"
-                f"Approve before {clock(expires)}. Cancel unfilled at {clock(end+300)}.\n"
-                "Confirm authorizes demo leverage, bracket entry and reduce-only exit "
-                "if protection is missing or 29 minutes elapse from the fill minute.")
-        if trade.get("parent"):
-            parent = trade["parent"]
-            text = (f"🧪 <b>DEMO SCALE IN · {trade['symbol']} SHORT</b>\n"
-                    f"{parent['cid']} · 1 → 2 contracts · {trade['leverage']}x\n"
-                    f"Add 1 IOC sell at {trade['entry_price']:.2f} or better. Taker fee possible.\n"
-                    f"Tighten stop to {trade['stop_loss_price']:.2f} before adding. "
-                    "Tighter stop remains even if unfilled.\n"
-                    f"Target {trade['take_profit_price']:.2f} · Add 1:2 before costs\n"
-                    f"Original exit {clock(parent['deadline'])}. Close if protection fails.\n"
-                    f"Approve before {clock(min(expires,parent['deadline']-60))}.")
-            expires = min(expires,parent["deadline"]-60)
-        from src.telegram_bot import TelegramConfirmationBot
-        zones = TelegramConfirmationBot._zone_lines(trade)
-        if zones:
-            text += "\n\n<b>Live market zones</b>\n"+"\n".join(zones)
-        tm = trade["scalp_history"]
-        text += (f"\n\n<b>Time Machine · recent</b>\n"
-                 f"{html.escape(trade['posture'].replace('_',' ').lower())} · {tm['status'].replace('_',' ').lower()}\n"
-                 f"29m base · standard fees\n{tm['sample_size']} trades")
-        if tm["sample_size"]:
-            text += f" · {tm['win_rate_pct']:.1f}% wins · {tm['expected_value_r']:+.2f}R EV"
-        from multiagent_team.proposal_history import section
-        text += "\n\n"+section(trade,scalp=True)
-        buttons = [[{"text":"Confirm add" if trade.get("parent") else "Confirm demo order","callback_data":"sc29:yes:"+key},
-                    {"text":"Reject","callback_data":"sc29:no:"+key}]]
+        parent = trade.get("parent")
+        if parent:
+            expires = min(expires, parent["deadline"]-60)
+        require(expires > time.time(), "proposal expired")
+        card = dict(trade, trade_id=trade["client_order_id"], is_scale_in=bool(parent),
+                    scale_in_parent={"existing_size": 1} if parent else {},
+                    approve_by=clock(expires), cancel_at=clock(end+300),
+                    exit_at=clock(parent["deadline"]) if parent else None)
+        text = self.bot.format_trade_proposal_card(card, timeout_seconds=int(expires-time.time()))
+        buttons = [[{"text":"✅ Confirm add" if parent else "✅ Confirm demo order","callback_data":"sc29:yes:"+key},
+                    {"text":"❌ Reject","callback_data":"sc29:no:"+key}]]
         mid = self.send(text, {"inline_keyboard":buttons})
         require(mid, "delivery failed")
         item = dict(id=mid, expires=expires, done=threading.Event(), confirmed=False)

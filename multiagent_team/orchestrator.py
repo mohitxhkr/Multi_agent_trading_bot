@@ -32,7 +32,7 @@ from multiagent_team.venue_pricing import align_bracket, demo_quote, demo_execut
 from multiagent_team.regime_analyst import RegimeAnalystAgent
 from multiagent_team.exposure_coach import ExposureCoachAgent
 from multiagent_team.news_sentiment_agent import NewsSentimentAgent
-from multiagent_team.strategy_agent import StrategyAgent
+from multiagent_team.strategy_agent import StrategyAgent, confluence_score
 from multiagent_team.time_machine_agent import TimeMachineAgent
 from multiagent_team.risk_gatekeeper import RiskGatekeeperAgent
 from multiagent_team.execution_agent import ExecutionAgent
@@ -125,7 +125,7 @@ class MultiAgentTradingOrchestrator:
         """
         Shared Multi-Timeframe Trend & Order-Flow Quality Gate used by BOTH the automatic scanner
         and the Telegram /trade scan to ensure setups align with 1H+4H trend, 15m MACD,
-        candlestick footprint order flow, volume (>= 0.90x), and confluence score (>= 93).
+        candlestick footprint order flow, volume (>= 0.90x), and raw confluence points (>= 93).
         - Explicitly preserves scale-in candidates when allow_scale_in=True.
         - Rejects individual candidates missing footprint data instead of bypassing the batch.
         - Never coerces a 0.0 vol_ratio to 1.0.
@@ -167,6 +167,14 @@ class MultiAgentTradingOrchestrator:
             try:
                 raw_score = c.get("score")
                 sc_c = float(raw_score) if raw_score is not None else 0.0
+                # Agent 4 compresses display scores above 90. Compare the original
+                # thresholds in points, and never trust inconsistent metadata.
+                points = sc_c
+                breakdown = c.get("confluence_breakdown")
+                if isinstance(breakdown, dict) and "raw_score" in breakdown:
+                    points = float(breakdown["raw_score"])
+                    if not math.isfinite(points) or confluence_score(points) != sc_c:
+                        raise ValueError("inconsistent confluence score")
                 raw_vol = fp_c.get("vol_ratio")
                 fp_vol_c = float(raw_vol) if raw_vol is not None else 0.0
             except (TypeError, ValueError):
@@ -201,7 +209,6 @@ class MultiAgentTradingOrchestrator:
                 or (sd_c == "buy" and ("BULLISH" in h4_reg_c or "UP" in h4_reg_c))
                 or (sd_c == "sell" and ("BEARISH" in h4_reg_c or "DOWN" in h4_reg_c))
             )
-            fp_delta_c = float(fp_c.get("delta_pct") or 0.0)
             fp_ok = (
                 (sd_c == "buy" and fp_bias_c in ("BULLISH", "NEUTRAL"))
                 or (sd_c == "sell" and fp_bias_c in ("BEARISH", "NEUTRAL"))
@@ -210,13 +217,21 @@ class MultiAgentTradingOrchestrator:
             min_sc_ed = 95 if (is_impulse_c or is_fvg_c) else 93
             min_vol_ed = 1.50 if is_impulse_c else 0.90
 
-            if is_tier1 and htf_ok and h4_ok and fp_ok and macd_ok and sc_c >= min_sc_ed and fp_vol_c >= min_vol_ed:
+            if is_tier1 and htf_ok and h4_ok and fp_ok and macd_ok and points >= min_sc_ed and fp_vol_c >= min_vol_ed:
                 ed_qualified.append(c)
             else:
-                reason_msg = (
-                    f"Trend & Order-Flow Gate rejected {sym_c} {sd_c.upper()} (CryptoTier1={is_tier1}, Score={sc_c}/{min_sc_ed}, "
-                    f"1H={htf_ok}, 4H={h4_ok}, Footprint={fp_bias_c}(Delta={fp_delta_c:+.1f}%), MACD={macd15_c}, Vol={fp_vol_c:.2f}x/{min_vol_ed:.2f}x)"
-                )
+                failures = [
+                    detail for ok, detail in (
+                        (is_tier1, "outside BTC/ETH"),
+                        (htf_ok, f"1H {h1_dir_c or 'unknown'}"),
+                        (h4_ok, f"4H {h4_reg_c}"),
+                        (fp_ok, f"footprint {fp_bias_c}"),
+                        (macd_ok, f"15m MACD {macd15_c or 'unknown'}"),
+                        (points >= min_sc_ed, f"{points:g} points below {min_sc_ed}"),
+                        (fp_vol_c >= min_vol_ed, f"volume {fp_vol_c:.3f}x below {min_vol_ed:.2f}x"),
+                    ) if not ok
+                ]
+                reason_msg = f"Trend & Order-Flow Gate rejected {sym_c} {sd_c.upper()}: " + ", ".join(failures)
                 self._trend_orderflow_rejections[sym_c] = {"gate": "TREND_ORDERFLOW_VETO", "reason": reason_msg}
                 self.system_monitor.record_trade_rejection("TREND_ORDERFLOW_VETO", sym_c, reason_msg)
                 logger.info(reason_msg)

@@ -3,6 +3,24 @@
 from dataclasses import dataclass
 import math
 import os
+import threading
+
+# Shared across scanner, radar, Telegram requests and demo scalp confirmations.
+ENTRY_LOCK = threading.Lock()
+
+
+def approval_expired(trade, now, token=None):
+    """Recheck both deadlines before any new exposure, never before protective exits."""
+    deadlines = [trade["approval_expiry"]] if "approval_expiry" in trade else []
+    if token:
+        deadlines.append(token.get("expires_at"))
+        if token.get("payload"):
+            deadlines.append(token["payload"].get("expires_at"))
+    try:
+        return any(not math.isfinite(float(t)) or now >= float(t) for t in deadlines)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
 
 ROUND_TRIP_COST = 0.0016
 MIN_NET_EV = 0.05

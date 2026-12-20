@@ -84,7 +84,10 @@ def net_reward(trade, *, scalp=False, spread=None, product=None):
             or not all(math.isfinite(x) and x > 0 for x in (entry,stop,target))):
         raise ValueError("Invalid bracket")
     costs = execution_costs(s, trade.get("spread_pct") if spread is None else spread, product)
-    opening = closing = max(costs.leg, float(trade.get("risk_cost_rate") or 0)/2)
+    reserve = float(trade.get("risk_cost_rate") or 0)
+    if not math.isfinite(reserve) or reserve < 0:
+        raise ValueError("Invalid cost reserve")
+    opening = closing = max(costs.leg, reserve/2)
     if scalp:
         from paper_scalp.worker import MAKER, PROFILES
         closing = costs.taker*1.18 + PROFILES[s][3] + costs.spread/2

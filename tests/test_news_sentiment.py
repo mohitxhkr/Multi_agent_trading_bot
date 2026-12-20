@@ -156,10 +156,9 @@ class TestNewsSentimentAgent(unittest.TestCase):
         bot.edit_message_text = lambda *args, **kwargs: True
 
         import unittest.mock as mock
-        import itertools
-        time_gen = itertools.count(1000.0, 50.0)
-        with mock.patch("time.time", side_effect=lambda: next(time_gen)):
-            bot.request_trade_confirmation(trade_spec, timeout_seconds=10)
+        # Allow delivery, then advance beyond the confirmation timeout.
+        with mock.patch("time.time", side_effect=lambda: 1050.0 if captured_messages else 1000.0):
+            bot.request_trade_confirmation(trade_spec, timeout_seconds=10, client=mock.Mock(get_candles=None))
 
         self.assertEqual(len(captured_messages), 1)
         card_text = captured_messages[0]

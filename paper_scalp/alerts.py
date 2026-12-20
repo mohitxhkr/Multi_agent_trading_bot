@@ -3,6 +3,7 @@ from datetime import datetime
 import logging
 import os
 import secrets
+from src.trade_policy import ENTRY_LOCK as ENTRY
 import threading
 import time
 
@@ -125,7 +126,7 @@ def review(o, gate, trade, end, wake):
     gate.send(f"🧪 {trade['client_order_id']} · {status}. Fills appear in Delta demo history.")
 
 
-ENTRY = threading.Lock()
+
 
 
 def monitor(o, gate, wake, symbol):

@@ -13,7 +13,7 @@ import threading
 from html import escape
 import math
 from src.config import system_config
-from src.trade_policy import execution_costs, reserved_cost
+from src.trade_policy import ENTRY_LOCK, approval_expired, execution_costs, reserved_cost
 import logging
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -944,10 +944,17 @@ class MultiAgentTradingOrchestrator:
             return {"gate_decision": "REJECTED", "reason": "Invalid cost or bracket data"}
         if assessment["net_rr"] <= 0:
             return {"gate_decision": "REJECTED", "reason": "Target cannot cover execution costs"}
+        from paper_scalp.demo import regular_reservations, Blocked
+        try:
+            pending = regular_reservations(self, candidate["symbol"])
+        except Blocked as exc:
+            return {"gate_decision": "REJECTED", "reason": str(exc)}
+        except Exception:
+            return {"gate_decision": "REJECTED", "reason": "Cannot verify pending entries"}
         decision = self.risk_gatekeeper.evaluate_candidate({
             **candidate, "exposure_posture": posture or {},
             "tracked_positions": tracked,
-        })
+        }, reserved_entries=pending)
 
         decision["entry_quality"] = assessment
         if candidate.get("regular_trend_gate"):
@@ -982,6 +989,16 @@ class MultiAgentTradingOrchestrator:
                     result.get("bootstrap_ci_net_ev"), result.get("missing_funding"), result.get("minute_bars_used"))
         return result
 
+    def _submit_confirmed(self, trade):
+        # Never hold the entry lock while waiting for owner confirmation.
+        with ENTRY_LOCK:
+            safety = self._fresh_safety(trade, approved=True) or {}
+            if not safety.get("passed"):
+                return safety, None
+            result = self.execution_agent.execute_approved_trade(
+                trade, order_type="market_order", execution_token=safety.get("token"))
+            return safety, result or {}
+
     def _fresh_safety(self, trade, approved=False):
         """Re-read account and venue quote on both sides of the human confirmation."""
         def veto(reason):
@@ -995,6 +1012,8 @@ class MultiAgentTradingOrchestrator:
             warning = trend_warning(trade.get("trend_snapshot"), side, time.time())
             if warning:
                 return veto(warning)
+            if approved and approval_expired(trade, time.time()):
+                return veto("Proposal expired before confirmation checks")
             if approved:
                 # Refresh only the confirmed asset. Never replace the approved order parameters.
                 analysis = self.regime_analyst.analyze_symbol(symbol, resolution="15")
@@ -1016,11 +1035,17 @@ class MultiAgentTradingOrchestrator:
                         return veto("Combined bias or 15m MACD no longer confirms the trade")
                 elif self._is_counter_trend_direction(side, analysis):
                     return veto("Counter-trend at confirmation")
+            from paper_scalp.demo import regular_reservations, Blocked
+            try:
+                pending = regular_reservations(self, symbol)
+            except Blocked as exc:
+                return veto(str(exc))
             pos = self.client.get_positions()
             wallet = self.client.get_wallet_balances()
             positions = verified_positions(pos)
             if positions is None or not wallet.get("success"):
                 return veto("Unable to verify positions or balance")
+            positions = positions + pending
             if self.emergency_controller.is_halted()[0]:
                 return veto("Emergency halt active")
             balances = [b for b in wallet["result"] if b.get("asset_symbol") in ("USD", "USDT")]
@@ -1081,6 +1106,8 @@ class MultiAgentTradingOrchestrator:
                 return veto("Insufficient liquidation buffer at executable price")
             if not current_trend(trade.get("trend_snapshot"), time.time()):
                 return veto("Trend candle rolled over. Request a fresh proposal.")
+            if approved and approval_expired(trade, time.time()):
+                return veto("Proposal expired during confirmation checks")
             return self.safety_controller.validate_and_issue_token(
                 trade_setup=trade, account_equity=equity, active_positions=positions, market_data=quote,
                 telegram_approval={"approved": True, "expired": False} if approved else None)
@@ -1131,7 +1158,7 @@ class MultiAgentTradingOrchestrator:
                 return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": trade}
 
             # 3. Post-Approval Final Token Issuance & Delta Exchange Execution
-            safety_res = self._fresh_safety(trade, approved=True)
+            safety_res, exec_res = self._submit_confirmed(trade)
 
             if not safety_res.get("passed"):
                 code = safety_res.get("failure_code", "SAFETY_VETO")
@@ -1144,13 +1171,6 @@ class MultiAgentTradingOrchestrator:
                     self.telegram_bot.send_message(f"🛑 <b>Execution Blocked by Safety Controller:</b>\nReason: <code>{reason}</code> (Code: <code>{code}</code>)\nCapital protected.", chat_id=chat_id)
                 return {"status": "REJECTED", "code": code, "reason": reason}
 
-            token = safety_res.get("token")
-            logger.info(f"🚀 Safety passed! Submitting automated confirmed order for {sym} to Delta Exchange...")
-            exec_res = self.execution_agent.execute_approved_trade(
-                trade,
-                order_type="market_order",
-                execution_token=token
-            )
 
             if exec_res.get("success"):
                 logger.info(f"🎉 Order placed! Trade ID: {exec_res.get('trade_id')} | Order ID: #{exec_res.get('order_id')}")
@@ -1726,7 +1746,7 @@ class MultiAgentTradingOrchestrator:
             t7 = time.time()
             print("   🛡️ [Pre-Execution Gate] Issuing final verified execution token...")
 
-            safety_token_res = self._fresh_safety(trade, approved=True)
+            safety_token_res, exec_res = self._submit_confirmed(trade)
 
             if not safety_token_res.get("passed"):
                 failure_code = safety_token_res.get("failure_code", "SAFETY_VETO")
@@ -1740,13 +1760,6 @@ class MultiAgentTradingOrchestrator:
                 last_outcome = {"status": "REJECTED", "code": failure_code, "reason": reason}
                 continue
 
-            token = safety_token_res.get("token")
-            print("   🚀 Safety Checks PASSED! Token issued. Submitting bracket order on Delta Exchange...")
-            exec_res = self.execution_agent.execute_approved_trade(
-                trade,
-                order_type="market_order",
-                execution_token=token
-            )
             self.system_monitor.record_agent_duration("Agent7_ExecutionEngine", (time.time() - t7) * 1000)
 
             if exec_res.get("success"):
@@ -2435,7 +2448,7 @@ class MultiAgentTradingOrchestrator:
             return {"status": "TIMEOUT", "code": "USER_REJECTED_OR_EXPIRED", "trade": decision}
 
         # 7. Post-Approval Final Token Issuance & Execution on Delta Exchange
-        safety_res = self._fresh_safety(decision, approved=True) or {}
+        safety_res, exec_res = self._submit_confirmed(decision)
 
         if not safety_res.get("passed"):
             code = safety_res.get("failure_code", "SAFETY_VETO")
@@ -2448,12 +2461,6 @@ class MultiAgentTradingOrchestrator:
             return {"status": "REJECTED", "code": code, "reason": reason}
 
         # 7. Order Execution on Delta Exchange
-        token = safety_res.get("token")
-        exec_res = self.execution_agent.execute_approved_trade(
-            decision,
-            order_type="market_order",
-            execution_token=token
-        ) or {}
 
         if exec_res.get("success"):
             if self.telegram_bot and self.telegram_bot.is_configured:

@@ -104,7 +104,10 @@ def test_volatility_belongs_to_asset_not_portfolio(tmp_path,monkeypatch):
         Bot._attach_zones(trade,dict(volatility_state=posture["volatility_by_symbol"][sym],
                                       _raw_candles_5m=bars()))
         assert ("· volatile" in bot.format_trade_proposal_card(trade)) == (sym=="BTCUSD")
+    initially_high = dict(proposal("ETHUSD"), is_high_volatility=True)
+    assert not manager._is_market_highly_volatile(initially_high)
     path.write_text(json.dumps(dict(posture,observed_at=time.time()-1000)))
+    assert manager._is_market_highly_volatile(initially_high)
     assert not manager._is_market_highly_volatile(proposal("BTCUSD"))
 
 
@@ -168,3 +171,50 @@ def test_card_displays_rank_and_cost_estimate_without_changing_confluence():
     card = bot.format_trade_proposal_card(trade)
     assert "⭐ Rank" in card and "Est. net R:R" in card and trade["score"] == 95
     assert "Est. net" not in bot.format_subscriber_trade_proposal_card(trade)
+
+
+@pytest.mark.parametrize("symbol,other", [("BTCUSD","ETHUSD"),("ETHUSD","BTCUSD")])
+def test_pending_entry_reserves_exposure_but_protection_does_not(symbol,other):
+    from paper_scalp.demo import regular_reservations, Blocked
+    bot = Mock()
+    bot.client.environment = "testnet_india"
+    bot.client.base_url = "https://cdn-ind.testnet.deltaex.org"
+    bot.risk_manager.max_dollar_risk_per_trade = 5
+    rows = [dict(symbol=symbol, reduce_only=True),
+            dict(symbol=symbol, bracket_order=True, stop_order_type="stop_loss_order"),
+            dict(product_symbol=other, size=1, side="sell", limit_price=3000)]
+    bot.client._request.return_value = dict(success=True, result=rows)
+    pending, = regular_reservations(bot, symbol)
+    assert pending["size"] == -1 and pending["margin"] > 0 and pending["dollar_risk"] == 5
+    with pytest.raises(Blocked,match="already pending"):
+        regular_reservations(bot,other)
+    bot.client._request.return_value = dict(success=False)
+    with pytest.raises(Blocked):
+        regular_reservations(bot,symbol)
+
+
+def test_confirmation_shares_scalp_lock_and_respects_veto():
+    from paper_scalp.alerts import ENTRY
+    bot = Bot.__new__(Bot)
+    bot.execution_agent = Mock()
+    def verify(trade, approved):
+        assert ENTRY.locked() and approved
+        return {"passed":False}
+    bot._fresh_safety = verify
+    assert bot._submit_confirmed(proposal("BTCUSD")) == ({"passed":False},None)
+    bot.execution_agent.execute_approved_trade.assert_not_called()
+    assert not ENTRY.locked()
+
+
+def test_approval_deadlines_fail_closed():
+    from src.trade_policy import approval_expired
+    for deadline in (None, "bad", float("nan"), float("inf"), 99, 100):
+        assert approval_expired(dict(approval_expiry=deadline),100)
+    assert approval_expired(dict(approval_expiry=102),100,dict(expires_at=100))
+    assert not approval_expired(dict(approval_expiry=102),100,dict(expires_at=101))
+
+
+@pytest.mark.parametrize("rate", [float("nan"), float("inf"), -0.1])
+def test_invalid_cost_reserve_is_not_silently_ignored(rate):
+    with pytest.raises(ValueError, match="Invalid cost reserve"):
+        net_reward(dict(proposal("ETHUSD"), risk_cost_rate=rate))

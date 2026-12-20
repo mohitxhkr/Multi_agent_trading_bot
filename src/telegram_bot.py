@@ -689,7 +689,8 @@ class TelegramConfirmationBot:
         cb_id: str,
         cb_data: str,
         user_info: Dict[str, Any],
-        chat_id: Optional[str] = None
+        chat_id: Optional[str] = None,
+        message_id: Optional[int] = None
     ) -> bool:
         """
         Thread-safe unified callback processor for trade confirmation and rejection buttons.
@@ -741,8 +742,12 @@ class TelegramConfirmationBot:
             self._record_approval_audit(trade_id, user_info, "UNAUTHORIZED", "User ID not authorized", trade_spec)
             return False
 
+        if message_id != msg_id or str(chat_id) != str(target_chat):
+            self.answer_callback(cb_id, "Please use the current proposal card.")
+            return False
+
         # 2. Check Expiry
-        if time.time() > info["expiry_timestamp"]:
+        if time.time() >= info["expiry_timestamp"]:
             self.answer_callback(cb_id, "⏰ Trade proposal has expired.")
             self._record_approval_audit(trade_id, user_info, "EXPIRED", "Confirmation window expired", trade_spec)
             if re.search(prompt_pattern, proposal_text):
@@ -973,6 +978,9 @@ class TelegramConfirmationBot:
             except Exception as ge:
                 logger.warning(f"Failed to auto-generate proposal chart: {ge}")
 
+        if time.time() >= expiry_timestamp:
+            trade_spec["telegram_delivery_failed"] = True
+            return False
         if chart_path and os.path.exists(str(chart_path)):
             try:
                 sym_c = str(trade_spec.get("symbol", "")).upper()
@@ -988,6 +996,9 @@ class TelegramConfirmationBot:
             except Exception as pe:
                 logger.warning(f"Failed to send proposal chart photo: {pe}")
 
+        if time.time() >= expiry_timestamp:
+            trade_spec["telegram_delivery_failed"] = True
+            return False
         if target_chat and target_chat != self.chat_id:
             msg_id = self.send_message(proposal_text, reply_markup=reply_markup, chat_id=target_chat)
         else:
@@ -996,8 +1007,6 @@ class TelegramConfirmationBot:
             trade_spec["telegram_delivery_failed"] = True
             logger.error("Failed to post proposal message to Telegram!")
             return False
-
-        self.broadcast_signal(trade_spec, target_chat, expiry_timestamp, chart_path, chart_cap)
 
         def _edit(mid: int, t: str, rm: Optional[Dict[str, Any]] = None) -> bool:
             if target_chat and target_chat != self.chat_id:
@@ -1030,6 +1039,12 @@ class TelegramConfirmationBot:
         }
 
         try:
+            # Register first so a quick owner response is visible during subscriber delivery.
+            if time.time() < expiry_timestamp:
+                try:
+                    self.broadcast_signal(trade_spec, target_chat, expiry_timestamp, chart_path, chart_cap)
+                except Exception:
+                    logger.exception("Subscriber delivery failed")
             start_time = time.time()
             timeout_seconds = max(0, min(timeout_seconds, expiry_timestamp - start_time))
             next_check = time.monotonic() + 10
@@ -1317,7 +1332,8 @@ class TelegramConfirmationBot:
                         cb_id=cb_id,
                         cb_data=cb_data,
                         user_info=from_user,
-                        chat_id=cb_chat_id
+                        chat_id=cb_chat_id,
+                        message_id=cb.get("message", {}).get("message_id")
                     )
                     continue
 

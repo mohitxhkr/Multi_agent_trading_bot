@@ -133,6 +133,11 @@ def test_demo_basis_does_not_change_market_signal_or_override_drift(side):
                 estimated_liquidation_price=90 if side == "buy" else 110)
     from tests.candle_fixtures import attach_trend
     attach_trend(orch, plan)
+    def pending_snapshot(method, path, **kwargs):
+        assert (method, path) == ("GET", "/v2/orders")
+        assert kwargs["params"]["states"] == "open,pending"
+        return {"success": True, "result": []}
+    client._request.side_effect = pending_snapshot
     assert orch._fresh_safety(plan)["passed"]
     assert orch._fresh_safety(plan, approved=True)["passed"]
     quotes[1] = ticker(103, side)

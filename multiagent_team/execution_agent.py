@@ -11,6 +11,7 @@ import uuid
 import time
 from src.delta_client import DeltaExchangeClient
 from src.state_manager import StateManager
+from src.trade_policy import approval_expired
 from src.telegram_notifier import TelegramNotifier
 
 logger = logging.getLogger("execution-agent")
@@ -165,6 +166,8 @@ class ExecutionAgent:
         logger.info(f"ExecutionAgent: Configuring {leverage}x isolated leverage for {symbol}...")
         for attempt in range(max_retries):
             try:
+                if approval_expired(decision, time.time(), execution_token):
+                    return {"success": False, "error": "Approval expired before submission"}
                 lev_res = self.client.set_leverage(symbol, leverage)
                 if lev_res.get("success"):
                     if fixed_demo and float(lev_res["result"]["leverage"]) != DEMO_LEVERAGE:
@@ -199,6 +202,8 @@ class ExecutionAgent:
                         logger.warning(f"ExecutionAgent: Scale-in reconciliation check failed: {e}")
 
                 try:
+                    if approval_expired(decision, time.time(), execution_token):
+                        return {"success": False, "error": "Approval expired before submission"}
                     order_res = self.client.place_order(
                         symbol=symbol,
                         size=contracts,
@@ -377,6 +382,8 @@ class ExecutionAgent:
                     logger.warning(f"ExecutionAgent: Reconciliation check failed: {e}")
 
             try:
+                if approval_expired(decision, time.time(), execution_token):
+                    return {"success": False, "error": "Approval expired before submission"}
                 order_res = self.client.place_bracket_order(
                     symbol=symbol,
                     size=contracts,
@@ -426,6 +433,8 @@ class ExecutionAgent:
             )
             fallback_cid = f"fb_{client_order_id[-18:]}"
             try:
+                if approval_expired(decision, time.time(), execution_token):
+                    return {"success": False, "error": "Approval expired before submission"}
                 fb_market_res = self.client.place_order(
                     symbol=symbol,
                     size=contracts,

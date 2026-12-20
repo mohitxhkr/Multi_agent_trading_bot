@@ -179,19 +179,18 @@ class TrailingStopManager:
         Check if the market or position is in high volatility mode,
         either from initial trade registration or live market posture state.
         """
-        if pos_state.get("is_high_volatility"):
-            return True
         try:
             from multiagent_team.exposure_coach import POSTURE_STATE_FILE
             if os.path.exists(POSTURE_STATE_FILE):
                 with open(POSTURE_STATE_FILE, "r", encoding="utf-8") as f:
                     posture_data = json.load(f)
                     if 0 <= time.time() - float(posture_data.get("observed_at", 0)) < 900:
-                        return (posture_data.get("volatility_by_symbol") or {}).get(
-                            pos_state.get("symbol")) == "HIGH_VOLATILITY"
+                        state = (posture_data.get("volatility_by_symbol") or {}).get(pos_state.get("symbol"))
+                        if state in ("HIGH_VOLATILITY", "NORMAL", "NORMAL_VOLATILITY", "LOW_VOLATILITY"):
+                            return state == "HIGH_VOLATILITY"
         except Exception:
             pass
-        return False
+        return bool(pos_state.get("is_high_volatility"))
 
     def get_wallet_metrics(self) -> Dict[str, Any]:
         """Fetch fresh wallet metrics from Delta Exchange."""

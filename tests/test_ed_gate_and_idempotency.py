@@ -120,13 +120,16 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         bot.edit_message_text = MagicMock(return_value=True)
         bot.send_message = MagicMock(return_value=True)
 
-        ok1 = bot._process_trade_confirmation_callback("cb_1", "confirm_prop_dup", {"id": 123456}, chat_id="123456")
+        self.assertFalse(bot._process_trade_confirmation_callback(
+            "old", "confirm_prop_dup", {"id": 123456}, chat_id="123456", message_id=100))
+        self.assertFalse(bot._active_trade_confirmations["prop_dup"]["event"].is_set())
+        ok1 = bot._process_trade_confirmation_callback("cb_1", "confirm_prop_dup", {"id": 123456}, chat_id="123456", message_id=101)
         self.assertTrue(ok1)
         self.assertTrue(res_holder["confirmed"])
         self.assertIn("prop_dup", bot._confirmed_trade_ids)
 
         # Second tap on the same button must NOT re-approve or trigger a second execution
-        ok2 = bot._process_trade_confirmation_callback("cb_2", "confirm_prop_dup", {"id": 123456}, chat_id="123456")
+        ok2 = bot._process_trade_confirmation_callback("cb_2", "confirm_prop_dup", {"id": 123456}, chat_id="123456", message_id=101)
         self.assertFalse(ok2)
         self.assertIn("already been processed", bot.answer_callback.call_args[0][1].lower())
 

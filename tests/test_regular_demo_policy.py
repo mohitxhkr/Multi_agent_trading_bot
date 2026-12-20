@@ -82,6 +82,10 @@ def test_demo_gate_and_execution():
     token = dict(valid=True,expires_at=payload["expires_at"],payload=payload,
                  signature=signer._generate_token_signature(payload))
     agent.state_manager.is_client_order_id_used.return_value = False
+    expired = dict(decision, approval_expiry=time.time()-1)
+    denied = agent.execute_approved_trade(expired, execution_token=token)
+    assert not denied["success"] and "expired" in denied["error"]
+    client.set_leverage.assert_not_called()
     client.set_leverage.return_value = dict(success=True,result=dict(leverage=10))
     result = agent.execute_approved_trade(decision,execution_token=token)
     assert not result["success"] and "25x" in result["error"]

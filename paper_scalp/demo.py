@@ -49,6 +49,34 @@ def positions(c):
     return [p for p in rows if float(p["size"]) != 0]
 
 
+def protective(row):
+    return row.get("reduce_only") is True or (
+        row.get("bracket_order") is True and row.get("stop_order_type")
+        in ("stop_loss_order", "take_profit_order"))
+
+
+def regular_reservations(o, symbol):
+    """Reserve outstanding demo entries before sizing and again at confirmation."""
+    from src.config import DEMO_LEVERAGE, india_demo
+    from src.trade_policy import PRODUCTS
+    if not india_demo(o.client):
+        return []
+    pending = []
+    for row in orders(o.client):
+        if protective(row):
+            continue
+        name = row.get("product_symbol") or row.get("symbol") or (row.get("product") or {}).get("symbol")
+        require(name != symbol, "Entry already pending for this symbol")
+        require(name in TICK and row.get("side") in ("buy", "sell"), "Unknown pending exposure")
+        size = abs(float(row["size"]))
+        price = float(row.get("limit_price") or 0)
+        require(math.isfinite(size * price) and size > 0 and price > 0, "Unknown pending margin")
+        pending.append(dict(symbol=name, side=row["side"], size=size if row["side"] == "buy" else -size,
+                            margin=size * price * PRODUCTS[name][0] / DEMO_LEVERAGE,
+                            dollar_risk=o.risk_manager.max_dollar_risk_per_trade))
+    return pending
+
+
 def portfolio(o, symbol, parent=None):
     """Reserve pending entries as exposure. Protective exits add no exposure."""
     c = o.client
@@ -57,9 +85,7 @@ def portfolio(o, symbol, parent=None):
     book = orders(c)
     for rows, dest in ((positions(c), active), (book, pending)):
         for row in rows:
-            if dest is pending and (row.get("reduce_only") is True or
-                    (row.get("bracket_order") is True and row.get("stop_order_type")
-                     in ("stop_loss_order","take_profit_order"))):
+            if dest is pending and protective(row):
                 continue
             name = row.get("product_symbol") or row.get("symbol") or (row.get("product") or {}).get("symbol")
             require(name and (name != symbol or (parent and dest is active)),

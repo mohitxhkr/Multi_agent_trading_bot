@@ -85,6 +85,9 @@ class DeterministicSafetyController:
         # ---------------------------------------------------------------------
         # 3. Total portfolio exposure within limit & duplicate/scale-in position check
         # ---------------------------------------------------------------------
+        occupied = sum(abs(float(p.get("size") or 0)) > 0 for p in active_positions)
+        if occupied >= min(2, system_config.max_portfolio_concurrency):
+            failures.append(("CRITERION_3_PORTFOLIO_CONCURRENCY_EXCEEDED", "Portfolio full"))
         # Check if an active position already exists for this symbol
         existing_pos = None
         for pos in active_positions:

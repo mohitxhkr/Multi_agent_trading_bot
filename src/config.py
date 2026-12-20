@@ -89,9 +89,9 @@ class SystemConfig(BaseModel):
         description="Cooldown duration in seconds after loss streaks"
     )
     max_portfolio_concurrency: int = Field(
-        default_factory=lambda: int(os.getenv("MAX_CONCURRENT_POSITIONS", "50")),
+        default_factory=lambda: min(2, int(os.getenv("MAX_CONCURRENT_POSITIONS", "2"))),
         ge=1,
-        le=100,
+        le=2,
         description="Maximum simultaneous open positions across the portfolio"
     )
     max_correlated_positions: int = Field(

@@ -161,31 +161,6 @@ class RiskGatekeeperAgent:
                 (side == "buy" and stop < entry < tp) or (side == "sell" and tp < entry < stop)):
             return {"gate_decision": "REJECTED", "reason": "Invalid price geometry"}
 
-        # 1. Fetch live account balances
-        balances_res = self.client.get_wallet_balances()
-        if not balances_res.get("success") or not isinstance(balances_res.get("result"), list):
-            return {
-                "gate_decision": "REJECTED",
-                "reason": "Unable to verify live account balances with Delta Exchange."
-            }
-
-        balances = balances_res.get("result", [])
-        total_usdt = 0.0
-        available_usdt = 0.0
-        for b in balances:
-            if b.get("asset_symbol") in ("USDT", "USD"):
-                bal = float(b.get("balance", 0.0))
-                avail = float(b.get("available_balance") if b.get("available_balance") is not None else bal)
-                if bal > total_usdt:
-                    total_usdt = bal
-                    available_usdt = avail
-
-        if not math.isfinite(total_usdt) or not math.isfinite(available_usdt) or total_usdt <= 0:
-            return {
-                "gate_decision": "REJECTED",
-                "reason": "Account USD/USDT balance is zero or depleted."
-            }
-
         is_scale_in = bool(setup.get("is_scale_in", False))
 
         # SC29 has its own cost-adjusted replay. Never apply its evidence policy
@@ -225,17 +200,6 @@ class RiskGatekeeperAgent:
                     "reason": f"Low Expectancy Veto: Net EV {tm_ev:+.2f}R is below the mandatory +{min_ev_req:.2f}R minimum."
                 }
 
-        # 1.5. Selective Post-Trade Cooldown Check (Prevents overtrading the same symbol)
-        import time
-        last_t = self.last_trade_time.get(symbol, 0.0)
-        time_since_last = time.time() - last_t
-        if last_t > 0 and time_since_last < self.cooldown_seconds:
-            remaining_mins = int((self.cooldown_seconds - time_since_last) / 60)
-            return {
-                "gate_decision": "REJECTED",
-                "reason": f"Symbol {symbol} in selective sniper cooldown ({remaining_mins}m remaining). Quality over quantity enforced."
-            }
-
         # 1.6. Order Book Liquidity & Spread Gate (Hard Veto on Illiquid Books)
         spread_pct = float(setup.get("spread_pct") or 0.0)
         if not math.isfinite(spread_pct) or not 0 <= spread_pct <= 0.15 or setup.get("quote_valid") is False:
@@ -249,6 +213,8 @@ class RiskGatekeeperAgent:
         obi_info = order_flow.get("order_book_imbalance", {})
         obi_val = float(obi_info.get("obi_ratio") or 0.0)
 
+        if not math.isfinite(obi_val):
+            return {"gate_decision":"REJECTED","reason":"Invalid order book imbalance"}
         if side == "buy" and obi_val <= -0.50:
             return {
                 "gate_decision": "REJECTED",
@@ -258,6 +224,36 @@ class RiskGatekeeperAgent:
             return {
                 "gate_decision": "REJECTED",
                 "reason": f"Order Book Imbalance Veto: Extreme bid-side dominance (OBI {obi_val:+.2f}). Heavy buy wall blocking downside."
+            }
+
+        stop_distance = abs(entry - stop)
+        if stop_distance <= 0:
+            return {"gate_decision": "REJECTED", "reason": "Invalid stop loss distance (zero or negative)."}
+
+        # ATR Volatility Stop Sizing Sanity Gate
+        atr_val = float(setup.get("atr_14") or setup.get("confluence", {}).get("atr_14") or 0.0)
+        atr_multiple = round(stop_distance / atr_val, 2) if atr_val > 0 else 1.0
+
+        if atr_val > 0:
+            if atr_multiple < 0.40:
+                return {
+                    "gate_decision": "REJECTED",
+                    "reason": f"ATR Sizing Gate: Stop distance (${stop_distance:.2f}) is only {atr_multiple:.2f}x ATR (< 0.40x ATR of ${atr_val:.2f}). Noise stop-out vulnerability."
+                }
+            elif atr_multiple > 3.0:
+                return {
+                    "gate_decision": "REJECTED",
+                    "reason": f"ATR Sizing Gate: Stop distance (${stop_distance:.2f}) is {atr_multiple:.2f}x ATR (> 3.0x ATR of ${atr_val:.2f}). Inefficient risk unit."
+                }
+
+        from src.config import india_demo
+        fixed_demo = india_demo(self.client)
+        profit_distance = abs(tp-entry)
+        rr_ratio = round(profit_distance/stop_distance, 2)
+        if profit_distance / stop_distance + 1e-9 < max(2.0 if fixed_demo else config.min_reward_to_risk, self.risk_manager.min_reward_to_risk):
+            return {
+                "gate_decision": "REJECTED",
+                "reason": f"Reward-to-Risk ratio {rr_ratio:.2f}:1 is below required minimum of {self.risk_manager.min_reward_to_risk:.1f}:1"
             }
 
         # 2. Check open positions and portfolio correlation
@@ -280,11 +276,15 @@ class RiskGatekeeperAgent:
             return {"gate_decision":"REJECTED","reason":"Use the dedicated SC29 scale-in confirmation."}
 
         # Strict Portfolio Concurrency Cap (Max 2 active positions total across portfolio)
-        if not is_scale_in and len(active_positions) >= 2:
+        if len(active_positions) >= 2:
             return {
                 "gate_decision": "REJECTED",
+                "code": "PORTFOLIO_FULL",
                 "reason": f"Maximum portfolio concurrency limit reached ({len(active_positions)}/2 active positions). Selective quality enforcement active."
             }
+
+        if not is_scale_in and len(active_positions) >= posture.get("max_allowed_positions", float("inf")):
+            return {"gate_decision":"REJECTED", "reason":"Exposure posture position limit reached"}
 
         # Duplicate symbol check
         if not is_scale_in:
@@ -294,6 +294,42 @@ class RiskGatekeeperAgent:
                         "gate_decision": "REJECTED",
                         "reason": f"Active position already exists for symbol {symbol}."
                     }
+
+        # 1.5. Selective Post-Trade Cooldown Check (Prevents overtrading the same symbol)
+        import time
+        last_t = self.last_trade_time.get(symbol, 0.0)
+        time_since_last = time.time() - last_t
+        if last_t > 0 and time_since_last < self.cooldown_seconds:
+            remaining_mins = int((self.cooldown_seconds - time_since_last) / 60)
+            return {
+                "gate_decision": "REJECTED",
+                "reason": f"Symbol {symbol} in selective sniper cooldown ({remaining_mins}m remaining). Quality over quantity enforced."
+            }
+
+        # 1. Fetch live account balances
+        balances_res = self.client.get_wallet_balances()
+        if not balances_res.get("success") or not isinstance(balances_res.get("result"), list):
+            return {
+                "gate_decision": "REJECTED",
+                "reason": "Unable to verify live account balances with Delta Exchange."
+            }
+
+        balances = balances_res.get("result", [])
+        total_usdt = 0.0
+        available_usdt = 0.0
+        for b in balances:
+            if b.get("asset_symbol") in ("USDT", "USD"):
+                bal = float(b.get("balance", 0.0))
+                avail = float(b.get("available_balance") if b.get("available_balance") is not None else bal)
+                if bal > total_usdt:
+                    total_usdt = bal
+                    available_usdt = avail
+
+        if not math.isfinite(total_usdt) or not math.isfinite(available_usdt) or total_usdt <= 0:
+            return {
+                "gate_decision": "REJECTED",
+                "reason": "Account USD/USDT balance is zero or depleted."
+            }
 
         # 3. Check Account Circuit Breaker
         cb_res = self.risk_manager.check_circuit_breaker(
@@ -324,26 +360,6 @@ class RiskGatekeeperAgent:
             }
 
         is_primary = any(p in symbol.upper() for p in ["BTC", "ETH", "XAU", "PAXG", "GOLD"])
-        stop_distance = abs(entry - stop)
-        if stop_distance <= 0:
-            return {"gate_decision": "REJECTED", "reason": "Invalid stop loss distance (zero or negative)."}
-
-        # ATR Volatility Stop Sizing Sanity Gate
-        atr_val = float(setup.get("atr_14") or setup.get("confluence", {}).get("atr_14") or 0.0)
-        atr_multiple = round(stop_distance / atr_val, 2) if atr_val > 0 else 1.0
-
-        if atr_val > 0:
-            if atr_multiple < 0.40:
-                return {
-                    "gate_decision": "REJECTED",
-                    "reason": f"ATR Sizing Gate: Stop distance (${stop_distance:.2f}) is only {atr_multiple:.2f}x ATR (< 0.40x ATR of ${atr_val:.2f}). Noise stop-out vulnerability."
-                }
-            elif atr_multiple > 3.0:
-                return {
-                    "gate_decision": "REJECTED",
-                    "reason": f"ATR Sizing Gate: Stop distance (${stop_distance:.2f}) is {atr_multiple:.2f}x ATR (> 3.0x ATR of ${atr_val:.2f}). Inefficient risk unit."
-                }
-
         per_contract_notional = contract_value * entry
         if per_contract_notional <= 0:
             return {"gate_decision": "REJECTED", "reason": "Invalid entry price or contract value."}
@@ -598,11 +614,7 @@ class RiskGatekeeperAgent:
                 "reason": f"Setup classified as MAX RISK · MIN PROFIT (Stop: {stop_dist_pct}%, R:R: {rr_ratio}:1). Toxic asymmetry strictly banned."
             }
 
-        if profit_distance / stop_distance + 1e-9 < max(2.0 if fixed_demo else config.min_reward_to_risk, self.risk_manager.min_reward_to_risk):
-            return {
-                "gate_decision": "REJECTED",
-                "reason": f"Reward-to-Risk ratio {rr_ratio:.2f}:1 is below required minimum of {self.risk_manager.min_reward_to_risk:.1f}:1"
-            }
+
 
         final_liq_price = est_liq_price
 

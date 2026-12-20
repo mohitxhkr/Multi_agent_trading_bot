@@ -84,7 +84,7 @@ class MultiAgentTradingOrchestrator:
         self.risk_manager = RiskManager(
             max_risk_per_trade_pct=float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.02")),
             max_dollar_risk_per_trade=float(os.getenv("MAX_DOLLAR_RISK_PER_TRADE", "25.00")),
-            max_concurrent_positions=int(os.getenv("MAX_CONCURRENT_POSITIONS", "50")),
+            max_concurrent_positions=system_config.max_portfolio_concurrency,
             max_daily_drawdown_pct=float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.03")),
             max_allowed_leverage=int(os.getenv("MAX_ALLOWED_LEVERAGE", "50")),
             min_reward_to_risk=max(2.0, target_rr_ratio)
@@ -977,7 +977,7 @@ class MultiAgentTradingOrchestrator:
             return {"gate_decision": "REJECTED", "reason": "Target cannot cover execution costs"}
         from paper_scalp.demo import regular_reservations, Blocked
         try:
-            pending = regular_reservations(self, candidate["symbol"])
+            pending = regular_reservations(self, candidate["symbol"], allow_same=not candidate.get("is_scale_in"))
         except Blocked as exc:
             return {"gate_decision": "REJECTED", "reason": str(exc)}
         except Exception:
@@ -987,6 +987,13 @@ class MultiAgentTradingOrchestrator:
             "tracked_positions": tracked,
         }, reserved_entries=pending)
 
+        if decision.get("code") == "PORTFOLIO_FULL" and not candidate.get("is_scale_in"):
+            from src.trade_policy import trend_warning
+            if ((candidate.get("time_machine") or {}).get("passed") is True
+                    and not trend_warning(candidate.get("trend_snapshot"), candidate["side"], time.time())):
+                decision["notified"] = self.telegram_bot.portfolio_signal(
+                    dict(candidate, entry_quality=assessment))
+                decision["gate_decision"] = "SIGNAL_ONLY"
         decision["entry_quality"] = assessment
         if candidate.get("regular_trend_gate"):
             decision["regular_trend_gate"] = True
@@ -1499,7 +1506,7 @@ class MultiAgentTradingOrchestrator:
             self.system_monitor.record_trade_rejection(code, removed, reason)
         # Automated Scale-In ("Adding to Winner") Detection:
         # If an active position is currently in profit, prioritize scale-in proposal!
-        for pos in ([] if account_block else active_pos_list):
+        for pos in ([] if account_block or len(active_pos_list) >= 2 else active_pos_list):
             pos_pnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
             if pos_pnl > 0.0:
                 scale_cand = self._build_scale_in_candidate(pos, scan_results, posture_data)
@@ -1564,10 +1571,14 @@ class MultiAgentTradingOrchestrator:
         print("\n🛡️ [Layer 3: Risk Gatekeeper] Sizing with $2-$4 fixed dollar risk & correlation checks...")
         approved_trades = []
         reject_reasons = []
+        signals = []
         for c in candidates:
             sym = c.get("symbol", "")
             decision = self._evaluate_risk(c, posture_data)
             status = decision.get("gate_decision")
+            if status == "SIGNAL_ONLY":
+                signals.append(sym)
+                continue
             if status == "APPROVED":
                 conv_mult = decision.get('conviction_multiplier', 1.0)
                 conv_tier = decision.get('conviction_tier', 'STANDARD')
@@ -1585,6 +1596,8 @@ class MultiAgentTradingOrchestrator:
 
         self.system_monitor.record_agent_duration("Agent5_RiskGatekeeper", (time.time() - t5) * 1000)
 
+        if not approved_trades and signals:
+            return {"status":"SIGNAL_ONLY","code":"PORTFOLIO_FULL","symbols":signals}
         if not approved_trades:
             print("\n   All prospective setups rejected by Risk Gatekeeper. Capital protected.")
             first_reason = reject_reasons[0] if reject_reasons else "Risk limits or capital allocation exceeded."
@@ -2010,7 +2023,7 @@ class MultiAgentTradingOrchestrator:
                 resolved = self.client.resolve_symbol(clean_sym)
                 if isinstance(resolved, str):
                     symbol = resolved
-            if symbol in active_pos_symbols:
+            if symbol in active_pos_symbols and len(raw_positions) < 2:
                 # Check if existing position is profitable (eligible for scale-in / add to winner)
                 pos_match = next((p for p in raw_positions if str(p.get("symbol") or p.get("product_symbol") or "").upper() == symbol), None)
                 pos_pnl = float(pos_match.get("unrealized_pnl", 0.0)) if pos_match else 0.0
@@ -2029,7 +2042,7 @@ class MultiAgentTradingOrchestrator:
                     }
         else:
             # Keep both symbols in the breadth calculation, even if one is already held.
-            available = [sym for sym in self.symbols if sym not in active_pos_symbols]
+            available = [sym for sym in self.symbols if len(raw_positions) >= 2 or sym not in active_pos_symbols]
             scan_results = self.regime_analyst.scan_universe(self.symbols, resolution="15") or {}
             assets = scan_results.get("symbols_data") or {}
             try:
@@ -2059,7 +2072,7 @@ class MultiAgentTradingOrchestrator:
             cooldowns = self._get_proposal_cooldowns()
             now_t = time.time()
             candidates.sort(key=lambda c: now_t - cooldowns.get(c["symbol"], 0) < 900)
-            for pos in raw_positions:
+            for pos in ([] if len(raw_positions) >= 2 else raw_positions):
                 sym = (pos.get("product_symbol") or pos.get("symbol")).upper()
                 raw = assets.get(sym)
                 if not raw or sym not in self.symbols or raw.get("error") or raw.get("quote_valid") is False:
@@ -2334,6 +2347,8 @@ class MultiAgentTradingOrchestrator:
             return {"status":"REJECTED","code":"TIME_MACHINE_VETO","reason":reason,"notified":True}
         candidate["is_scale_in"] = is_scale_in
         decision = self._evaluate_risk(candidate, posture_data) or {}
+        if decision.get("gate_decision") == "SIGNAL_ONLY":
+            return {"status":"SIGNAL_ONLY","code":"PORTFOLIO_FULL","notified":decision["notified"]}
         for k, v in candidate.items():
             if k not in decision or decision[k] is None:
                 decision[k] = v

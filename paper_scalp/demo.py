@@ -55,7 +55,7 @@ def protective(row):
         in ("stop_loss_order", "take_profit_order"))
 
 
-def regular_reservations(o, symbol):
+def regular_reservations(o, symbol, *, allow_same=False):
     """Reserve outstanding demo entries before sizing and again at confirmation."""
     from src.config import DEMO_LEVERAGE, india_demo
     from src.trade_policy import PRODUCTS
@@ -66,7 +66,7 @@ def regular_reservations(o, symbol):
         if protective(row):
             continue
         name = row.get("product_symbol") or row.get("symbol") or (row.get("product") or {}).get("symbol")
-        require(name != symbol, "Entry already pending for this symbol")
+        require(allow_same or name != symbol, "Entry already pending for this symbol")
         require(name in TICK and row.get("side") in ("buy", "sell"), "Unknown pending exposure")
         size = abs(float(row["size"]))
         price = float(row.get("limit_price") or 0)
@@ -103,6 +103,7 @@ def portfolio(o, symbol, parent=None):
                 dest[-1].update(entry_price=parent["price"])
     if parent:
         require(any(p["symbol"]==symbol for p in active), "parent closed")
+    require(len(active)+len(pending)<2, "portfolio full")
     return active, pending
 
 
@@ -134,31 +135,11 @@ def plan(o, symbol, setup, price):
                 client_order_id=f"sc29{symbol}{setup['signal']}")
 
 
-def validate(o, trade, confirmed=False):
+def market_checks(o, trade):
+    """Check the same book, venue, price, and costs for signals and orders."""
     c = o.client
-    demo(c)
-    symbol, entry = trade["symbol"], trade["entry_price"]
-    require(not o.emergency_controller.is_halted()[0], "paused")
-    parent = trade.get("parent")
-    active, pending = portfolio(o,symbol,parent)
-    require(trade.get("scalp_history",{}).get("passed") is True
-            and 0<=time.time()-trade.get("checked_at",0)<60, "agent approval missing or stale")
-    require(current_trend(trade.get("trend_snapshot"), time.time()), "STALE_TREND")
-    require(len(active)+len(pending)+int(not parent)<=trade["allowed_positions"],"posture limit")
-    wallet = result(c.get_wallet_balances())
-    equity = max((float(b["balance"]) for b in wallet if b["asset_symbol"] in ("USD","USDT")), default=0)
-    sign = 1 if trade["side"]=="buy" else -1
-    require(trade["side"] in ("buy","sell") and sign*trade["stop_loss_price"] < sign*entry < sign*trade["take_profit_price"], "invalid direction")
-    require(not parent or sign==parent["sign"], "opposite add")
-    risk = (sign*(entry-trade["stop_loss_price"]) + .002 * entry) * trade["contract_value"]
-    if parent:
-        risk += (max(0,sign*(parent["price"]-trade["stop_loss_price"])) + .002*parent["price"])*trade["contract_value"]
-    multiplier = trade["risk_multiplier"]
-    require(math.isfinite(multiplier) and math.isfinite(equity) and 0 < risk <= min(1,multiplier)*
-            min(o.risk_manager.max_dollar_risk_per_trade, equity*o.risk_manager.max_risk_per_trade_pct),
-            "risk budget")
-    require(risk+sum(p["dollar_risk"] for p in active+pending if p["symbol"]!=symbol)
-            <= o.risk_gatekeeper.max_portfolio_open_risk_usd, "portfolio risk")
+    symbol, entry, parent = trade["symbol"], trade["entry_price"], trade.get("parent")
+    sign = 1 if trade["side"] == "buy" else -1
     quote, _ = market(symbol)
     book = result(c._request("GET", "/v2/l2orderbook/"+symbol, params={"depth":10},
                              authenticated=False))
@@ -188,6 +169,37 @@ def validate(o, trade, confirmed=False):
         raise Blocked("Invalid setup or costs") from exc
     require(trade["entry_quality"]["net_rr"] > 0, "COST_VETO")
     flow = {"order_book_imbalance":{"obi_ratio":(buys-sells)/(buys+sells)}}
+    require(abs(time.time()-stamp)<10, "stale quote")
+    require(sign*flow["order_book_imbalance"]["obi_ratio"] > -.50, "ORDER_FLOW_VETO")
+    return spread, flow, mark, stamp
+
+
+def validate(o, trade, confirmed=False):
+    c = o.client
+    demo(c)
+    symbol, entry = trade["symbol"], trade["entry_price"]
+    require(not o.emergency_controller.is_halted()[0], "paused")
+    parent = trade.get("parent")
+    active, pending = portfolio(o,symbol,parent)
+    require(trade.get("scalp_history",{}).get("passed") is True
+            and 0<=time.time()-trade.get("checked_at",0)<60, "agent approval missing or stale")
+    require(current_trend(trade.get("trend_snapshot"), time.time()), "STALE_TREND")
+    require(len(active)+len(pending)+int(not parent)<=trade["allowed_positions"],"posture limit")
+    wallet = result(c.get_wallet_balances())
+    equity = max((float(b["balance"]) for b in wallet if b["asset_symbol"] in ("USD","USDT")), default=0)
+    sign = 1 if trade["side"]=="buy" else -1
+    require(trade["side"] in ("buy","sell") and sign*trade["stop_loss_price"] < sign*entry < sign*trade["take_profit_price"], "invalid direction")
+    require(not parent or sign==parent["sign"], "opposite add")
+    risk = (sign*(entry-trade["stop_loss_price"]) + .002 * entry) * trade["contract_value"]
+    if parent:
+        risk += (max(0,sign*(parent["price"]-trade["stop_loss_price"])) + .002*parent["price"])*trade["contract_value"]
+    multiplier = trade["risk_multiplier"]
+    require(math.isfinite(multiplier) and math.isfinite(equity) and 0 < risk <= min(1,multiplier)*
+            min(o.risk_manager.max_dollar_risk_per_trade, equity*o.risk_manager.max_risk_per_trade_pct),
+            "risk budget")
+    require(risk+sum(p["dollar_risk"] for p in active+pending if p["symbol"]!=symbol)
+            <= o.risk_gatekeeper.max_portfolio_open_risk_usd, "portfolio risk")
+    spread, flow, mark, stamp = market_checks(o, trade)
     gate = o.risk_gatekeeper
     if parent:
         # Only this separately approved, one-time add has its own cooldown namespace.

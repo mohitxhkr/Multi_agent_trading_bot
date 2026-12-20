@@ -84,7 +84,8 @@ class TelegramConfirmationBot:
                     self.subscriber_manager.register_subscriber(self.chat_id, {"first_name": "Admin"}, role="admin")
             else:
                 self.subscriber_manager = None
-        except Exception:
+        except Exception as exc:
+            logger.warning("Cannot initialize Telegram subscribers (%s)", type(exc).__name__)
             self.subscriber_manager = None
 
         self._sync_update_offset()
@@ -424,6 +425,28 @@ class TelegramConfirmationBot:
                         lines.append(f"{title} · "+html.escape(str(detail)[:120]))
         return lines
 
+    def portfolio_signal(self, trade):
+        """No proposal registration, confirmation token, callback, or order."""
+        if not self.is_configured:
+            return False
+        now = time.time()
+        scalp = "scalp_history" in trade
+        key = (trade["symbol"], trade["side"], scalp)
+        with self._poll_lock:
+            sent = vars(self).setdefault("_readonly_sent", {})
+            if now - sent.get(key, 0) < (300 if scalp else 900):
+                return False
+            sent[key] = now
+        card = dict(trade, portfolio_full=True)
+        try:
+            text = self.format_subscriber_trade_proposal_card(card)
+            delivered = bool(self.send_message(text, chat_id=self.chat_id))
+        except Exception:
+            logger.exception("Owner signal delivery unavailable")
+            delivered = False
+        self.broadcast_signal(card, self.chat_id, now+120)
+        return delivered
+
     def broadcast_signal(self, trade_spec, target_chat, expires, chart_path=None, chart_cap=None):
         """Send a read-only copy after owner delivery. No approval callbacks."""
         trade_spec = dict(trade_spec)
@@ -434,26 +457,35 @@ class TelegramConfirmationBot:
                     sub_text = self.format_subscriber_trade_proposal_card(trade_spec)
                     admin_ids = {str(target_chat or "").strip(), str(self.chat_id or "").strip()}
                     subs = self.subscriber_manager.get_active_subscribers(topic="levels")
-                    sent_cnt = 0
-                    for sub in subs:
-                        sub_cid = str(sub.get("chat_id", "")).strip()
+                    recipients = {str(sub.get("chat_id") or "").strip() for sub in subs}
+                    recipients -= admin_ids | {""}
+                    delivered, failed, expired = 0, 0, 0
+                    for cid in sorted(recipients):
                         if expires and time.time() >= expires:
-                            break
-                        if not sub_cid or sub_cid in admin_ids:
+                            expired += 1
                             continue
-                        if chart_path and chart_cap and os.path.exists(str(chart_path)):
-                            try:
-                                self.send_photo(chart_path, caption=chart_cap, chat_id=sub_cid)
-                            except Exception as pe:
-                                logger.warning(f"Subscriber chart send failed for {sub_cid}: {pe}")
                         try:
-                            if self.send_message(sub_text, reply_markup=None, chat_id=sub_cid):
-                                sent_cnt += 1
-                        except Exception as me:
-                            logger.warning(f"Subscriber proposal send failed for {sub_cid}: {me}")
-                    logger.info(f"Subscriber read-only trade proposal broadcast delivered to {sent_cnt} subscriber(s).")
+                            if self.send_message(sub_text, reply_markup=None, chat_id=cid):
+                                delivered += 1
+                            else:
+                                failed += 1
+                        except Exception as exc:
+                            failed += 1
+                            logger.warning("Subscriber send failed (%s)", type(exc).__name__)
+                    self._last_signal_delivery = (
+                        f"{delivered}/{len(recipients)} accepted by Telegram · {failed} failed · {expired} expired")
+                    logger.info("Subscriber signals %s", self._last_signal_delivery)
+                    if chart_path and chart_cap and os.path.exists(str(chart_path)):
+                        for cid in recipients:
+                            if expires and time.time() >= expires:
+                                break
+                            try:
+                                self.send_photo(chart_path, caption=chart_cap, chat_id=cid)
+                            except Exception:
+                                logger.warning("Subscriber chart unavailable")
                 except Exception as sub_err:
-                    logger.warning(f"Subscriber proposal broadcast error: {sub_err}")
+                    self._last_signal_delivery = "Broadcast interrupted. Check Render logs."
+                    logger.warning("Subscriber proposal broadcast error (%s)", type(sub_err).__name__)
 
             threading.Thread(target=_broadcast_to_subscribers, daemon=True).start()
 
@@ -487,6 +519,9 @@ class TelegramConfirmationBot:
         direction = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
         divider = "━━━━━━━━━━━━━━━━━━━━━━"
         profile = "29-minute scalp" if scalp else "Regular"
+        readonly = not owner and spec.get("portfolio_full")
+        if readonly:
+            title = "📢 <b>READ-ONLY SIGNAL</b>\n<b>Portfolio full — no paper order placed.</b>"
         lines = [title]
         if score is not None:
             score = float(score)
@@ -569,7 +604,7 @@ class TelegramConfirmationBot:
                     lines.append(f"{prefix}<i>{safe(val, 140)}</i>")
         if owner or scalp:
             lines.append("")
-        if scalp:
+        if scalp and not readonly:
             lines.append("🛡️ <b>Automatic trailing</b> · starts at +1.2R")
             if not owner:
                 lines.append("Exit 29 minutes from original fill")
@@ -1474,7 +1509,7 @@ class TelegramConfirmationBot:
                     self.subscriber_manager.register_subscriber(
                         chat_id,
                         user_info=from_user,
-                        role="admin" if is_authorized else "guest"
+                        role="admin" if is_authorized else "guest", active=None
                     )
                 except Exception as se:
                     logger.debug(f"Subscriber auto-registration skipped: {se}")
@@ -1751,6 +1786,8 @@ class TelegramConfirmationBot:
                         if res.get("notified"):
                             # Detailed rejection or notification already dispatched directly to Telegram
                             pass
+                        elif status == "SIGNAL_ONLY":
+                            reply("Portfolio full — no paper order placed. Read-only signal already attempted.")
                         elif status == "SUCCESS":
                             exec_lev = str(res["leverage"])+"x" if res.get("leverage") else "leverage unavailable"
                             exec_side = str(res.get("side") or "").upper()
@@ -2000,7 +2037,6 @@ class TelegramConfirmationBot:
                 return
 
             try:
-                import json, os
                 from multiagent_team.adaptive_learning import AdaptiveLearningEngine
                 learner = AdaptiveLearningEngine()
                 sc = learner.memory.get("scorecard", {})
@@ -2317,10 +2353,17 @@ class TelegramConfirmationBot:
                 reply("⚠️ Subscriber manager unavailable.")
                 return
             counts = self.subscriber_manager.count_summary()
+            recipients = {str(row["chat_id"]).strip() for row in
+                          self.subscriber_manager.get_active_subscribers(topic="levels")} - {str(self.chat_id), ""}
+            delivery = getattr(self, "_last_signal_delivery", "No signal broadcast since restart")
+            env_enabled = "configured" if os.getenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", "").strip() else "empty"
             subs = self.subscriber_manager.load_subscribers()
             lines = [
                 "👥 <b>[DELTA AI SUBSCRIBER ANALYTICS]</b>",
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                f"• Signal recipients including environment IDs: <b>{len(recipients)}</b>",
+                f"• TELEGRAM_SUBSCRIBER_CHAT_IDS: {env_enabled}",
+                f"• Last signal: {delivery}",
                 f"• <b>Total Registered:</b> <b>{counts.get('total_registered', 0)}</b>",
                 f"• <b>Active Subscribers:</b> <b>{counts.get('active_total', 0)}</b>",
                 f"  ↳ Guests: <b>{counts.get('active_guests', 0)}</b> | Admins: <b>{counts.get('active_admins', 0)}</b>",

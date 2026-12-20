@@ -116,6 +116,8 @@ class TelegramSubscriberManager:
         """Mark a subscriber as inactive (unsubscribed)."""
         cid = str(chat_id).strip()
         subs = self.load_subscribers()
+        if cid not in subs and any(str(row["chat_id"]) == cid for row in self.get_active_subscribers()):
+            subs[cid] = {"chat_id": cid, "role":"guest"}
         if cid in subs:
             subs[cid]["active"] = False
             subs[cid]["unsubscribed_at"] = _get_current_ist_str()
@@ -147,8 +149,11 @@ class TelegramSubscriberManager:
             extra_raw = ",".join(
                 filter(None, [os.getenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", ""), os.getenv("TELEGRAM_CHANNEL_ID", "")])
             )
-            for raw_id in extra_raw.split(","):
-                ecid = raw_id.strip()
+            import re
+            for raw_id in re.split(r"[,;\s]+", extra_raw.strip("[]")):
+                ecid = raw_id.strip().strip(chr(34)+chr(39))
+                if not re.fullmatch(r"-?[0-9]+|@[a-zA-Z0-9_]+", ecid):
+                    continue
                 if ecid and ecid not in seen_cids:
                     seen_cids.add(ecid)
                     results.append({"chat_id": ecid, "role": "guest", "active": True, "news_enabled": True, "levels_enabled": True})

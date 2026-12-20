@@ -100,7 +100,18 @@ def candidate(o, symbol, end):
     price = delayed_limit(symbol,setup,d["c"][0],d["v"][0])
     if price is None:
         return None
-    trade = add_plan(o.client,plan(o,symbol,setup,price),end)
+    from .demo import positions, orders, protective, market_checks
+    trade = plan(o,symbol,setup,price)
+    active = positions(o.client)
+    if len(active) + sum(not protective(row) for row in orders(o.client)) >= 2:
+        qualify(o,trade)
+        market_checks(o,trade)
+        atr = float(trade["atr_14"])
+        require(atr > 0 and .4 <= round(abs(price-trade["stop_loss_price"])/atr, 2) <= 3, "ATR veto")
+        require(time.time()<end+150, "stale signal")
+        o.telegram_bot.portfolio_signal(trade)
+        raise Blocked("portfolio full · read-only")
+    trade = add_plan(o.client,trade,end)
     qualify(o,trade)
     validate(o,trade)
     return trade

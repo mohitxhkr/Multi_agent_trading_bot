@@ -103,8 +103,6 @@ def portfolio(o, symbol, parent=None):
                 dest[-1].update(entry_price=parent["price"])
     if parent:
         require(any(p["symbol"]==symbol for p in active), "parent closed")
-    require(len(active)+len(pending)<min(2,o.risk_manager.max_concurrent_positions),
-            "portfolio full")
     return active, pending
 
 

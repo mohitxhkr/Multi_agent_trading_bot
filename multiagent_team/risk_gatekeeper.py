@@ -295,31 +295,6 @@ class RiskGatekeeperAgent:
                         "reason": f"Active position already exists for symbol {symbol}."
                     }
 
-        crypto_symbols = ["BTC", "ETH", "SOL", "XRP", "DOGE", "ADA"]
-        is_crypto = any(c in symbol.upper() for c in crypto_symbols)
-        if is_crypto and not is_scale_in:
-            same_side_crypto = 0
-            for p in active_positions:
-                p_sym = p.get("symbol") or p.get("product_symbol") or ""
-                p_size = float(p.get("size", 0))
-                p_side = "buy" if p_size > 0 else "sell"
-                if any(c in p_sym.upper() for c in crypto_symbols) and p_side == side:
-                    same_side_crypto += 1
-
-            if same_side_crypto >= 2:
-                return {
-                    "gate_decision": "REJECTED",
-                    "reason": f"Correlated exposure limit reached ({same_side_crypto} active {side.upper()} crypto positions)."
-                }
-
-        # Check max_allowed_positions from exposure_posture
-        max_allowed = posture.get("max_allowed_positions", float('inf'))
-        if not is_scale_in and len(active_positions) >= max_allowed:
-            return {
-                "gate_decision": "REJECTED",
-                "reason": f"Position limit reached: {len(active_positions)} active positions, max allowed is {max_allowed}."
-            }
-
         # 3. Check Account Circuit Breaker
         cb_res = self.risk_manager.check_circuit_breaker(
             current_equity=total_usdt,

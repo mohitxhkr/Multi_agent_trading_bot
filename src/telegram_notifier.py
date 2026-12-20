@@ -422,17 +422,19 @@ class TelegramNotifier:
     ) -> bool:
         """Send celebratory alert when Take Profit target is achieved!"""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
-        pnl_line = f"+${realized_pnl:,.2f} USD (+{return_pct:.1f}%)"
+        pnl_line = f"${realized_pnl:+,.2f} USD"
+        if return_pct:
+            pnl_line += f" ({return_pct:+.1f}%)"
         message = (
             f"🎉 <b>[TAKE PROFIT TARGET HIT!]</b> 🏆\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
             f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"💰 <b>Profit Won:</b> 🟢 <b>{pnl_line}</b>\n"
-            f"⚖️ <b>Payout:</b> <b>+{r_multiple:.2f}R Reward</b>\n"
+            f"💰 <b>Net result:</b> <b>{pnl_line}</b>\n"
+            f"⚖️ <b>Payout:</b> <b>{r_multiple:+.2f}R Reward</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚡ <i>Profit banked successfully! Searching for next setup.</i>"
+            f"⚡ <i>Exit confirmed from exchange fills.</i>"
         )
         return self.send_message(message)
 
@@ -458,7 +460,7 @@ class TelegramNotifier:
             f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
             f"• <b>Realized Loss:</b> 🔴 <b>-${abs(realized_pnl):,.2f} USD</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🛡️ <i>Disciplined stop executed. Risk strictly bounded.</i>"
+            f"🛡️ <i>Stop confirmed from exchange fills.</i>"
         )
         return self.send_message(message)
 
@@ -502,13 +504,13 @@ class TelegramNotifier:
         """Send alert when position exits at Breakeven (0 downside risk)."""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
         message = (
-            f"🛡️ <b>[BREAKEVEN EXIT — ZERO RISK ACHIEVED]</b>\n"
+            f"🛡️ <b>[BREAKEVEN EXIT — NET RESULT]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
             f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
             f"• <b>Realized PnL:</b> 🟢 <b>${realized_pnl:+,.2f} USD</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚡ <i>Trade exited risk-free. Capital 100% intact!</i>"
+            f"⚡ <i>Exit confirmed from exchange fills.</i>"
         )
         return self.send_message(message)
 

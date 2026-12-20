@@ -275,14 +275,18 @@ class TelegramNotifier:
         symbol = trade_spec.get("symbol", "N/A")
         side = trade_spec.get("side", "").upper()
         emoji_dir = "🟢 LONG" if side == "BUY" else "🔴 SHORT"
-        entry = trade_spec.get("entry_price", 0.0)
-        sl = trade_spec.get("stop_loss_price", 0.0)
-        tp = trade_spec.get("take_profit_price", 0.0)
-        rr = trade_spec.get("reward_to_risk_ratio", 2.0)
+        entry = float(trade_spec.get("entry_price") or 0.0)
+        sl = float(trade_spec.get("stop_loss_price") or 0.0)
+        tp = float(trade_spec.get("take_profit_price") or 0.0)
+        rr = float(trade_spec.get("reward_to_risk_ratio") or trade_spec.get("planned_rr_ratio") or 2.0)
         contracts = trade_spec.get("contracts", 1)
-        leverage = trade_spec.get("leverage", 5)
-        strategy = trade_spec.get("strategy", "Technical Setup")
-        margin = trade_spec.get("required_margin_usd", 0.0)
+        leverage = trade_spec.get("leverage", 25)
+        strategy = trade_spec.get("strategy") or trade_spec.get("strategy_name") or "Technical Setup"
+        margin = float(trade_spec.get("required_margin_usd") or 0.0)
+        score = trade_spec.get("score")
+        score_line = f"• <b>Quality Score:</b> <b>{score}/100</b>\n" if score is not None else ""
+        sl_pct = (abs(entry - sl) / entry * 100.0) if (entry > 0 and sl > 0) else 0.0
+        sl_pct_str = f" ({sl_pct:.2f}%)" if sl_pct > 0 else ""
         thesis = trade_spec.get("thesis", "High probability edge verified.")
 
         message = (
@@ -290,14 +294,15 @@ class TelegramNotifier:
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• <b>Asset:</b> <code>{symbol}</code>\n"
             f"• <b>Direction:</b> <b>{emoji_dir}</b>\n"
+            f"{score_line}"
             f"• <b>Strategy:</b> <i>{strategy}</i>\n"
-            f"• <b>Leverage:</b> <code>{leverage}x</code>\n"
-            f"• <b>Contracts:</b> <code>{contracts}</code> (Margin: ~${margin:.2f})\n"
+            f"• <b>Leverage:</b> <code>{leverage}x Isolated</code>\n"
+            f"• <b>Contracts:</b> <code>{contracts}</code> (Margin: ~${margin:,.2f})\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📍 <b>Entry:</b> <code>${entry:,.2f}</code>\n"
-            f"🛑 <b>Stop Loss:</b> <code>${sl:,.2f}</code>\n"
-            f"🎯 <b>Take Profit:</b> <code>${tp:,.2f}</code>\n"
-            f"⚖️ <b>Reward/Risk:</b> <b>{rr:.2f} : 1</b>\n"
+            f"📍 <b>Entry:</b> <code>{fmt_p(entry)}</code>\n"
+            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>{sl_pct_str}\n"
+            f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"
+            f"⚖️ <b>Reward/Risk:</b> <b>1 : {rr:.1f}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💡 <i>{thesis}</i>\n"
             f"⚡ <i>Automated execution in progress...</i>"
@@ -315,22 +320,40 @@ class TelegramNotifier:
         side = trade_spec.get("side", "").upper()
         emoji_dir = "🟢 LONG" if side == "BUY" else "🔴 SHORT"
         contracts = trade_spec.get("contracts", 1)
-        entry = trade_spec.get("entry_price", 0.0)
-        sl = trade_spec.get("stop_loss_price", 0.0)
-        tp = trade_spec.get("take_profit_price", 0.0)
-        leverage = trade_spec.get("leverage", 25)
-        margin = trade_spec.get("required_margin_usd", 0.0)
-        risk = trade_spec.get("dollar_risk_usd", 0.0)
+        entry = float(exec_result.get("entry_price") or trade_spec.get("entry_price") or 0.0)
+        sl = float(trade_spec.get("stop_loss_price") or 0.0)
+        tp = float(trade_spec.get("take_profit_price") or 0.0)
+        leverage = exec_result.get("leverage") or trade_spec.get("leverage") or 25
+        margin = float(trade_spec.get("required_margin_usd") or 0.0)
+        risk = float(trade_spec.get("dollar_risk_usd") or 0.0)
+        rr = float(trade_spec.get("reward_to_risk_ratio") or trade_spec.get("planned_rr_ratio") or 2.0)
+        strategy = trade_spec.get("strategy") or trade_spec.get("strategy_name") or ""
+        strat_line = f"• <b>Setup:</b> <i>{str(strategy).replace('_', ' ').title()}</i>\n" if strategy else ""
+        order_id = exec_result.get("order_id")
+        sl_oid = exec_result.get("stop_loss_order_id")
+        tp_oid = exec_result.get("take_profit_order_id")
+        oid_parts = []
+        if order_id:
+            oid_parts.append(f"Order <code>#{order_id}</code>")
+        if sl_oid:
+            oid_parts.append(f"SL <code>#{sl_oid}</code>")
+        if tp_oid:
+            oid_parts.append(f"TP <code>#{tp_oid}</code>")
+        oid_line = f"• <b>IDs:</b> {' | '.join(oid_parts)}\n" if oid_parts else ""
+        sl_pct = (abs(entry - sl) / entry * 100.0) if (entry > 0 and sl > 0) else 0.0
+        sl_pct_str = f" ({sl_pct:.2f}%)" if sl_pct > 0 else ""
 
         message = (
             f"🚀 <b>[ORDER PLACED ON DELTA]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
+            f"{strat_line}"
+            f"{oid_line}"
             f"• <b>Size:</b> <code>{contracts} contracts</code> ({leverage}x Isolated | Margin: ~${margin:,.2f})\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📍 <b>Limit Entry:</b> <code>{fmt_p(entry)}</code>\n"
-            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code> (Risk: ${risk:,.2f})\n"
-            f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"
+            f"📍 <b>Entry:</b> <code>{fmt_p(entry)}</code>\n"
+            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>{sl_pct_str} (Risk: ${risk:,.2f})\n"
+            f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code> (1:{rr:.1f} R:R)\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🛡️ <i>Orderbook bracket active. Trailing Stop Sentinel engaged.</i>"
         )
@@ -351,6 +374,8 @@ class TelegramNotifier:
         """Send instant notification when a pending order is FILLED on the orderbook."""
         leverage_label = f"{leverage:g}x {leverage_source}" if leverage else "Leverage unavailable"
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
+        sl_pct = (abs(fill_price - sl) / fill_price * 100.0) if (fill_price > 0 and sl > 0) else 0.0
+        sl_pct_str = f" ({sl_pct:.2f}%)" if sl_pct > 0 else ""
         message = (
             f"⚡ <b>[ORDER FILLED &amp; POSITION ACTIVE]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -358,12 +383,29 @@ class TelegramNotifier:
             f"• <b>Fill Price:</b> <code>{fmt_p(fill_price)}</code>\n"
             f"• <b>Size:</b> <code>{contracts} contracts</code> ({leverage_label})\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>\n"
+            f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>{sl_pct_str}\n"
             f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🛡️ <i>Regular trailing starts at +1.2R. The stop depends on volatility.</i>"
         )
         return self.send_message(message)
+
+    @staticmethod
+    def _format_wallet_stats_footer(wallet: Optional[Dict[str, Any]], stats: Optional[Dict[str, Any]]) -> str:
+        parts = []
+        if isinstance(wallet, dict):
+            eq = wallet.get("equity") or wallet.get("total_equity") or wallet.get("balance")
+            if eq is not None:
+                try:
+                    parts.append(f"Equity: <b>${float(eq):,.2f}</b>")
+                except (ValueError, TypeError):
+                    pass
+        if isinstance(stats, dict) and stats:
+            wr = stats.get("win_rate_pct")
+            total = stats.get("total_trades")
+            if wr is not None and total:
+                parts.append(f"WR: <b>{float(wr):.1f}%</b> ({total} trades)")
+        return f"\n📌 {' · '.join(parts)}" if parts else ""
 
     def notify_take_profit_hit(
         self,
@@ -381,14 +423,15 @@ class TelegramNotifier:
         """Send celebratory alert when Take Profit target is achieved!"""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
         pnl_line = f"+${realized_pnl:,.2f} USD (+{return_pct:.1f}%)"
+        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"🎉 <b>[TAKE PROFIT TARGET HIT!]</b> 🏆\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
-            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
+            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 <b>Profit Won:</b> 🟢 <b>{pnl_line}</b>\n"
-            f"⚖️ <b>Payout:</b> <b>+{r_multiple:.2f}R Reward</b>\n"
+            f"⚖️ <b>Payout:</b> <b>+{r_multiple:.2f}R Reward</b>{footer}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⚡ <i>Profit banked successfully! Searching for next setup.</i>"
         )
@@ -409,12 +452,15 @@ class TelegramNotifier:
     ) -> bool:
         """Send alert when Stop Loss is hit, detailing capital preservation."""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
+        stage_line = f"• <b>Exit Stage:</b> <i>{exit_stage}</i>\n" if exit_stage else ""
+        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"🛑 <b>[STOP LOSS HIT — CAPITAL SAFE]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
-            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
-            f"• <b>Realized Loss:</b> 🔴 <b>-${abs(realized_pnl):,.2f} USD</b>\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
+            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
+            f"{stage_line}"
+            f"• <b>Realized Loss:</b> 🔴 <b>-${abs(realized_pnl):,.2f} USD</b> ({return_pct:+.1f}%){footer}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🛡️ <i>Disciplined stop executed. Risk strictly bounded.</i>"
         )
@@ -435,12 +481,13 @@ class TelegramNotifier:
     ) -> bool:
         """Send alert when position exits in locked green profit from trailing stop."""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
+        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"💰 <b>[PROFIT SECURED — TRAILING EXIT]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
-            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
-            f"• <b>Realized PnL:</b> 🟢 <b>+${realized_pnl:,.2f} USD</b> (+{return_pct:.1f}% | +{r_multiple:.2f}R)\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
+            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
+            f"• <b>Realized PnL:</b> 🟢 <b>+${realized_pnl:,.2f} USD</b> (+{return_pct:.1f}% | +{r_multiple:.2f}R){footer}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🎉 <i>Exit confirmed from exchange fills.</i>"
         )
@@ -459,12 +506,13 @@ class TelegramNotifier:
     ) -> bool:
         """Send alert when position exits at Breakeven (0 downside risk)."""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
+        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"🛡️ <b>[BREAKEVEN EXIT — ZERO RISK ACHIEVED]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
-            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
-            f"• <b>Realized PnL:</b> 🟢 <b>+${realized_pnl:,.2f} USD</b> (Fees Covered)\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
+            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
+            f"• <b>Realized PnL:</b> 🟢 <b>${realized_pnl:+,.2f} USD</b> (Fees Covered){footer}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⚡ <i>Trade exited risk-free. Capital 100% intact!</i>"
         )
@@ -478,7 +526,7 @@ class TelegramNotifier:
             f"• <b>Drawdown:</b> <code>{drawdown_pct:.2f}%</code>\n"
             f"• <b>Reason:</b> <i>{reason}</i>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🛑 <i>New trades paused to protect capital.</i>"
+            f"🛑 <i>New trades paused to protect capital. Use <code>/status</code> or <code>/resume</code>.</i>"
         )
         return self.send_message(message)
 

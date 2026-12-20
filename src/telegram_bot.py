@@ -510,9 +510,13 @@ class TelegramConfirmationBot:
         sl = float(prices.get("stop_loss_price") or prices.get("stop_loss") or 0)
         tp = float(prices.get("take_profit_price") or prices.get("take_profit") or 0)
         rr = abs(tp-entry)/abs(entry-sl) if entry!=sl else 0
+        sl_pct = (abs(entry - sl) / entry * 100.0) if (entry > 0 and sl > 0) else 0.0
+        tp_pct = (abs(tp - entry) / entry * 100.0) if (entry > 0 and tp > 0) else 0.0
+        sl_pct_str = f" ({sl_pct:.2f}%)" if sl_pct > 0 else ""
+        tp_pct_str = f" ({tp_pct:.2f}%)" if tp_pct > 0 else ""
         order_lines = [f"📍 <b>Entry:</b> <code>${entry:,.2f}</code>",
-                       f"🛑 <b>Stop Loss:</b> <code>${sl:,.2f}</code>",
-                       f"🎯 <b>Take Profit:</b> <code>${tp:,.2f}</code>"]
+                       f"🛑 <b>Stop Loss:</b> <code>${sl:,.2f}</code>{sl_pct_str}",
+                       f"🎯 <b>Take Profit:</b> <code>${tp:,.2f}</code>{tp_pct_str}"]
         if owner and assessment:
             lines.append(f"<i>Est. net R:R 1:{assessment['net_rr']:.2f} · before funding</i>")
         if owner and signal and signal.get("entry_price") not in (None, entry):
@@ -544,7 +548,25 @@ class TelegramConfirmationBot:
             if spec.get("contract_value") and qty:
                 gross = qty * float(spec["contract_value"]) * abs(tp-entry)
                 lines.append(f"💰 <b>Gross Reward:</b> ${gross:,.2f} USD")
+        if owner:
+            posture = spec.get("exposure_posture") or {}
+            if isinstance(posture, dict) and posture:
+                p_bits = [safe(posture[k], 24) for k in ("posture", "direction_bias") if posture.get(k)]
+                if posture.get("max_allowed_positions") is not None:
+                    p_bits.append(f"Max Pos: {posture['max_allowed_positions']}")
+                if p_bits:
+                    lines.append(f"• <b>Posture:</b> <code>{' | '.join(p_bits)}</code>")
         lines.extend([divider, f"⚖️ <b>Risk to Reward Ratio:</b> <b>1 : {rr:.2f}</b> · before costs", *order_lines])
+        conf = spec.get("confluence") or {}
+        if isinstance(conf, dict):
+            extra = [
+                ("🕳️ <b>FVG:</b> ", conf.get("fvg_detail")),
+                ("🌊 <b>Order Flow:</b> ", conf.get("order_flow_detail")),
+                ("🕒 <b>Session:</b> ", conf.get("session_detail")),
+            ]
+            for prefix, val in extra:
+                if val:
+                    lines.append(f"{prefix}<i>{safe(val, 140)}</i>")
         if owner or scalp:
             lines.append("")
         if scalp:

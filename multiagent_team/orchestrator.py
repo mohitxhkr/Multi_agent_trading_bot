@@ -599,6 +599,34 @@ class MultiAgentTradingOrchestrator:
                 )
         return None
 
+    @staticmethod
+    def _confirmed_sweep_for_side(analysis, side):
+        from multiagent_team.strategy_agent import confirmed_sweep
+        if side not in ("buy", "sell") or not isinstance(analysis, dict):
+            return False
+        intraday = (analysis.get("macro_15m") or {}).get("liquidity") or {}
+        hourly = analysis.get("liquidity") or {}
+        return any(confirmed_sweep(data, side) for data in (intraday, hourly) if isinstance(data, dict))
+
+    def _filter_posture_candidates(self, candidates, posture, scan_results):
+        """Apply portfolio restrictions, retaining the confirmed sweep exception."""
+        eligible, rejected = [], {}
+        assets = (scan_results or {}).get("symbols_data") or {}
+        for candidate in candidates:
+            symbol, side = candidate["symbol"], candidate["side"]
+            veto = self._check_exposure_posture_gate(posture, symbol=symbol, side=side)
+            label = " ".join(str(candidate.get(k) or "").upper() for k in ("strategy_name", "setup_type"))
+            sweep = any(name in label for name in ("SWEEP", "TRAP", "REVERSAL"))
+            if (veto and veto[0] == "DIRECTION_BIAS_VETO" and sweep
+                    and not candidate.get("is_scale_in")
+                    and self._confirmed_sweep_for_side(assets.get(symbol), side)):
+                veto = None
+            if veto:
+                rejected[symbol] = veto
+            else:
+                eligible.append(candidate)
+        return eligible, rejected
+
     def _build_scale_in_candidate(
         self,
         position: Dict[str, Any],
@@ -1462,33 +1490,10 @@ class MultiAgentTradingOrchestrator:
                     (reason or {}).get("reason", "Missing or invalid market data"),
                     quote_issue=symbols_data.get(symbol, {}).get("quote_issue"))
 
-        # Directional bias filter (Allow verified Liquidity Sweep Reversals to trade against the prior trend)
-        def _is_sweep_rev(cand: Dict[str, Any]) -> bool:
-            s_name = str(cand.get("strategy_name") or "").upper()
-            s_type = str(cand.get("setup_type") or "").upper()
-            return any(k in s_name for k in ("SWEEP", "TRAP", "REVERSAL")) or "SWEEP" in s_type
-
-        direction_bias = posture_data.get("direction_bias", "BOTH")
-        if direction_bias == "SHORTS_ONLY" and candidates:
-            shorts_only = [c for c in candidates if c.get("side") == "sell" or _is_sweep_rev(c)]
-            if len(shorts_only) < len(candidates):
-                print(f"   🧭 [{posture_data['posture']}] Filtered out trend longs. Enforcing SHORTS_ONLY (sweep reversals permitted).")
-            candidates = shorts_only
-        elif direction_bias == "LONGS_ONLY" and candidates:
-            longs_only = [c for c in candidates if c.get("side") == "buy" or _is_sweep_rev(c)]
-            if len(longs_only) < len(candidates):
-                print(f"   🧭 [{posture_data['posture']}] Filtered out trend shorts. Enforcing LONGS_ONLY (sweep reversals permitted).")
-            candidates = longs_only
-
-        # Defensive caution filter
-        if posture_data.get("posture") in ["DEFENSIVE_CAUTION", "RECOVERY_POSTURE"] and candidates:
-            tier1_only = [c for c in candidates if c.get("symbol") in ENTRY_SYMBOLS]
-            if len(tier1_only) < len(candidates):
-                print(f"   🛡️ [{posture_data['posture']}] Filtered out altcoin setups. Focusing strictly on Tier-1 Core.")
-            candidates = tier1_only
-
-        for removed in accepted.difference(c["symbol"] for c in candidates):
-            self.system_monitor.record_trade_rejection("POSTURE_FILTER", removed, direction_bias)
+        # Use the same portfolio posture rules for automatic and on-demand scans.
+        candidates, posture_rejections = self._filter_posture_candidates(candidates, posture_data, scan_results)
+        for removed, (code, reason) in posture_rejections.items():
+            self.system_monitor.record_trade_rejection(code, removed, reason)
         # Automated Scale-In ("Adding to Winner") Detection:
         # If an active position is currently in profit, prioritize scale-in proposal!
         for pos in ([] if account_block else active_pos_list):
@@ -1901,6 +1906,43 @@ class MultiAgentTradingOrchestrator:
             return orders[0]
         return dict(orders[0], executions=orders, notified=True)
 
+    @staticmethod
+    def _requested_add(symbol, side, analysis, cur_mark, pos_match):
+        """Keep the same on-demand scale-in bracket for targeted and portfolio scans."""
+        atr = float((analysis.get("macro_15m") or {}).get("atr_14") or analysis.get("atr_14") or (cur_mark * 0.006))
+        vwap = float(analysis.get("vwap") or cur_mark)
+        from src.technical_analysis import round_price
+        sl_dist = min(atr * 1.1, cur_mark * 0.0085) if atr > 0 else (cur_mark * 0.0075)
+        sl = round_price(cur_mark - sl_dist) if side == "buy" else round_price(cur_mark + sl_dist)
+        tp = round_price(cur_mark + (sl_dist * 2.5)) if side == "buy" else round_price(cur_mark - (sl_dist * 2.5))
+        rr = 2.5
+        return {
+            "symbol": symbol,
+            "side": side,
+            "entry_price": cur_mark,
+            "stop_loss_price": sl,
+            "take_profit_price": tp,
+            "planned_rr_ratio": rr,
+            "strategy_name": f"ScaleIn_Pyramid_{side.upper()}",
+            "thesis": f"🔥 [SCALE-IN: ADDING TO WINNER] 15m {side.upper()} @ VWAP ${vwap:,.2f}",
+            "score": 92,
+            "conviction_tier": "SCALE_IN_WINNER",
+            "atr_14": atr,
+            "spread_pct": float(analysis.get("spread_pct") or 0.02),
+            "is_scale_in": True,
+            "scale_in_parent": {
+                "existing_size": abs(float(pos_match.get("size", 0))),
+                "entry_price": float(pos_match.get("entry_price", cur_mark)),
+                "unrealized_pnl": float(pos_match.get("unrealized_pnl", 0.0)),
+                "side": side
+            } if pos_match else {},
+            "confluence": {
+                "vwap_detail": f"Mark: ${cur_mark:,.2f} | 15m VWAP: ${vwap:,.2f} | ATR: ${atr:,.2f}",
+                "liquidity_detail": f"Targeting 1:{rr:.1f} R:R Scale-In",
+                "macd_detail": f"15m {side.upper()} Continuation"
+            },
+        }
+
     def propose_on_demand_trade(
         self,
         symbol: Optional[str] = None,
@@ -1983,87 +2025,80 @@ class MultiAgentTradingOrchestrator:
                         "notified": True
                     }
         else:
-            # No specific symbol requested (/trade):
-            # Priority 1: If an active position is profitable, propose scale-in opportunity immediately!
-            scale_candidate = None
-            for s in self.symbols:
-                pm = next((p for p in raw_positions if str(p.get("symbol") or p.get("product_symbol") or "").upper() == s), None)
-                if pm and float(pm.get("unrealized_pnl", 0.0)) > 0:
-                    scale_candidate = s
-                    is_scale_in = True
-                    break
+            # Keep both symbols in the breadth calculation, even if one is already held.
+            available = [sym for sym in self.symbols if sym not in active_pos_symbols]
+            scan_results = self.regime_analyst.scan_universe(self.symbols, resolution="15") or {}
+            assets = scan_results.get("symbols_data") or {}
+            try:
+                posture_data = self.exposure_coach.evaluate_market_posture(
+                    scan_results=scan_results, active_positions_count=len(active_pos_symbols),
+                    sentiment_report=sentiment_report)
+                if not isinstance(posture_data, dict) or not posture_data:
+                    raise ValueError("Missing exposure assessment")
+            except Exception as exc:
+                logger.warning("Exposure check failed (%s)", type(exc).__name__)
+                reason = "Cannot verify market exposure. Please retry."
+                self.notify_telegram_rejection("PORTFOLIO", reason, "EXPOSURE_UNAVAILABLE", chat_id=chat_id)
+                return {"status":"REJECTED","code":"EXPOSURE_UNAVAILABLE","reason":reason,"notified":True}
+            if posture_data.get("cash_priority"):
+                reason = posture_data.get("rationale") or "Cash priority active."
+                self.notify_telegram_rejection("PORTFOLIO", reason, "CASH_PRIORITY", chat_id=chat_id)
+                return {"status":"REJECTED","code":"CASH_PRIORITY","reason":reason,"notified":True}
 
-            if scale_candidate:
-                symbol = scale_candidate
-                logger.info(f"Orchestrator: Selected active winning position {symbol} for scale-in evaluation.")
-            else:
-                available = [s for s in self.symbols if s not in active_pos_symbols]
-                if not available:
-                    reason = f"Active positions already exist on all core assets ({', '.join(active_pos_symbols)}). Use /close <symbol> to free up an asset."
-                    code = "ALL_ASSETS_HAVE_POSITIONS"
-                    self.notify_telegram_rejection("PORTFOLIO", reason, code, chat_id=chat_id)
-                    return {
-                        "status": "REJECTED",
-                        "code": code,
-                        "reason": reason,
-                        "notified": True
-                    }
+            direction_bias = posture_data.get("direction_bias", "BOTH")
+            fresh_scan = dict(scan_results, symbols_data={sym: assets[sym] for sym in available if sym in assets})
+            detected = self.strategy_agent.find_best_candidates(fresh_scan)
+            candidates = [c for c in detected if c.get("symbol") in available
+                          and (not side or c.get("side") == side.lower())]
+            candidates = self._apply_trend_orderflow_gate(candidates, scan_results, allow_scale_in=False)
+            candidates, posture_rejections = self._filter_posture_candidates(candidates, posture_data, scan_results)
+            # A recent proposal affects ordering only. Actual trade cooldowns stay in Risk Gatekeeper.
+            cooldowns = self._get_proposal_cooldowns()
+            now_t = time.time()
+            candidates.sort(key=lambda c: now_t - cooldowns.get(c["symbol"], 0) < 900)
+            for pos in raw_positions:
+                sym = (pos.get("product_symbol") or pos.get("symbol")).upper()
+                raw = assets.get(sym)
+                if not raw or sym not in self.symbols or raw.get("error") or raw.get("quote_valid") is False:
+                    continue
+                add_side = "buy" if float(pos["size"]) > 0 else "sell"
+                if side and add_side != side.lower():
+                    continue
+                if self._check_exposure_posture_gate(posture_data, sym, add_side) or self._is_counter_trend_direction(add_side, raw):
+                    continue
+                if raw.get("regime", "UNKNOWN") in ("RANGING", "LOW_VOLATILITY", "TRANSITIONAL", "UNKNOWN", "RANGING_CHOP"):
+                    continue
+                try:
+                    pnl = float(pos.get("unrealized_pnl") or 0)
+                    mark = float(raw.get("mark_price") or raw.get("current_price") or 0)
+                    if math.isfinite(pnl) and pnl > 0 and math.isfinite(mark) and mark > 0:
+                        candidates.append(self._requested_add(sym, add_side, raw, mark, pos))
+                except (TypeError, ValueError, ArithmeticError):
+                    logger.warning("Invalid scale-in data for %s", sym)
 
-                cooldowns = self._get_proposal_cooldowns()
-                now_t = time.time()
-                # Prioritize symbols not proposed or rejected in the last 15 minutes (900s)
-                fresh_available = [s for s in available if (now_t - cooldowns.get(s, 0)) >= 900]
-                scan_targets = fresh_available if fresh_available else available
+            if not candidates:
+                rej_notes = []
+                for sym_a in available:
+                    if sym_a in posture_rejections:
+                        code, detail = posture_rejections[sym_a]
+                        rej_notes.append(f"{sym_a}: {code} ({detail})")
+                        continue
+                    ed_rej = self._trend_orderflow_rejections.get(sym_a)
+                    if ed_rej:
+                        rej_notes.append(f"{sym_a}: {ed_rej.get('gate')} ({ed_rej.get('reason')})")
+                        continue
+                    rej = self.strategy_agent.get_last_rejection(sym_a)
+                    if rej:
+                        rej_notes.append(f"{sym_a}: {rej.get('gate')} ({rej.get('reason')})")
+                reason = (
+                    "; ".join(rej_notes[:2])
+                    if rej_notes
+                    else f"No trend-aligned high-probability setup qualified across {', '.join(self.symbols)} (Bias: {direction_bias})."
+                )
+                self.notify_telegram_rejection("PORTFOLIO", reason, "NO_SETUPS_FOUND", chat_id=chat_id)
+                return {"status": "REJECTED", "code": "NO_SETUPS_FOUND", "reason": reason, "notified": True}
 
-                logger.info(f"Orchestrator: Running full multi-agent trend & edge scan across {scan_targets} for /trade...")
-                scan_results = self.regime_analyst.scan_universe(scan_targets, resolution="15") or {}
-                direction_bias = "BOTH"
-                if hasattr(self, "exposure_coach"):
-                    try:
-                        posture_data = self.exposure_coach.evaluate_market_posture(
-                            scan_results=scan_results,
-                            active_positions_count=len(active_pos_symbols),
-                            sentiment_report=sentiment_report,
-                        ) or {}
-                        direction_bias = posture_data.get("direction_bias", "BOTH")
-                    except Exception:
-                        posture_data = {}
-
-                if posture_data.get("cash_priority"):
-                    reason = posture_data.get("rationale") or "Market breadth broken / choppy (Cash Priority active)."
-                    self.notify_telegram_rejection("PORTFOLIO", reason, "CASH_PRIORITY", chat_id=chat_id)
-                    return {"status": "REJECTED", "code": "CASH_PRIORITY", "reason": reason, "notified": True}
-
-                candidates = self.strategy_agent.find_best_candidates(scan_results)
-                candidates = [c for c in candidates if c.get("symbol") in scan_targets]
-                if side:
-                    candidates = [c for c in candidates if c.get("side") == side.lower()]
-                candidates = self._apply_trend_orderflow_gate(candidates, scan_results, allow_scale_in=True)
-                if candidates and posture_data:
-                    candidates = [
-                        c for c in candidates
-                        if self._check_exposure_posture_gate(posture_data, symbol=c.get("symbol"), side=c.get("side")) is None
-                    ]
-
-                if not candidates:
-                    rej_notes = []
-                    for sym_a in available:
-                        ed_rej = self._trend_orderflow_rejections.get(sym_a)
-                        if ed_rej:
-                            rej_notes.append(f"{sym_a}: {ed_rej.get('gate')} ({ed_rej.get('reason')})")
-                            continue
-                        rej = self.strategy_agent.get_last_rejection(sym_a)
-                        if rej:
-                            rej_notes.append(f"{sym_a}: {rej.get('gate')} ({rej.get('reason')})")
-                    reason = (
-                        "; ".join(rej_notes[:2])
-                        if rej_notes
-                        else f"No trend-aligned high-probability setup qualified across {', '.join(available)} (Bias: {direction_bias})."
-                    )
-                    self.notify_telegram_rejection("PORTFOLIO", reason, "NO_SETUPS_FOUND", chat_id=chat_id)
-                    return {"status": "REJECTED", "code": "NO_SETUPS_FOUND", "reason": reason, "notified": True}
-
-                return self._review_scan(candidates, scan_results, posture_data, sentiment_report, chat_id)
+            return self._review_scan(candidates, scan_results, posture_data, sentiment_report, chat_id)
 
         if not symbol:
             symbol = "BTCUSD"
@@ -2119,7 +2154,7 @@ class MultiAgentTradingOrchestrator:
                 self.notify_telegram_rejection(symbol, reason, code, chat_id=chat_id)
                 return {"status": "FAILED", "code": code, "reason": reason, "notified": True}
 
-            if not posture_data and hasattr(self, "exposure_coach") and len(self.symbols) >= 2:
+            if not posture_data and hasattr(self, "exposure_coach"):
                 try:
                     uni_scan = self.regime_analyst.scan_universe(self.symbols, resolution="15")
                     if isinstance(uni_scan, dict) and uni_scan.get("symbols_data"):
@@ -2128,14 +2163,23 @@ class MultiAgentTradingOrchestrator:
                             active_positions_count=len(active_pos_symbols),
                             sentiment_report=sentiment_report,
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Exposure assessment unavailable (%s)", type(exc).__name__)
+
+            if not posture_data:
+                reason = "Cannot verify market exposure. Please retry."
+                self.notify_telegram_rejection(symbol, reason, "EXPOSURE_UNAVAILABLE", chat_id=chat_id)
+                return {"status":"REJECTED","code":"EXPOSURE_UNAVAILABLE","reason":reason,"notified":True}
 
             if is_scale_in:
                 pos_match = next((p for p in raw_positions if str(p.get("symbol") or p.get("product_symbol") or "").upper() == symbol), None)
                 if pos_match:
                     existing_size = float(pos_match.get("size", 0))
-                    side = "buy" if existing_size > 0 else "sell"
+                    position_side = "buy" if existing_size > 0 else "sell"
+                    if side and side.lower() != position_side:
+                        return {"status":"REJECTED", "code":"POSITION_DIRECTION_MISMATCH",
+                                "reason":"An add must match the existing position direction."}
+                    side = position_side
 
                 # Enforce same regime, 1H/4H/1D trend, and Exposure Coach gates as automatic & /trade
                 regime_upper = str(analysis.get("regime") or "").upper()
@@ -2157,39 +2201,7 @@ class MultiAgentTradingOrchestrator:
                     self.notify_telegram_rejection(symbol, posture_veto[1], posture_veto[0], chat_id=chat_id)
                     return {"status": "REJECTED", "code": posture_veto[0], "reason": posture_veto[1], "notified": True}
 
-                atr = float((analysis.get("macro_15m") or {}).get("atr_14") or analysis.get("atr_14") or (cur_mark * 0.006))
-                vwap = float(analysis.get("vwap") or cur_mark)
-                from src.technical_analysis import round_price
-                sl_dist = min(atr * 1.1, cur_mark * 0.0085) if atr > 0 else (cur_mark * 0.0075)
-                sl = round_price(cur_mark - sl_dist) if side == "buy" else round_price(cur_mark + sl_dist)
-                tp = round_price(cur_mark + (sl_dist * 2.5)) if side == "buy" else round_price(cur_mark - (sl_dist * 2.5))
-                rr = 2.5
-                candidate = {
-                    "symbol": symbol,
-                    "side": side,
-                    "entry_price": cur_mark,
-                    "stop_loss_price": sl,
-                    "take_profit_price": tp,
-                    "planned_rr_ratio": rr,
-                    "strategy_name": f"ScaleIn_Pyramid_{side.upper()}",
-                    "thesis": f"🔥 [SCALE-IN: ADDING TO WINNER] 15m {side.upper()} @ VWAP ${vwap:,.2f}",
-                    "score": 92,
-                    "conviction_tier": "SCALE_IN_WINNER",
-                    "atr_14": atr,
-                    "spread_pct": float(analysis.get("spread_pct") or 0.02),
-                    "is_scale_in": True,
-                    "scale_in_parent": {
-                        "existing_size": abs(float(pos_match.get("size", 0))),
-                        "entry_price": float(pos_match.get("entry_price", cur_mark)),
-                        "unrealized_pnl": float(pos_match.get("unrealized_pnl", 0.0)),
-                        "side": side
-                    } if pos_match else {},
-                    "confluence": {
-                        "vwap_detail": f"Mark: ${cur_mark:,.2f} | 15m VWAP: ${vwap:,.2f} | ATR: ${atr:,.2f}",
-                        "liquidity_detail": f"Targeting 1:{rr:.1f} R:R Scale-In",
-                        "macd_detail": f"15m {side.upper()} Continuation"
-                    },
-                }
+                candidate = self._requested_add(symbol, side, analysis, cur_mark, pos_match)
                 self._attach_zones(candidate,analysis)
                 tm_res = self._screen_history(candidate, candles_15m, candles_1h, candles_5m=analysis.get("_raw_candles_5m")) or {}
                 candidate["time_machine"] = tm_res
@@ -2206,6 +2218,9 @@ class MultiAgentTradingOrchestrator:
                     return {"status": "REJECTED", "code": "COUNTER_TREND_VETO", "reason": reason, "notified": True}
 
                 pre_posture_veto = self._check_exposure_posture_gate(posture_data, symbol=symbol, side=side)
+                if (pre_posture_veto and pre_posture_veto[0] == "DIRECTION_BIAS_VETO"
+                        and self._confirmed_sweep_for_side(analysis, side)):
+                    pre_posture_veto = None
                 if pre_posture_veto:
                     self.notify_telegram_rejection(symbol, pre_posture_veto[1], pre_posture_veto[0], chat_id=chat_id)
                     return {"status": "REJECTED", "code": pre_posture_veto[0], "reason": pre_posture_veto[1], "notified": True}
@@ -2238,7 +2253,9 @@ class MultiAgentTradingOrchestrator:
                     }
                     self.notify_telegram_rejection(symbol, ed_rej["reason"], ed_rej["gate"], chat_id=chat_id)
                     return {"status": "REJECTED", "code": ed_rej["gate"], "reason": ed_rej["reason"], "notified": True}
-                post_posture_veto = self._check_exposure_posture_gate(posture_data, symbol=symbol, side=side)
+                _, posture_rejections = self._filter_posture_candidates(
+                    [candidate], posture_data, {"symbols_data": {symbol: analysis}})
+                post_posture_veto = posture_rejections.get(symbol)
                 if post_posture_veto:
                     self.notify_telegram_rejection(symbol, post_posture_veto[1], post_posture_veto[0], chat_id=chat_id)
                     return {"status": "REJECTED", "code": post_posture_veto[0], "reason": post_posture_veto[1], "notified": True}
@@ -2287,7 +2304,7 @@ class MultiAgentTradingOrchestrator:
             reviewed.add(symbol)
             candidate["time_machine"] = history
             last = self._review_candidate(candidate, c15 or {}, c1h or {}, posture_data,
-                                          sentiment_report, chat_id, False, orders)
+                                          sentiment_report, chat_id, bool(candidate.get("is_scale_in")), orders)
             if last["status"] == "SUCCESS":
                 orders.append(last)
             elif last["status"] == "FAILED":

@@ -253,6 +253,10 @@ class TestTrendAndWinRateGates(unittest.TestCase):
         orch = MultiAgentTradingOrchestrator(client=mock_client, symbols=["BTCUSD"], interactive=False)
         orch.emergency_controller.is_halted = MagicMock(return_value=(False, ""))
         orch.notify_telegram_rejection = MagicMock()
+        orch._collect_news_sentiment_safe = MagicMock(return_value=None)
+        orch.regime_analyst.scan_universe = MagicMock(return_value={"symbols_data": {"BTCUSD": {}}})
+        orch.exposure_coach.evaluate_market_posture = MagicMock(return_value={
+            "cash_priority": False, "direction_bias": "BOTH", "posture": "MODERATE_SELECTIVE"})
 
         # 1. Counter-trend buy request in bearish trend must be rejected
         res_ct = orch.propose_on_demand_trade(symbol="BTCUSD", side="buy", chat_id="123")
@@ -352,6 +356,10 @@ class TestTrendAndWinRateGates(unittest.TestCase):
         orch = MultiAgentTradingOrchestrator(client=mock_client, symbols=["BTCUSD"], interactive=False)
         orch.emergency_controller.is_halted = MagicMock(return_value=(False, ""))
         orch.notify_telegram_rejection = MagicMock()
+        orch._collect_news_sentiment_safe = MagicMock(return_value=None)
+        orch.regime_analyst.scan_universe = MagicMock(return_value={"symbols_data": {"BTCUSD": {}}})
+        orch.exposure_coach.evaluate_market_posture = MagicMock(return_value={
+            "cash_priority": False, "direction_bias": "BOTH", "posture": "MODERATE_SELECTIVE"})
         orch.regime_analyst.analyze_symbol = MagicMock(
             return_value={
                 "symbol": "BTCUSD",

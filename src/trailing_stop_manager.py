@@ -38,6 +38,32 @@ class TrailingStopManager:
         self.learner = learner
         self.state: Dict[str, Any] = self._load_state()
         self.level_dispatch = None
+        from collections import deque
+        from threading import Lock
+        self._alerts = deque(maxlen=100)
+        self._monitor_lock = Lock()
+
+    def owner_alert(self, send, *args, **kwargs):
+        """Retry failed owner notifications independently of exchange actions."""
+        if not self._deliver_owner(send, args, kwargs):
+            self._alerts.append((send, args, kwargs, 2))
+
+    @staticmethod
+    def _deliver_owner(send, args, kwargs):
+        try:
+            if send(*args, **kwargs) is not False:
+                return True
+        except Exception:
+            logger.warning("Owner alert raised an exception", exc_info=True)
+        logger.warning("Owner notification delivery failed")
+        return False
+
+    def _retry_owner(self, count):
+        for _ in range(min(count, 3)):
+            send, args, kwargs, remaining = self._alerts.popleft()
+            if not self._deliver_owner(send, args, kwargs) and remaining > 1:
+                self._alerts.append((send, args, kwargs, remaining - 1))
+
 
     def _load_state(self) -> Dict[str, Any]:
         if os.path.exists(self.state_file):
@@ -272,6 +298,18 @@ class TrailingStopManager:
         Inspect all open positions on Delta Exchange and trail Stop Losses if milestones reached.
         Detects order fills, Take Profit hits, and Stop Loss exits automatically.
         """
+        if not self._monitor_lock.acquire(blocking=False):
+            return []
+        retry_count = len(self._alerts)
+        try:
+            return self._monitor_once()
+        finally:
+            try:
+                self._retry_owner(retry_count)
+            finally:
+                self._monitor_lock.release()
+
+    def _monitor_once(self):
         positions_res = self.client.get_positions()
         active_positions = verified_positions(positions_res)
         if active_positions is None:
@@ -293,6 +331,9 @@ class TrailingStopManager:
             if not settled:
                 if not pos_state.get("pending_exit"):
                     pos_state["pending_exit"] = True
+                    if pos_state.get("fill_notified"):
+                        self.owner_alert(self.telegram.send_message,
+                            f"⏳ {sym} no longer appears in open positions. Waiting for verified fills and costs before reporting P&amp;L and learning.")
                     logger.warning("Pending exit for %s. Awaiting matching fills and costs.", sym)
                     self._save_state()
                 continue
@@ -343,7 +384,7 @@ class TrailingStopManager:
 
             # Dispatch rich Telegram notification!
             if is_tp:
-                self.telegram.notify_take_profit_hit(
+                self.owner_alert(self.telegram.notify_take_profit_hit,
                     symbol=sym,
                     side=side,
                     entry_price=entry_p,
@@ -356,7 +397,7 @@ class TrailingStopManager:
                     stats=stats
                 )
             elif is_profit_trailing:
-                self.telegram.notify_profit_trailing_exit(
+                self.owner_alert(self.telegram.notify_profit_trailing_exit,
                     symbol=sym,
                     side=side,
                     entry_price=entry_p,
@@ -369,7 +410,7 @@ class TrailingStopManager:
                     stats=stats
                 )
             elif is_be:
-                self.telegram.notify_breakeven_exit(
+                self.owner_alert(self.telegram.notify_breakeven_exit,
                     symbol=sym,
                     side=side,
                     entry_price=entry_p,
@@ -381,7 +422,7 @@ class TrailingStopManager:
                 )
             elif is_stop:
                 stage_label = "Initial Protective Stop Loss" if pos_state.get("stage", 0) == 0 else f"Trailing Stop (Stage {pos_state.get('stage')})"
-                self.telegram.notify_stop_loss_hit(
+                self.owner_alert(self.telegram.notify_stop_loss_hit,
                     symbol=sym,
                     side=side,
                     entry_price=entry_p,
@@ -395,8 +436,9 @@ class TrailingStopManager:
                 )
 
             else:
-                self.telegram.send_message(f"{sym} closed at {exit_price:.4f}. Net result ${pnl:+.2f}.")
+                self.owner_alert(self.telegram.send_message, f"{sym} closed at {exit_price:.4f}. Net result ${pnl:+.2f}.")
 
+            self._send_levels(f"🏁 <b>{sym} · Closed</b>\n{exit_reason.replace('_', ' ')} · Exit ${exit_price:,.2f}\n<i>Read only</i>")
             logger.info(f"Position closed for {sym}: {exit_reason} @ ${exit_price} (PnL: ${pnl:.2f})")
 
             # ---------------------------------------------------------
@@ -416,8 +458,8 @@ class TrailingStopManager:
                     trade_spec=pos_state
                 )
                 reflection_msg = learner.format_telegram_reflection(reflection_res)
-                self.telegram.send_message(reflection_msg)
-                logger.info(f"✅ Dispatched automated post-trade reflection for {sym} to Telegram.")
+                self.owner_alert(self.telegram.send_message, reflection_msg)
+                logger.info(f"Prepared post-trade reflection for {sym} to Telegram.")
             except Exception as e:
                 logger.error(f"Error during adaptive learning reflection: {e}")
 
@@ -434,11 +476,14 @@ class TrailingStopManager:
             return []
 
         # Fetch open orders to match bracket SL/TP orders
-        open_orders_res = self.client.get_open_orders()
+        open_orders_res = self.client.get_open_orders(include_pending=True)
         if not open_orders_res.get("success") or not isinstance(open_orders_res.get("result"), list):
             logger.warning("Order list unavailable. Skipping bracket changes.")
             return []
         open_orders = open_orders_res["result"]
+        if (open_orders_res.get("meta") or {}).get("after") or len(open_orders) >= 100:
+            logger.warning("Incomplete order snapshot. Skipping bracket changes.")
+            return []
 
         updates_made = []
 
@@ -448,9 +493,22 @@ class TrailingStopManager:
             size = int(pos.get("size", 0))
             side = "buy" if size > 0 else "sell"
             entry_price = float(pos.get("entry_price", 0.0))
-            mark_price = float(pos.get("mark_price", 0.0))
+            mark_price = float(pos.get("mark_price") or 0)
+            if symbol and entry_price > 0 and (not math.isfinite(mark_price) or mark_price <= 0):
+                try:
+                    from multiagent_team.data_validator import normalize_quote
+                    ticker = self.client.get_ticker(symbol, use_execution_venue=True)
+                    data = ticker.get("result") if ticker.get("success") else None
+                    quote = normalize_quote(data, time.time()) if data and data.get("timestamp") else None
+                    if not quote:
+                        logger.warning("No fresh execution mark for %s", symbol)
+                        continue
+                    mark_price = quote["mark_price"]
+                except Exception:
+                    logger.warning("Execution mark unavailable for %s", symbol)
+                    continue
 
-            if not symbol or entry_price <= 0 or mark_price <= 0:
+            if not symbol or not math.isfinite(entry_price) or entry_price <= 0 or mark_price <= 0:
                 continue
 
             # Find matching SL and TP orders by product symbol or product ID
@@ -634,7 +692,7 @@ class TrailingStopManager:
                 if resolved_lev <= 0:
                     resolved_lev = 25
                 pos_state["leverage"] = resolved_lev
-                self.telegram.notify_order_filled(
+                self.owner_alert(self.telegram.notify_order_filled,
                     symbol=symbol,
                     side=side,
                     fill_price=entry_price,
@@ -704,8 +762,8 @@ class TrailingStopManager:
                 if sign * (candidate - current_sl) > 0 and sign * (mark_price - candidate) > 0:
                     new_sl, new_stage = candidate, stage
                     stage_narrative = (
-                        f"Trailing stage {stage}{vol_badge} | {symbol} {side.upper()} "
-                        f"at {current_r:+.2f}R | Stop {new_sl}"
+                        f"🛡️ <b>Trailing SL updated · Stage {stage}</b>{vol_badge}\n{symbol} {side.upper()} "
+                        f"at {current_r:+.2f}R\nStop ${current_sl:,.2f} → <b>${new_sl:,.2f}</b>"
                     )
 
             # Apply order modification on Delta Exchange if SL updated
@@ -734,6 +792,7 @@ class TrailingStopManager:
                     edit_res = {"success": False, "error": str(ee)}
 
                 if edit_res.get("success"):
+                    pos_state.pop("trail_failure_alert", None)
                     pos_state["current_sl"] = new_sl
                     pos_state["stage"] = new_stage
                     logger.info(f"✅ SL updated successfully to ${new_sl} for {symbol}")
@@ -741,7 +800,7 @@ class TrailingStopManager:
                     # Notify Admin + Broadcast SL Trailing Level to Subscribers (Volatility Buffer & Normal Market)
                     if stage_narrative:
                         try:
-                            self.telegram.send_message(stage_narrative)
+                            self.owner_alert(self.telegram.send_message, stage_narrative)
                         except Exception:
                             logger.warning("Owner trailing update failed", exc_info=True)
                         mode = "Volatile" if is_volatile else "Normal"
@@ -762,6 +821,11 @@ class TrailingStopManager:
                     })
                 else:
                     logger.warning(f"Failed to edit SL order on Delta: {edit_res.get('error')}")
+                    if pos_state.get("trail_failure_alert") != new_stage:
+                        pos_state["trail_failure_alert"] = new_stage
+                        self.owner_alert(self.telegram.send_message,
+                            f"⚠️ <b>{symbol} trailing SL update unconfirmed</b>\n"
+                            f"Stage {new_stage} · Requested ${new_sl:,.2f}. Verify the stop on Delta.")
 
         self._save_state()
         return updates_made

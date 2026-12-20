@@ -1599,7 +1599,7 @@ class TelegramConfirmationBot:
                         lines.append(f"  ↳ Unrealized PnL: <b>{pnl_badge}</b>")
                         lines.append("")
                     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-                    lines.append("🛡️ <i>Actively monitored by Trailing Stop Manager (+0.50R BE Shield).</i>")
+                    lines.append("🛡️ <i>Regular trailing starts at +1.2R. SC29 uses a fixed bracket.</i>")
                     reply("\n".join(lines))
             except Exception as e:
                 reply("Could not verify positions. Check Delta directly.")

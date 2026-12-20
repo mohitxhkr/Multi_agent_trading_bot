@@ -441,9 +441,9 @@ class DeltaExchangeClient:
         """Get all active margined futures and options positions."""
         return self._request("GET", "/v2/positions/margined", authenticated=True)
 
-    def get_open_orders(self, symbol: Optional[str] = None) -> Dict[str, Any]:
+    def get_open_orders(self, symbol: Optional[str] = None, *, include_pending: bool = False) -> Dict[str, Any]:
         """Get open/pending orders."""
-        params = {"state": "open"}
+        params = {"states": "open,pending", "page_size": 100} if include_pending else {"state": "open"}
         if symbol:
             pid = self.get_product_id(symbol)
             if pid:

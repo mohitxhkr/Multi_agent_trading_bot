@@ -1,0 +1,84 @@
+import time
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
+
+import pytest
+
+from multiagent_team.adaptive_learning import AdaptiveLearningEngine
+from paper_scalp.demo import learn_closed_scalp
+from src.trailing_stop_manager import TrailingStopManager
+from src.telegram_notifier import TelegramNotifier
+
+
+def manager(tmp_path):
+    client = Mock()
+    telegram = TelegramNotifier.__new__(TelegramNotifier)
+    telegram.chat_id = "owner"
+    telegram.subscriber_manager = None
+    telegram.send_message = Mock(return_value=True)
+    learner = AdaptiveLearningEngine(*(str(tmp_path/name) for name in ("memory","config","trades")))
+    m = TrailingStopManager(client, telegram, str(tmp_path/"state"), Mock(), learner)
+    m.get_wallet_metrics = lambda: {}
+    return m
+
+
+@pytest.mark.parametrize("symbol,sign", [("BTCUSD", 1), ("ETHUSD", -1)])
+def test_trail_uses_execution_mark_and_retries_only_alert(tmp_path, symbol, sign):
+    m = manager(tmp_path)
+    c = m.client
+    m._is_market_highly_volatile = lambda _: False
+    m.register_initial_trade(symbol, "buy" if sign > 0 else "sell",100,100-sign,100+2*sign,1)
+    m.state[symbol]["fill_notified"] = True
+    c.get_positions.return_value = dict(success=True,result=[dict(product_symbol=symbol,
+        product_id=1,size=sign,entry_price=100,mark_price=None)])
+    mark = 100+1.7*sign
+    c.get_ticker.return_value = dict(success=True,result=dict(timestamp=time.time(),
+        mark_price=mark,bid=mark-.01,ask=mark+.01))
+    c.get_open_orders.return_value = dict(success=True,result=[
+        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=100-sign),
+        dict(product_id=1,id=3,stop_order_type="take_profit_order",stop_price=100+2*sign)])
+    c.round_to_tick.side_effect = lambda _,p:p
+    c.edit_order.return_value = dict(success=True)
+    m.telegram.send_message.side_effect = [False,True]
+    assert m.check_and_update_trailing_stops()[0]["new_sl"] == pytest.approx(100+.6*sign)
+    c.get_ticker.assert_called_once_with(symbol,use_execution_venue=True)
+    c.get_open_orders.assert_called_once_with(include_pending=True)
+    assert not m.check_and_update_trailing_stops()
+    c.edit_order.assert_called_once()
+    assert m.telegram.send_message.call_count == 2
+    assert "Trailing SL updated" in m.telegram.send_message.call_args.args[0]
+
+
+@pytest.mark.parametrize("scalp", [False,True])
+def test_profit_booking_and_verified_learning(tmp_path, scalp):
+    m = manager(tmp_path)
+    c = m.client
+    c.get_positions.return_value = dict(success=True,result=[])
+    now = time.time()
+    fill = dict(product_symbol="ETHUSD",size=1,commission=.01)
+    c.get_fills.return_value = dict(success=True,result=[
+        dict(fill,id=1,order_id=10,side="sell",price=2000,created_at=now-80),
+        dict(fill,id=2,order_id=20,side="buy",price=1960,created_at=now-10)])
+    c.get_funding_cost.return_value = 0
+    if scalp:
+        intent = dict(cid="sc29ETHUSD1234567890",strategy="SC29 trend",entry_order_ids=["10"],
+                      side="sell",opened_contracts=1,last_seen=now,contract_value=.01,
+                      initial_sl=2020,initial_tp=1960,rank=70,tp_id=20)
+        o = SimpleNamespace(client=c,adaptive_learner=m.learner,trailing_stop_manager=m,
+                            _scalp_intents={"ETHUSD":intent})
+        learn_closed_scalp(o,"ETHUSD")
+        learn_closed_scalp(o,"ETHUSD")
+    else:
+        m.register_initial_trade("ETHUSD","sell",2000,2020,1960,1,trade_id="test",
+            entry_order_id=10,tp_order_id=20,trade_context=dict(contract_value=.01,strategy="Momentum"))
+        m.telegram.send_message.side_effect = [RuntimeError("offline"),True,True]
+        with patch("src.journal.record_trade_exit"), patch("src.journal.get_performance_summary",return_value={}):
+            m.check_and_update_trailing_stops()
+            m.check_and_update_trailing_stops()
+        m.risk_manager.record_trade_outcome.assert_called_once()
+    assert len(m.learner.verified_trades)==1
+    assert m.learner.verified_trades[0]["net_pnl_usd"] == pytest.approx(.38)
+    messages = [call.args[0].lower() for call in m.telegram.send_message.call_args_list]
+    assert any("profit" in msg and "0.38" in msg for msg in messages)
+    assert sum("adaptive learning" in msg for msg in messages) == 1
+    assert len(messages) == (1 if scalp else 3)

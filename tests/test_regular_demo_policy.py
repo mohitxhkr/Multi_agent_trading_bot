@@ -219,7 +219,9 @@ def test_trail_reports_only_successful_edits_to_subscribers(tmp_path):
     client.round_to_tick.side_effect = lambda symbol, price: price
     client.edit_order.side_effect = [dict(success=False),dict(success=True),dict(success=False)]
     assert not manager.check_and_update_trailing_stops()
-    notifier.send_message.assert_not_called()
+    notifier.send_message.assert_called_once()
+    assert "update unconfirmed" in notifier.send_message.call_args.args[0]
+    assert "chat_id" not in notifier.send_message.call_args.kwargs
     updates = manager.check_and_update_trailing_stops()
     assert updates[0]["new_tp"] is None and updates[0]["new_sl"] == 102
     assert [call.kwargs["order_id"] for call in client.edit_order.call_args_list] == [2,2]

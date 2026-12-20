@@ -359,7 +359,7 @@ class TelegramNotifier:
             f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>\n"
             f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🛡️ <i>Position is live! Auto-Breakeven at +0.50R.</i>"
+            f"🛡️ <i>Regular trailing starts at +1.2R. The stop depends on volatility.</i>"
         )
         return self.send_message(message)
 
@@ -440,7 +440,7 @@ class TelegramNotifier:
             f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
             f"• <b>Realized PnL:</b> 🟢 <b>+${realized_pnl:,.2f} USD</b> (+{return_pct:.1f}% | +{r_multiple:.2f}R)\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🎉 <i>Guaranteed profit locked in the bank!</i>"
+            f"🎉 <i>Exit confirmed from exchange fills.</i>"
         )
         return self.send_message(message)
 

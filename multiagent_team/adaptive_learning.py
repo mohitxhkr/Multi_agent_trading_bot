@@ -979,9 +979,9 @@ class AdaptiveLearningEngine:
                 success_reasons.append("Higher-timeframe trend momentum (1H & 4H) accelerated price expansion.")
             actionable_lesson = "REPEAT PATTERN: Setup demonstrated clear institutional edge."
         elif is_be:
-            success_reasons.append("Breakeven Shield ratcheted at +0.50R, eliminating downside risk.")
+            success_reasons.append("Exit classified as breakeven or timeout.")
             failure_reasons.append("Momentum stalled prior to full target; mean-reversion occurred.")
-            actionable_lesson = "ZERO-RISK OUTCOME: Trailing stop successfully protected capital."
+            actionable_lesson = "Review the exit price and costs against the initial risk."
         else:
             loss_category = self.classify_loss_reason({
                 "outcome": "LOSS",

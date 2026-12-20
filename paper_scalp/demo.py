@@ -247,6 +247,8 @@ def submit(o, trade, deadline):
         # Record intent only. Wait for proof of ownership and reconciled closing fills.
         vars(o).setdefault("_scalp_intents", {})[trade["symbol"]] = dict(
             cid=trade["client_order_id"], strategy=trade["strategy_name"],
+            entry_order_ids=[str(order["result"]["id"])], opened_contracts=1,
+            side="sell", last_seen=time.time(),
             contract_value=trade["contract_value"], initial_sl=trade["stop_loss_price"],
             initial_tp=trade["take_profit_price"], rank=trade["entry_quality"]["rank"])
     if parent:
@@ -306,7 +308,7 @@ def owned_position(c, pos, symbol, active):
     filled = datetime.fromisoformat(original["created_at"].replace("Z","+00:00")).timestamp()
     return dict(cid=cid,price=price,qty=qty,protected=protected,stop=stop,target=target,
                 entry_order_ids=[str(f["order_id"]) for f in fills[:int(qty)]],
-                sl_id=sl.get("id"),deadline=(int(filled)//60+29)*60,filled=filled,
+                sl_id=sl.get("id"),tp_id=tp.get("id"),deadline=(int(filled)//60+29)*60,filled=filled,
                 attempted=any(r.get("client_order_id")=="ad29"+cid[4:] for r in history))
 
 
@@ -372,7 +374,7 @@ def reconcile(o, only_symbol=None):
         intent = getattr(o, "_scalp_intents", {}).get(symbol)
         if intent and intent["cid"] == cid and info.get("entry_order_ids"):
             intent.update(entry_order_ids=info["entry_order_ids"], opened_contracts=int(info["qty"]),
-                          side="sell", last_seen=now)
+                          side="sell", last_seen=now, sl_id=info.get("sl_id"), tp_id=info.get("tp_id"))
         pid = c.get_product_id(symbol)
         protected = info["protected"]
         if not protected or now >= info["deadline"]:
@@ -413,6 +415,23 @@ def learn_closed_scalp(o, symbol):
                   strategy=intent["strategy"], contract_value=intent["contract_value"],
                   initial_sl=intent["initial_sl"], initial_tp=intent["initial_tp"],
                   confluence_score=intent["rank"], exit_reason="SC29_CLOSED")
-    o.adaptive_learner.ingest_trade_record(record, update_patterns=False)
+    if result["exit_order_id"] == str(intent.get("tp_id")):
+        record["exit_reason"] = "TAKE_PROFIT"
+    elif result["exit_order_id"] == str(intent.get("sl_id")):
+        record["exit_reason"] = "STOP_LOSS"
+    learned, reason, row = o.adaptive_learner.ingest_trade_record(record, update_patterns=False)
+    if not learned and not reason.startswith("DUPLICATE_TRADE"):
+        logging.getLogger("demo-workflow").warning("SC29 ingestion failed for %s: %s", symbol, reason)
+        return
     if intents.get(symbol) is intent:
         intents.pop(symbol, None)
+    manager = getattr(o, "trailing_stop_manager", None)
+    if learned and manager:
+        pnl = result["net_pnl"]
+        label = "💰 Profit booked" if pnl > 0 else "🔻 Loss booked" if pnl < 0 else "⚖️ Flat"
+        exit_label = record["exit_reason"].replace("_", " ")
+        manager.owner_alert(manager.telegram.send_message,
+            f"{label} · <b>{symbol} SC29</b>\n{exit_label} · Exit ${result['exit_price']:,.2f}\n"
+            f"Net P&amp;L <b>${pnl:+.4f}</b> · {row['net_r']:+.2f}R\n"
+            "🧠 Adaptive learning · Verified outcome recorded for ranking")
+        manager._send_levels(f"🏁 <b>{symbol} SC29 · Closed</b>\n{exit_label} · Exit ${result['exit_price']:,.2f}\n<i>Read only</i>")

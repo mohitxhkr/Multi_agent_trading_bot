@@ -46,7 +46,7 @@ def test_trail_uses_execution_mark_and_retries_only_alert(tmp_path, symbol, sign
     assert not m.check_and_update_trailing_stops()
     c.edit_order.assert_called_once()
     assert m.telegram.send_message.call_count == 2
-    assert "Trailing SL updated" in m.telegram.send_message.call_args.args[0]
+    assert "[TRAILING STOP ACTIVE]" in m.telegram.send_message.call_args.args[0]
 
 
 @pytest.mark.parametrize("scalp", [False,True])
@@ -116,3 +116,23 @@ def test_regular_confirmed_progressive_targets(tmp_path,symbol,sign):
         assert children[0]["stop_price"] == 100+sign*(rung-1)
     poll(4.75)
     assert c.edit_order.call_count==9
+
+
+@pytest.mark.parametrize("stage,volatile,lock,label", [
+    (1, True, -.15, "VOLATILITY BUFFER ACTIVE"),
+    (1, False, .2, "FEE-SHIELDED BREAKEVEN ACTIVE"),
+    (2, True, .4, "TRAILING STOP ACTIVE"),
+    (3, False, 1, "1:2 ACHIEVED"),
+    (4, True, 2, "1:3 ACHIEVED"),
+    (5, False, 3, "1:4 ACHIEVED"),
+    (6, False, 4, "RUNNER TRAILING"),
+])
+def test_classic_alerts(stage, volatile, lock, label):
+    from src.trade_alert_cards import trailing_cards
+    owner, reader = trailing_cards("BTCUSD","sell",100,100-lock,90,1,94,volatile,stage)
+    assert label in owner
+    assert "TRAILING SL UPDATE" in reader and "read only" in reader
+    assert ("Volatility Buffer Mode" in reader) == volatile
+    for msg in (owner,reader):
+        assert f"${100-lock:.2f}" in msg and "$90.00" in msg
+        assert "guaranteed" not in msg.lower()

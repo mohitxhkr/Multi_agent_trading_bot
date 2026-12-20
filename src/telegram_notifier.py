@@ -423,15 +423,14 @@ class TelegramNotifier:
         """Send celebratory alert when Take Profit target is achieved!"""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
         pnl_line = f"+${realized_pnl:,.2f} USD (+{return_pct:.1f}%)"
-        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"🎉 <b>[TAKE PROFIT TARGET HIT!]</b> 🏆\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
-            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
+            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 <b>Profit Won:</b> 🟢 <b>{pnl_line}</b>\n"
-            f"⚖️ <b>Payout:</b> <b>+{r_multiple:.2f}R Reward</b>{footer}\n"
+            f"⚖️ <b>Payout:</b> <b>+{r_multiple:.2f}R Reward</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⚡ <i>Profit banked successfully! Searching for next setup.</i>"
         )
@@ -452,15 +451,12 @@ class TelegramNotifier:
     ) -> bool:
         """Send alert when Stop Loss is hit, detailing capital preservation."""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
-        stage_line = f"• <b>Exit Stage:</b> <i>{exit_stage}</i>\n" if exit_stage else ""
-        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"🛑 <b>[STOP LOSS HIT — CAPITAL SAFE]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
-            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
-            f"{stage_line}"
-            f"• <b>Realized Loss:</b> 🔴 <b>-${abs(realized_pnl):,.2f} USD</b> ({return_pct:+.1f}%){footer}\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
+            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
+            f"• <b>Realized Loss:</b> 🔴 <b>-${abs(realized_pnl):,.2f} USD</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🛡️ <i>Disciplined stop executed. Risk strictly bounded.</i>"
         )
@@ -481,13 +477,12 @@ class TelegramNotifier:
     ) -> bool:
         """Send alert when position exits in locked green profit from trailing stop."""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
-        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"💰 <b>[PROFIT SECURED — TRAILING EXIT]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
-            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
-            f"• <b>Realized PnL:</b> 🟢 <b>+${realized_pnl:,.2f} USD</b> (+{return_pct:.1f}% | +{r_multiple:.2f}R){footer}\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
+            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
+            f"• <b>Realized PnL:</b> 🟢 <b>+${realized_pnl:,.2f} USD</b> (+{return_pct:.1f}% | +{r_multiple:.2f}R)\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🎉 <i>Exit confirmed from exchange fills.</i>"
         )
@@ -506,13 +501,12 @@ class TelegramNotifier:
     ) -> bool:
         """Send alert when position exits at Breakeven (0 downside risk)."""
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
-        footer = self._format_wallet_stats_footer(wallet, stats)
         message = (
             f"🛡️ <b>[BREAKEVEN EXIT — ZERO RISK ACHIEVED]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir} ({contracts} contracts)\n"
-            f"• <b>Entry → Exit:</b> <code>{fmt_p(entry_price)}</code> → <code>{fmt_p(exit_price)}</code>\n"
-            f"• <b>Realized PnL:</b> 🟢 <b>${realized_pnl:+,.2f} USD</b> (Fees Covered){footer}\n"
+            f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
+            f"• <b>Exit Price:</b> <code>{fmt_p(exit_price)}</code>\n"
+            f"• <b>Realized PnL:</b> 🟢 <b>${realized_pnl:+,.2f} USD</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⚡ <i>Trade exited risk-free. Capital 100% intact!</i>"
         )

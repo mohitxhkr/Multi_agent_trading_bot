@@ -3,6 +3,7 @@ import logging
 import math
 import re
 import time
+from src.trade_alert_cards import trailing_cards, target_card, exit_card
 
 from datetime import datetime
 from multiagent_team.deterministic_safety_controller import DeterministicSafetyController
@@ -399,7 +400,7 @@ def _trail_scalp(c, manager, symbol, pos, info):
     if progress < 1.2:
         return
     volatile = manager._is_market_highly_volatile({"symbol": symbol})
-    _, lock, _ = trailing_levels(progress, 0, entry, risk, volatile)
+    stage, lock, _ = trailing_levels(progress, 0, entry, risk, volatile)
     stop = c.round_to_tick(symbol, entry+sign*lock*risk)
     tighten = sign*mark > sign*stop > sign*info["stop"]
     target = next_target(entry, risk, sign, mark, info["stop"], info["target"])
@@ -438,6 +439,7 @@ def _trail_scalp(c, manager, symbol, pos, info):
         if child.get("order_type") == "limit_order":
             params["limit_price"] = stop
         require(c.edit_order(**params).get("success") is True, "scalp stop edit unconfirmed")
+        vars(manager).setdefault("_confirmed_trails", {})[symbol] = (info.get("cid"), stop, mark, volatile, stage)
     finally:
         ENTRY_LOCK.release()
 
@@ -448,13 +450,17 @@ def _scalp_levels(manager, symbol, pos, info):
     previous = seen.get(symbol)
     if previous == key:
         return
-    direction = "🟢 LONG" if info["sign"]==1 else "🔴 SHORT"
     if previous and previous[:2] == key[:2]:
-        text = (f"🛡️ <b>{symbol} · SC29 trailing SL &amp; TP</b>\n"
-                f"{direction} · Stop ${previous[2]:,.2f} → <b>${info['stop']:,.2f}</b>\n"
-                f"🎯 TP <code>${info['target']:,.2f}</code>")
+        if info["stop"] == previous[2]:
+            text = public = target_card(symbol, info["side"], info["stop"], info["target"])
+        else:
+            edit = vars(manager).get("_confirmed_trails", {}).pop(symbol, None)
+            mark, volatile, stage = edit[2:] if edit and edit[:2] == (info["cid"], info["stop"]) else (None, None, 0)
+            risk = abs(info.get("price", 0)-info.get("initial_stop", 0))
+            text, public = trailing_cards(symbol, info["side"], float(pos["entry_price"]),
+                                          info["stop"], info["target"], risk, mark, volatile, stage)
         manager.owner_alert(manager.telegram.send_message, text)
-        manager._send_levels(text + "\n<i>Execution venue · read only</i>")
+        manager._send_levels(public if "read only" in public else public + "\n<i>Read only</i>")
     else:
         manager.notify_filled_levels(symbol, info["side"], float(pos["entry_price"]),
                                      info["stop"], info["target"], "Automatic trailing · progressive TP")
@@ -591,7 +597,7 @@ def learn_closed_scalp(o, symbol):
                 label = "Take profit filled"
             elif result["exit_order_id"] == str(intent.get("sl_id")):
                 label = "Stop loss filled"
-            text = f"🏁 <b>{symbol} SC29 · {label}</b>\nExit ${result['exit_price']:,.2f}"
+            text = exit_card(symbol, intent["side"], label, result["exit_price"])
             manager.owner_alert(manager.telegram.send_message,
                                 text + f"\nNet P&amp;L ${result['net_pnl']:+.4f}")
             manager._send_levels(text + "\n<i>Read only</i>")
@@ -618,8 +624,9 @@ def learn_closed_scalp(o, symbol):
         pnl = result["net_pnl"]
         label = "💰 Profit booked" if pnl > 0 else "🔻 Loss booked" if pnl < 0 else "⚖️ Flat"
         exit_label = record["exit_reason"].replace("_", " ")
-        manager.owner_alert(manager.telegram.send_message,
-            f"{label} · <b>{symbol} SC29</b>\n{exit_label} · Exit ${result['exit_price']:,.2f}\n"
-            f"Net P&amp;L <b>${pnl:+.4f}</b> · {row['net_r']:+.2f}R\n"
-            "🧠 Adaptive learning · Verified outcome recorded for ranking")
-        manager._send_levels(f"🏁 <b>{symbol} SC29 · Closed</b>\n{exit_label} · Exit ${result['exit_price']:,.2f}\n<i>Read only</i>")
+        text = exit_card(symbol, intent["side"], exit_label, result["exit_price"],
+                         f"{label} · Net P&amp;L <b>${pnl:+.4f}</b> · {row['net_r']:+.2f}R")
+        manager.owner_alert(manager.telegram.send_message, text +
+                            "\n🧠 Adaptive learning · Verified outcome recorded for ranking")
+        manager._send_levels(exit_card(symbol, intent["side"], exit_label, result["exit_price"]) +
+                             "\n<i>Read only</i>")

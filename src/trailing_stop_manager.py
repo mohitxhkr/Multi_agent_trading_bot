@@ -18,6 +18,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from src.delta_client import DeltaExchangeClient, verified_positions
+from src.trade_alert_cards import card, exit_card, trailing_cards, target_card
 from src.telegram_notifier import TelegramNotifier
 from src.technical_analysis import round_price
 
@@ -287,13 +288,12 @@ class TrailingStopManager:
     def notify_filled_levels(self, symbol, side, entry, stop, target, mode):
         if symbol not in ("BTCUSD", "ETHUSD") or not all(math.isfinite(x) and x > 0 for x in (entry, stop)):
             return
-        direction = "🟢 LONG" if side == "buy" else "🔴 SHORT"
-        text = (f"<b>{direction} · {symbol}</b> · Filled\n"
-                f"📍 Fill <code>${entry:,.2f}</code>\n"
-                f"🛑 SL <code>${stop:,.2f}</code>")
+        levels = [f"• <b>Fill Price:</b> <code>${entry:,.2f}</code>",
+                  f"🛑 <b>Stop Loss:</b> <code>${stop:,.2f}</code>"]
         if target and math.isfinite(target) and target > 0:
-            text += f"\n🎯 TP <code>${target:,.2f}</code>"
-        self._send_levels(text + f"\n🛡️ {mode}\n<i>Execution venue · read only</i>")
+            levels.append(f"🎯 <b>Take Profit:</b> <code>${target:,.2f}</code>")
+        text = card("⚡ <b>[ORDER FILLED &amp; POSITION ACTIVE]</b>", symbol, side, *levels)
+        self._send_levels(text + f"\n🛡️ Filled · {mode}\n<i>Execution venue · read only</i>")
 
     def _advance_target(self, symbol, state, side, size, entry, risk, mark, sl, tp, allow_edit):
         """Use only confirmed, position-closing children of tracked regular entries."""
@@ -317,8 +317,7 @@ class TrailingStopManager:
                 return
             state.pop("requested_tp", None)
             state["current_tp"] = target
-            text = (f"🎯 <b>{symbol} · TP updated</b>\n"
-                    f"TP ${target:,.2f} · SL ${stop:,.2f}")
+            text = target_card(symbol, side, stop, target)
             self.owner_alert(self.telegram.send_message, text)
             self._send_levels(text + "\n<i>Execution venue · read only</i>")
         if not allow_edit:
@@ -383,7 +382,7 @@ class TrailingStopManager:
                         hit = None
                     if hit:
                         label, price = hit
-                        text = f"🏁 <b>{sym} · {label} filled</b>\nExit ${price:,.2f} · Read only"
+                        text = exit_card(sym, pos_state["side"], label+" filled", price) + "\n<i>Read only</i>"
                         self.owner_alert(self.telegram.send_message, text + " · Net P&amp;L unavailable")
                         self._send_levels(text)
                         pos_state.update(exit_alerted=True, pending_exit=True)
@@ -504,7 +503,7 @@ class TrailingStopManager:
                 self.owner_alert(self.telegram.send_message, f"{sym} closed at {exit_price:.4f}. Net result ${pnl:+.2f}.")
 
             if not pos_state.get("exit_alerted"):
-                self._send_levels(f"🏁 <b>{sym} · Closed</b>\n{exit_reason.replace('_', ' ')} · Exit ${exit_price:,.2f}\n<i>Read only</i>")
+                self._send_levels(exit_card(sym, side, exit_reason.replace("_", " "), exit_price) + "\n<i>Read only</i>")
             logger.info(f"Position closed for {sym}: {exit_reason} @ ${exit_price} (PnL: ${pnl:.2f})")
 
             # ---------------------------------------------------------
@@ -831,7 +830,6 @@ class TrailingStopManager:
             new_stage = current_stage
 
             is_volatile = self._is_market_highly_volatile(pos_state)
-            vol_badge = " 🌪️ [VOLATILITY BUFFER ACTIVE]" if is_volatile else ""
 
             # Wait for the venue's actual stop child, even if fill notification came earlier.
             if (pos_state.get("entry_order_ids") and sl_order and sl_order.get("stop_price")
@@ -852,10 +850,10 @@ class TrailingStopManager:
                 candidate = self.client.round_to_tick(symbol, entry_price + sign * lock * risk_per_unit)
                 if sign * (candidate - current_sl) > 0 and sign * (mark_price - candidate) > 0:
                     new_sl, new_stage = candidate, stage
-                    stage_narrative = (
-                        f"🛡️ <b>Trailing SL updated · Stage {stage}</b>{vol_badge}\n{symbol} {side.upper()} "
-                        f"at {current_r:+.2f}R\nStop ${current_sl:,.2f} → <b>${new_sl:,.2f}</b>"
-                    )
+                    stage_narrative, subscriber_card = trailing_cards(
+                        symbol, side, entry_price, new_sl, positive((tp_order or {}).get("stop_price")
+                        or (tp_order or {}).get("limit_price")), risk_per_unit, mark_price,
+                        is_volatile, stage, reserved_cost(pos_state))
 
             try:
                 self._advance_target(symbol, pos_state, side, size, entry_price, risk_per_unit,
@@ -903,14 +901,7 @@ class TrailingStopManager:
                             self.owner_alert(self.telegram.send_message, stage_narrative)
                         except Exception:
                             logger.warning("Owner trailing update failed", exc_info=True)
-                        mode = "Volatile" if is_volatile else "Normal"
-                        active_tp = float(pos_state.get("current_tp") or 0)
-                        text = (f"🛡️ <b>{symbol} · Trailing SL</b>\n"
-                                f"{side.upper()} · {mode} · {current_r:+.2f}R\n"
-                                f"🛑 New SL <code>${new_sl:,.2f}</code>")
-                        if active_tp > 0:
-                            text += f"\n🎯 TP <code>${active_tp:,.2f}</code>"
-                        self._send_levels(text + "\n<i>Execution venue · read only</i>")
+                        self._send_levels(subscriber_card)
 
                     updates_made.append({
                         "symbol": symbol,

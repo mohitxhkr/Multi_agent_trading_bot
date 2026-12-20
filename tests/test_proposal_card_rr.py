@@ -25,8 +25,10 @@ def test_regular_uses_two_r_target_and_cards_show_actual_ratio(symbol, entry, at
     assert abs(trade["take_profit_price"] - trade["entry_price"]) == pytest.approx(2*risk)
     bot = TelegramConfirmationBot.__new__(TelegramConfirmationBot)
     for card in (bot.format_trade_proposal_card(trade), bot.format_subscriber_trade_proposal_card(trade)):
-        assert "<b>Risk:Reward</b> <b>1:2.00</b>" in card
-        assert "<b>Profile</b> · Regular" in card and "<b>" in card
+        assert "<b>Risk to Reward Ratio:</b> <b>1 : 2.00</b>" in card
+        assert "<b>PROFILE:</b> Regular" in card and "<b>" in card
+    assert "[NEW TRADE PROPOSAL]" in bot.format_trade_proposal_card(trade)
+    assert "[TRADE SIGNAL PROPOSAL]" in bot.format_subscriber_trade_proposal_card(trade)
 
 
 @pytest.mark.parametrize("symbol,entry,tick", [("BTCUSD", 70000, .5), ("ETHUSD", 2000, .05)])
@@ -41,5 +43,5 @@ def test_scalp_plan_and_cards_show_two_r(symbol, entry, tick):
     assert (trade["entry_price"]-trade["take_profit_price"])/(trade["stop_loss_price"]-trade["entry_price"]) == pytest.approx(2)
     bot = TelegramConfirmationBot.__new__(TelegramConfirmationBot)
     for card in (bot.format_trade_proposal_card(trade), bot.format_subscriber_trade_proposal_card(trade)):
-        assert "<b>Risk:Reward</b> <b>1:2.00</b>" in card
-        assert "<b>Profile</b> · 29-minute scalp" in card and "Fixed bracket" in card
+        assert "<b>Risk to Reward Ratio:</b> <b>1 : 2.00</b>" in card
+        assert "<b>PROFILE:</b> 29-minute scalp" in card and "Fixed bracket" in card

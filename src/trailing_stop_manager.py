@@ -9,7 +9,7 @@ import math
 import sys
 import json
 import time
-from src.trade_policy import reserved_cost, trailing_levels
+from src.trade_policy import reserved_cost, target_at_rr, trailing_levels
 from src.fill_reconciliation import reconcile_exit
 import logging
 
@@ -574,8 +574,12 @@ class TrailingStopManager:
                 # Auto-repair missing Take Profit order if an initial/current target exists
                 target_tp_val = float(pos_state.get("current_tp") or pos_state.get("initial_tp") or 0.0)
                 if target_tp_val <= 0:
-                    risk_est = float(pos_state.get("risk_per_unit") or (entry_price * 0.008))
-                    target_tp_val = round_price(entry_price + (2.2 * risk_est), entry_price) if side == "buy" else round_price(entry_price - (2.2 * risk_est), entry_price)
+                    try:
+                        risk_est = float(pos_state.get("risk_per_unit") or (entry_price * 0.008))
+                        stop_est = entry_price - risk_est if side == "buy" else entry_price + risk_est
+                        target_tp_val = round_price(target_at_rr(entry_price, stop_est, side), entry_price)
+                    except (TypeError, ValueError, OverflowError):
+                        logger.warning("Cannot reconstruct take profit for %s from invalid risk", symbol)
                 if target_tp_val > 0 and ((side == "buy" and target_tp_val > mark_price) or (side == "sell" and target_tp_val < mark_price)):
                     try:
                         placed_tp = self.client.place_take_profit(
@@ -673,10 +677,7 @@ class TrailingStopManager:
                 current_sl = (max if side == "buy" else min)(current_sl, venue_sl)
             current_stage = pos_state.get("stage", 0)
             sl_order_id = pos_state.get("sl_order_id")
-            tp_order_id = pos_state.get("tp_order_id")
-
             new_sl = None
-            new_tp = None
             stage_narrative = ""
             new_stage = current_stage
 
@@ -696,16 +697,12 @@ class TrailingStopManager:
                 except Exception:
                     logger.warning("Fill levels unavailable", exc_info=True)
 
-            stage, lock, target = trailing_levels(current_r, current_stage, entry_price, risk_per_unit, is_volatile, reserved_cost(pos_state))
+            stage, lock, _ = trailing_levels(current_r, current_stage, entry_price, risk_per_unit, is_volatile, reserved_cost(pos_state))
             if lock is not None:
                 sign = 1 if side == "buy" else -1
                 candidate = self.client.round_to_tick(symbol, entry_price + sign * lock * risk_per_unit)
                 if sign * (candidate - current_sl) > 0 and sign * (mark_price - candidate) > 0:
                     new_sl, new_stage = candidate, stage
-                    if target is not None:
-                        price = self.client.round_to_tick(symbol, entry_price + sign * target * risk_per_unit)
-                        if sign * (price - (pos_state.get("current_tp") or entry_price)) > 0:
-                            new_tp = price
                     stage_narrative = (
                         f"Trailing stage {stage}{vol_badge} | {symbol} {side.upper()} "
                         f"at {current_r:+.2f}R | Stop {new_sl}"
@@ -741,23 +738,6 @@ class TrailingStopManager:
                     pos_state["stage"] = new_stage
                     logger.info(f"✅ SL updated successfully to ${new_sl} for {symbol}")
 
-                    # Update TP if extended
-                    if new_tp and tp_order_id:
-                        try:
-                            tp_oid_clean = str(tp_order_id).replace("bracket_tp_", "").strip()
-                            if tp_oid_clean.isdigit():
-                                tp_is_stop = bool(tp_order and tp_order.get("stop_price"))
-                                tp_edit_res = self.client.edit_order(
-                                    order_id=int(tp_oid_clean),
-                                    product_id=int(pid),
-                                    stop_price=new_tp if tp_is_stop else None,
-                                    limit_price=new_tp,
-                                )
-                                if tp_edit_res.get("success"):
-                                    pos_state["current_tp"] = new_tp
-                        except Exception as tpe:
-                            logger.warning(f"Error editing TP order: {tpe}")
-
                     # Notify Admin + Broadcast SL Trailing Level to Subscribers (Volatility Buffer & Normal Market)
                     if stage_narrative:
                         try:
@@ -776,7 +756,7 @@ class TrailingStopManager:
                     updates_made.append({
                         "symbol": symbol,
                         "new_sl": new_sl,
-                        "new_tp": new_tp if new_tp == pos_state.get("current_tp") else None,
+                        "new_tp": None,
                         "stage": new_stage,
                         "r_multiple": current_r,
                     })

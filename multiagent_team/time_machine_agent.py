@@ -86,12 +86,10 @@ class ReplayBracket:
                 return op if sign * (op - self.stop) < 0 else self.stop
             return self.target
         current_r = sign * (close - self.entry) / self.risk
-        self.stage, lock, target = trailing_levels(
+        self.stage, lock, _ = trailing_levels(
             current_r, self.stage, self.entry, self.risk, self.volatile, self.reserve)
         if lock is not None:
             self.stop = sign * max(sign * self.stop, sign * self.entry + lock * self.risk)
-        if target is not None:
-            self.target = sign * max(sign * self.target, sign * self.entry + target * self.risk)
         return None
 
 

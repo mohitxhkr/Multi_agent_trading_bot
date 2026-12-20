@@ -8,6 +8,7 @@ from typing import Dict, List, Any, Optional, Tuple
 import math
 import time
 import datetime
+from src.trade_policy import DEFAULT_REWARD_RISK
 
 
 def round_price(val: float, ref_price: Optional[float] = None) -> float:
@@ -668,7 +669,7 @@ def calculate_atr_calibrated_stops(
     structural_pivot: Optional[float] = None,
     atr: float = 0.0,
     volatility_state: str = "NORMAL",
-    target_rr_ratio: float = 2.5,
+    target_rr_ratio: float = DEFAULT_REWARD_RISK,
     min_stop_distance_pct: float = 0.25,
     max_stop_distance_pct: float = 1.80
 ) -> Dict[str, Any]:
@@ -2886,8 +2887,7 @@ def analyze_multi_timeframe(
     is_eth = "ETH" in (symbol or "").upper()
 
     # Dynamic structural stop loss bounds calibrated for achievable intraday scalps:
-    # 0.80% minimum structural buffer prevents noise wicks while 1.10%-1.25% cap + 2.25x R:R
-    # keeps initial Take Profit achievable (~1.8%-2.5%) before trailing maximizes runner profit.
+    # Structural stops include a volatility buffer. Targets use the planned reward/risk multiple.
     if is_btc:
         min_sl_dist = current_price * 0.0082
         max_sl_dist = current_price * 0.0110
@@ -3030,7 +3030,7 @@ def analyze_multi_timeframe(
                     thesis = (
                         f"⚡ High-Volume Momentum Impulse Scalp Long (Score {setup_score}/100 · {session_label}): "
                         f"Volume surge {max_vol_ratio:.2f}x avg with bullish candle expansion. "
-                        f"Above EMA21 (${ema21_15m:.2f}) & VWAP. Minimum risk ({sl_dist / calc_entry * 100:.2f}%), Maximum profit planned R:R: 2.5:1."
+                        f"Above EMA21 (${ema21_15m:.2f}) & VWAP. Minimum risk ({sl_dist / calc_entry * 100:.2f}%), planned R:R: 2:1."
                     )
 
         # Bearish Momentum Impulse Scalp
@@ -3081,7 +3081,7 @@ def analyze_multi_timeframe(
                     thesis = (
                         f"⚡ High-Volume Momentum Impulse Scalp Short (Score {setup_score}/100 · {session_label}): "
                         f"Volume surge {max_vol_ratio:.2f}x avg with bearish candle expansion. "
-                        f"Below EMA21 (${ema21_15m:.2f}) & VWAP. Minimum risk ({sl_dist / calc_entry * 100:.2f}%), Maximum profit planned R:R: 2.5:1."
+                        f"Below EMA21 (${ema21_15m:.2f}) & VWAP. Minimum risk ({sl_dist / calc_entry * 100:.2f}%), planned R:R: 2:1."
                     )
 
     # Priority A: Intraday Liquidity Sweep Scalp (15m / 1H)
@@ -3266,7 +3266,7 @@ def analyze_multi_timeframe(
                         f"Institutional Bullish Breakout Long (Score {setup_score}/100 · {session_label}{m_tag}): "
                         f"Unified 4H {macro_4h_regime} & 1H {regime_1h} momentum continuation. "
                         f"Trading above EMA21 (${ema21_15m:.2f}) with RSI {rsi_15m:.1f}. "
-                        f"Tight SL: {sl_dist / calc_entry * 100:.2f}%, Planned Asymmetric R:R: 2.5:1."
+                        f"Tight SL: {sl_dist / calc_entry * 100:.2f}%, planned R:R: 2:1."
                     )
 
         # 2. Bearish Breakdown Short (Trend continuation during sell-offs / market dumps)
@@ -3323,7 +3323,7 @@ def analyze_multi_timeframe(
                             f"Institutional Bearish Breakdown Short (Score {setup_score}/100 · {session_label}{m_tag}): "
                             f"Unified 4H {macro_4h_regime} & 1H {regime_1h} momentum continuation. "
                             f"Trading below EMA21 (${ema21_15m:.2f}) with RSI {rsi_15m:.1f}. "
-                            f"Tight SL: {sl_dist / calc_entry * 100:.2f}%, Planned Asymmetric R:R: 2.5:1."
+                            f"Tight SL: {sl_dist / calc_entry * 100:.2f}%, planned R:R: 2:1."
                         )
 
     # Priority C: 15m High-Momentum Trend Pullback / EMA Re-test Scalp
@@ -3377,7 +3377,7 @@ def analyze_multi_timeframe(
                 m_tag = f" | MACD {macd_15m.get('crossover', 'ALIGNED')}" if macd_15m else ""
                 thesis = (
                     f"Intraday 15m EMA Trend Bounce (Score {setup_score}/100{m_tag}): 1H {regime_1h}, holding 15m EMA21 support (${ema21_15m:.2f}) & VWAP (${vwap_val:.2f}). "
-                    f"Tight Scalp SL: {sl_dist / current_price * 100:.2f}%, Planned Asymmetric R:R: 2.5:1."
+                    f"Tight Scalp SL: {sl_dist / current_price * 100:.2f}%, planned R:R: 2:1."
                 )
 
         # Bearish Pullback: 1H & 4H Bearish, 15m capped by EMA dynamic resistance
@@ -3427,7 +3427,7 @@ def analyze_multi_timeframe(
                 m_tag = f" | MACD {macd_15m.get('crossover', 'ALIGNED')}" if macd_15m else ""
                 thesis = (
                     f"Intraday 15m EMA Trend Rejection (Score {setup_score}/100{m_tag}): 1H {regime_1h}, capped under 15m EMA21 (${ema21_15m:.2f}). "
-                    f"Tight Scalp SL: {sl_dist / current_price * 100:.2f}%, Planned Asymmetric R:R: 2.5:1."
+                    f"Tight Scalp SL: {sl_dist / current_price * 100:.2f}%, planned R:R: 2:1."
                 )
 
     # Priority D: SMC Fair Value Gap (FVG) Retest & Mitigation Engine
@@ -3669,14 +3669,14 @@ def calculate_breakout_breakdown_levels(analysis_data: Dict[str, Any]) -> Dict[s
     bullish_entry = breakout_level
     bullish_sl = round_price(breakout_level - (0.8 * atr), current_price)
     bullish_risk = max(0.0001, abs(bullish_entry - bullish_sl))
-    bullish_tp = round_price(breakout_level + (2.3 * bullish_risk), current_price)
+    bullish_tp = round_price(breakout_level + (DEFAULT_REWARD_RISK * bullish_risk), current_price)
     bullish_rr = round(abs(bullish_tp - bullish_entry) / bullish_risk, 2)
 
     # Pre-Trade Bearish Breakdown Trade Plan
     bearish_entry = breakdown_level
     bearish_sl = round_price(breakdown_level + (0.8 * atr), current_price)
     bearish_risk = max(0.0001, abs(bearish_sl - bearish_entry))
-    bearish_tp = round_price(max(0.0001, breakdown_level - (2.3 * bearish_risk)), current_price)
+    bearish_tp = round_price(max(0.0001, breakdown_level - (DEFAULT_REWARD_RISK * bearish_risk)), current_price)
     bearish_rr = round(abs(bearish_entry - bearish_tp) / bearish_risk, 2)
 
     # Order Flow Signals

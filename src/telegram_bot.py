@@ -481,12 +481,20 @@ class TelegramConfirmationBot:
         setup = safe(strategy.replace("_"," "))
         scalp = "scalp_history" in spec
         adding = spec.get("is_scale_in") or (scalp and spec.get("parent"))
-        title = "🔥 <b>SCALE-IN</b>" if adding else "🎯 <b>TRADE PROPOSAL</b>" if owner else "📢 <b>TRADE SIGNAL</b>"
+        title = ("🔥 <b>[SCALE-IN: ADDING TO WINNER]</b>" if owner and adding else
+                 "🎯 <b>[NEW TRADE PROPOSAL]</b>" if owner else "📢 <b>[TRADE SIGNAL PROPOSAL]</b>")
         direction = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
         divider = "━━━━━━━━━━━━━━━━━━━━━━"
         profile = "29-minute scalp" if scalp else "Regular"
-        lines = [title, f"💎 <b>Profile</b> · {profile}", divider,
-                 f"<b>{direction} · {symbol}</b>", f"🧭 <b>Setup</b> · <i>{setup}</i>"]
+        lines = [title]
+        if score is not None:
+            score = float(score)
+            score = confluence_score(score) if not 0 <= score <= 100 else score
+            badge = "A+ PRIME CONVICTION" if score >= 90 else "HIGH CONVICTION EDGE" if score >= 80 else "STANDARD"
+            lines.append(f"⭐ <b>QUALITY SCORE:</b> <b><u>{score:g}/100</u> ({badge})</b>")
+        lines.extend([f"💎 <b>PROFILE:</b> {profile}", divider,
+                      f"• <b>Asset:</b> <code>{symbol}</code> {direction}",
+                      f"• <b>Setup:</b> <i>{setup}</i>"])
         trend = spec.get("trend_snapshot")
         if trend:
             icons = {"BULLISH": "↗", "BEARISH": "↘", "NEUTRAL": "→"}
@@ -494,24 +502,16 @@ class TelegramConfirmationBot:
             if scalp:
                 frames.insert(0, "5m range" if spec.get("sideways") else "5m down")
             lines.append("📈 " + " · ".join(frames))
-        quality = ""
         assessment = spec.get("entry_quality")
         if assessment and assessment.get("rank") is not None:
-            quality = f"⭐ Rank <b>{assessment['rank']:g}/100</b>"
-        elif score is not None:
-            score = float(score)
-            score = confluence_score(score) if not 0 <= score <= 100 else score
-            quality = f"⭐ Score <b>{score:g}/100</b>"
-        if quality:
-            lines.append(quality)
+            lines.append(f"⭐ Rank <b>{assessment['rank']:g}/100</b>")
         entry = float(prices.get("entry_price") or prices.get("entry") or 0)
         sl = float(prices.get("stop_loss_price") or prices.get("stop_loss") or 0)
         tp = float(prices.get("take_profit_price") or prices.get("take_profit") or 0)
         rr = abs(tp-entry)/abs(entry-sl) if entry!=sl else 0
-        lines.extend([divider, f"📍 Entry <b>${entry:,.2f}</b>",
-                      f"🛑 Stop Loss <b>${sl:,.2f}</b>",
-                      f"🎯 TP <b>${tp:,.2f}</b>",
-                      f"⚖️ <b>Risk:Reward</b> <b>1:{rr:.2f}</b> · before costs"])
+        order_lines = [f"📍 <b>Entry:</b> <code>${entry:,.2f}</code>",
+                       f"🛑 <b>Stop Loss:</b> <code>${sl:,.2f}</code>",
+                       f"🎯 <b>Take Profit:</b> <code>${tp:,.2f}</code>"]
         if owner and assessment:
             lines.append(f"<i>Est. net R:R 1:{assessment['net_rr']:.2f} · before funding</i>")
         if owner and signal and signal.get("entry_price") not in (None, entry):
@@ -527,7 +527,7 @@ class TelegramConfirmationBot:
                 size += f" · {int(float(spec['leverage']))}x"
             if spec.get("required_margin_usd") is not None:
                 size += f" · margin ${float(spec['required_margin_usd']):,.2f}"
-            lines.extend(["", "💼 <b>Size</b> · " + size])
+            lines.extend([divider, "💼 <b>Order Size:</b> " + size])
             if scalp and spec.get("contract_value"):
                 risk = qty * float(spec["contract_value"]) * abs(entry-sl)
             mult = float(spec.get("conviction_multiplier") or 1)
@@ -539,10 +539,11 @@ class TelegramConfirmationBot:
 
         if owner and risk is not None:
             label = "Added risk" if adding else "Risk"
-            lines.append(f"💵 <b>{label}</b> <b>${float(risk):,.2f}</b>" + (" before costs" if scalp else " estimated"))
+            lines.append(f"💵 <b>{label}:</b> ${float(risk):,.2f} USD" + (" before costs" if scalp else " estimated"))
             if spec.get("contract_value") and qty:
                 gross = qty * float(spec["contract_value"]) * abs(tp-entry)
-                lines.append(f"💰 <b>Gross reward</b> <b>${gross:,.2f}</b>")
+                lines.append(f"💰 <b>Gross Reward:</b> ${gross:,.2f} USD")
+        lines.extend([divider, f"⚖️ <b>Risk to Reward Ratio:</b> <b>1 : {rr:.2f}</b> · before costs", *order_lines])
         if owner or scalp:
             lines.append("")
         if scalp:
@@ -579,7 +580,7 @@ class TelegramConfirmationBot:
                               "if protection fails or 29 minutes elapse from the fill minute."])
         zones = self._zone_lines(spec)
         if zones:
-            lines.extend([divider, "🗺 <b>Market zones</b>", *zones])
+            lines.extend([divider, "🌐 <b>Live market zones</b>", *zones])
         sentiment = spec.get("sentiment_report") or {}
         if owner and sentiment:
             lines.extend(["", "🧭 <b>Sentiment</b>"])
@@ -625,8 +626,8 @@ class TelegramConfirmationBot:
             "side": "BUY",
             "entry_price": 75800.0,
             "stop_loss_price": 75250.0,
-            "take_profit_price": 77200.0,
-            "reward_to_risk_ratio": 2.5,
+            "take_profit_price": 76900.0,
+            "reward_to_risk_ratio": 2.0,
             "contracts": 1,
             "leverage": 25,
             "required_margin_usd": 30.32,
@@ -1817,7 +1818,7 @@ class TelegramConfirmationBot:
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• <b>Active Focus Asset:</b> <code>{target_sym}</code>\n"
                 f"• <b>Market Posture:</b> <code>{regime}</code>\n"
-                "• <b>Capital Protection:</b> 100% Isolated Margin | Fixed $2–$4 Risk | 1:2.5 Min R:R\n"
+                "• <b>Capital Protection:</b> 100% Isolated Margin | Fixed $2–$4 Risk | 1:2 Target R:R\n"
                 "━━━━━━━━━━━━━━━━━━━━━━\n"
                 "📊 <b>Live Market Prices:</b>\n"
                 f"• <b>BTCUSD:</b> <code>${btc_mark:,.2f}</code>\n"
@@ -2028,8 +2029,8 @@ class TelegramConfirmationBot:
 
                 else:
                     lines.append("💵 <b>Total Risk Per Trade:</b> <i>Calculated dynamically per setup ($2.00–$4.00 base, scaled up on A+ setups)</i>")
-                    lines.append("💰 <b>Total Reward Target:</b> <i>Calculated dynamically per setup (Targeted 1:2 to 1:3 R:R)</i>")
-                    lines.append("⚖️ <b>Risk to Reward Ratio:</b> <b>1 : 2.0 to 1 : 3.0</b> <i>(Asymmetric payout)</i>")
+                    lines.append("💰 <b>Total Reward Target:</b> <i>Calculated from the entry and stop</i>")
+                    lines.append("⚖️ <b>Risk to Reward Ratio:</b> <b>1 : 2.0</b>")
                     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
 
                 # 3. Overall Portfolio Performance

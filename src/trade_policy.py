@@ -25,6 +25,19 @@ def approval_expired(trade, now, token=None):
 ROUND_TRIP_COST = 0.0016
 MIN_NET_EV = 0.05
 MIN_PROFIT_FACTOR = 1.10
+DEFAULT_REWARD_RISK = 2.0
+
+
+def target_at_rr(entry, stop, side, ratio=DEFAULT_REWARD_RISK):
+    """Calculate a target from the actual entry and protective stop."""
+    entry, stop, ratio = float(entry), float(stop), float(ratio)
+    if (side not in ("buy", "sell") or not all(math.isfinite(x) and x > 0 for x in (entry, stop, ratio))
+            or not (stop < entry if side == "buy" else stop > entry)):
+        raise ValueError("Invalid entry, stop or reward/risk ratio")
+    target = entry + (1 if side == "buy" else -1) * ratio * abs(entry - stop)
+    if not math.isfinite(target) or target <= 0:
+        raise ValueError("Invalid take-profit price")
+    return target
 
 
 # Fallback India product snapshots, full spread and one-way slippage in bps.
@@ -82,13 +95,13 @@ def reserved_cost(trade):
 
 
 def trailing_levels(current_r, stage, entry, risk, volatile=False, cost_rate=ROUND_TRIP_COST):
-    """Return the next stop and optional extended target in initial risk units."""
+    """Return the next stop in initial risk units. The target stays fixed."""
     if current_r >= 4.7:
-        return 5, max(3.75 if volatile else 4.0, current_r - (0.75 if volatile else 0.55)), current_r + 1
+        return 5, max(3.75 if volatile else 4.0, current_r - (0.75 if volatile else 0.55)), None
     if stage < 4 and current_r >= 3.7:
-        return 4, 2.75 if volatile else 3.0, 5.0
+        return 4, 2.75 if volatile else 3.0, None
     if stage < 3 and current_r >= 2.7:
-        return 3, 1.75 if volatile else 2.0, 4.0
+        return 3, 1.75 if volatile else 2.0, None
     if stage < 2 and current_r >= 1.6:
         return 2, 0.40 if volatile else 0.60, None
     if stage < 1 and current_r >= 1.2:

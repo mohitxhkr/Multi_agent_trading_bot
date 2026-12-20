@@ -13,7 +13,9 @@ import threading
 from html import escape
 import math
 from src.config import system_config
-from src.trade_policy import ENTRY_LOCK, approval_expired, execution_costs, reserved_cost
+from src.trade_policy import (
+    DEFAULT_REWARD_RISK, ENTRY_LOCK, approval_expired, execution_costs, reserved_cost, target_at_rr,
+)
 import logging
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -418,12 +420,12 @@ class MultiAgentTradingOrchestrator:
             lines.append(f"🟢 <b>BULLISH BREAKOUT LEVEL: <code>${bo_lvl:,.2f}</code> (+{dist_bo_pct:.2f}%)</b>")
             lines.append(f"  ↳ <b>Trigger:</b> <i>{bo_crit}</i>")
             lines.append(f"  ↳ <b>Target (TP):</b> <code>${bo.get('take_profit_price', 0):,.2f}</code> | <b>Stop (SL):</b> <code>${bo.get('stop_loss_price', 0):,.2f}</code>")
-            lines.append(f"  ↳ <b>Projected R:R:</b> <b>{bo.get('planned_rr', 2.3)} : 1</b>")
+            lines.append(f"  ↳ <b>Risk:Reward:</b> <b>1 : {bo.get('planned_rr', DEFAULT_REWARD_RISK):g}</b>")
             lines.append("")
             lines.append(f"🔴 <b>BEARISH BREAKDOWN LEVEL: <code>${bd_lvl:,.2f}</code> (-{dist_bd_pct:.2f}%)</b>")
             lines.append(f"  ↳ <b>Trigger:</b> <i>{bd_crit}</i>")
             lines.append(f"  ↳ <b>Target (TP):</b> <code>${bd.get('take_profit_price', 0):,.2f}</code> | <b>Stop (SL):</b> <code>${bd.get('stop_loss_price', 0):,.2f}</code>")
-            lines.append(f"  ↳ <b>Projected R:R:</b> <b>{bd.get('planned_rr', 2.3)} : 1</b>")
+            lines.append(f"  ↳ <b>Risk:Reward:</b> <b>1 : {bd.get('planned_rr', DEFAULT_REWARD_RISK):g}</b>")
             lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
         lines.append("🛡️ <b>PRE-TRADE DISCIPLINE &amp; RULES:</b>")
@@ -674,8 +676,8 @@ class MultiAgentTradingOrchestrator:
         from src.technical_analysis import round_price
         sl_dist = max(atr * 1.5, cur_mark * 0.0085)
         sl = round_price(cur_mark - sl_dist) if side == "buy" else round_price(cur_mark + sl_dist)
-        rr = 2.0
-        tp = round_price(cur_mark + (sl_dist * rr)) if side == "buy" else round_price(cur_mark - (sl_dist * rr))
+        rr = DEFAULT_REWARD_RISK
+        tp = round_price(target_at_rr(cur_mark, sl, side, rr), cur_mark)
 
         return {
             "symbol": symbol,
@@ -795,7 +797,7 @@ class MultiAgentTradingOrchestrator:
                 f"• <b>Trigger:</b> <i>{crit_text}</i>\n"
                 f"• <b>Target (TP):</b> <code>${plan.get('take_profit_price', 0):,.2f}</code>\n"
                 f"• <b>Stop (SL):</b> <code>${plan.get('stop_loss_price', 0):,.2f}</code>\n"
-                f"• <b>Projected R:R:</b> <b>{plan.get('planned_rr', 2.3)} : 1</b>\n"
+                f"• <b>Risk:Reward:</b> <b>1:{float(plan.get('planned_rr') or DEFAULT_REWARD_RISK):g}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📊 <b>Order Flow Confirmation:</b>\n"
                 f"• <b>CVD Trend:</b> <code>{cvd_t}</code>\n"
@@ -845,13 +847,12 @@ class MultiAgentTradingOrchestrator:
                     alerts_sent += 1
                     logger.info(f"Orchestrator: Dispatched pre-trade level alert for {alert_key}")
 
-                    # Automatically dispatch the corresponding interactive proposal card ONLY if trend-aligned & Time Machine verified
+                    # Dispatch the corresponding interactive proposal only after the normal checks.
                     try:
                         if hasattr(self, "telegram_bot") and getattr(self.telegram_bot, "is_configured", False):
                             side_val = "buy" if status == "TESTING_BREAKOUT" else "sell"
                             sl_p = float(plan.get("stop_loss_price", 0.0))
-                            tp_p = float(plan.get("take_profit_price", 0.0))
-                            planned_rr = float(plan.get("planned_rr", 2.3))
+                            planned_rr = DEFAULT_REWARD_RISK
 
                             sym_ctx = d if isinstance(d, dict) else {}
                             if self._is_counter_trend_direction(side_val, sym_ctx):
@@ -865,7 +866,9 @@ class MultiAgentTradingOrchestrator:
                                 logger.info(f"Level breakout proposal {sym} {side_val.upper()} vetoed by Exposure Coach ({posture_veto[0]}): {posture_veto[1]}")
                                 continue
 
-                            if sl_p > 0 and tp_p > 0 and price > 0 and sym_ctx.get("quote_valid") is not False:
+                            if sl_p > 0 and price > 0 and sym_ctx.get("quote_valid") is not False:
+                                # The radar plan is based on its trigger. Recalculate for the actual entry.
+                                tp_p = target_at_rr(price, sl_p, side_val, planned_rr)
                                 b_cand = {
                                     "symbol": sym,
                                     "side": side_val,

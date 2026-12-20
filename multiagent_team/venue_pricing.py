@@ -7,7 +7,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from multiagent_team.data_validator import normalize_quote
 from multiagent_team.strategy_agent import get_asset_config
 from src.config import system_config
-from src.trade_policy import execution_costs
+from src.trade_policy import DEFAULT_REWARD_RISK, execution_costs
 
 
 def align_bracket(plan, product, min_rr):
@@ -24,6 +24,13 @@ def align_bracket(plan, product, min_rr):
     entry = float(plan["entry_price"])
     stop = aligned(plan["stop_loss_price"])
     target = aligned(plan["take_profit_price"])
+    if (plan["side"] in ("buy", "sell") and plan.get("planned_rr_ratio") == DEFAULT_REWARD_RISK
+            and min_rr <= DEFAULT_REWARD_RISK
+            and (stop < entry < target if buy else target < entry < stop)):
+        # Recalculate after rounding the stop so rounding cannot enlarge a 2R target.
+        entry_decimal, stop_decimal = Decimal(str(entry)), Decimal(str(stop))
+        target = aligned(entry_decimal + (1 if buy else -1) * Decimal(str(DEFAULT_REWARD_RISK))
+                         * abs(entry_decimal - stop_decimal))
     if (plan["side"] not in ("buy", "sell")
             or not all(math.isfinite(p) and p > 0 for p in (entry, stop, target))
             or not (stop < entry < target if buy else target < entry < stop)

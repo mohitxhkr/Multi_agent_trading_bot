@@ -136,10 +136,10 @@ def test_new_card_keeps_live_zones_and_owner_privacy(monkeypatch):
     owner = bot.format_trade_proposal_card(trade,90)
     public = bot.format_subscriber_trade_proposal_card(trade)
     for card in (owner,public):
-        assert "━━" in card and "<u>" not in card
-        assert "<b>Risk:Reward</b> <b>1:2.00</b>" in card
-        assert "<b>$100.00</b>" in card and "<b>Profile</b> · Regular" in card
-        assert card.index("📍 Entry") < card.index("🛑 Stop") < card.index("🎯 TP") < card.index("📊 <b>Backtest")
+        assert "━━" in card and "<u>" in card
+        assert "<b>Risk to Reward Ratio:</b> <b>1 : 2.00</b>" in card
+        assert "<code>$100.00</code>" in card and "<b>PROFILE:</b> Regular" in card
+        assert card.index("📍 <b>Entry:") < card.index("🛑 <b>Stop Loss:") < card.index("🎯 <b>Take Profit:") < card.index("📊 <b>Backtest")
         assert "142pts" not in card and "96.34/100" in card
         assert "15m · nearest demand" in card and "$97.00 – $98.00" in card
         assert "1h · retest bearish" in card and "$104.00 – $106.00" in card
@@ -182,7 +182,7 @@ def test_read_only_scalp_and_regular_levels(monkeypatch):
     bot.send_message.assert_called_once()
     msg = bot.send_message.call_args.args[0]
     assert bot.send_message.call_args.kwargs == dict(chat_id="2", reply_markup=None)
-    assert "Planned trailing" not in msg and "+1.2R" not in msg and "🛑 Stop" in msg
+    assert "Planned trailing" not in msg and "+1.2R" not in msg and "🛑 <b>Stop Loss:" in msg
     assert "secret-id" not in msg and "4 contracts" not in msg and "25x" not in msg
     trade.update(scalp_history=dict(status="CAUTION"),posture="TEST",approve_by="12:00 IST",side="sell",
                  stop_loss_price=101,take_profit_price=98)
@@ -222,7 +222,8 @@ def test_trail_reports_only_successful_edits_to_subscribers(tmp_path):
     notifier.send_message.assert_not_called()
     updates = manager.check_and_update_trailing_stops()
     assert updates[0]["new_tp"] is None and updates[0]["new_sl"] == 102
-    assert [call.kwargs["order_id"] for call in client.edit_order.call_args_list] == [2,2,3]
+    assert [call.kwargs["order_id"] for call in client.edit_order.call_args_list] == [2,2]
+    assert manager.state["BTCUSD"]["current_tp"] == 103
     msg = notifier.send_message.call_args
     assert msg.kwargs == {"chat_id":"guest"}
     assert "$102.00" in msg.args[0] and "$103.00" in msg.args[0] and "$104.00" not in msg.args[0]
@@ -230,7 +231,7 @@ def test_trail_reports_only_successful_edits_to_subscribers(tmp_path):
     manager.state["BTCUSD"]["current_sl"] = 99
     client.get_open_orders.return_value["result"][0]["stop_price"] = 102.5
     assert manager.check_and_update_trailing_stops() == []
-    assert client.edit_order.call_count == 3
+    assert client.edit_order.call_count == 2
 
 def test_card_counts_flat_separately_and_skips_small_simulation(monkeypatch):
     end = 200 * history.DAY

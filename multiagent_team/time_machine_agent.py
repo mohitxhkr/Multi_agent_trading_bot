@@ -20,7 +20,7 @@ import logging
 import random
 import bisect
 from copy import copy
-from src.trade_policy import MIN_NET_EV, MIN_PROFIT_FACTOR, execution_costs, trailing_levels
+from src.trade_policy import MIN_NET_EV, MIN_PROFIT_FACTOR, execution_costs, trailing_levels, next_target
 
 from src.delta_client import DeltaExchangeClient
 from src.technical_analysis import (
@@ -86,10 +86,13 @@ class ReplayBracket:
                 return op if sign * (op - self.stop) < 0 else self.stop
             return self.target
         current_r = sign * (close - self.entry) / self.risk
+        target = next_target(self.entry, self.risk, sign, close, self.stop, self.target)
         self.stage, lock, _ = trailing_levels(
             current_r, self.stage, self.entry, self.risk, self.volatile, self.reserve)
         if lock is not None:
             self.stop = sign * max(sign * self.stop, sign * self.entry + lock * self.risk)
+        elif target is not None:
+            self.target = target
         return None
 
 

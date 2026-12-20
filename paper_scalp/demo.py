@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from multiagent_team.deterministic_safety_controller import DeterministicSafetyController
 from .worker import market, TICK
-from src.trade_policy import ENTRY_LOCK, current_trend, trailing_levels
+from src.trade_policy import ENTRY_LOCK, current_trend, trailing_levels, next_target
 
 
 class Blocked(Exception):
@@ -300,11 +300,19 @@ def owned_position(c, pos, symbol, active):
     tp = next((r for r in children if r.get("stop_order_type")=="take_profit_order"),{})
     stop = float(sl.get("stop_price") or 0)
     target = float(tp.get("stop_price") or 0)
-    protected = (0 < target < stop <= float(row.get("bracket_stop_loss_price") or 0)
-                 and target==float(row.get("bracket_take_profit_price") or -1))
+    original_tp = float(row.get("bracket_take_profit_price") or -1)
+    initial_stop = float(row.get("bracket_stop_loss_price") or 0)
+    entry = float(pos["entry_price"])
+    risk = initial_stop - price
+    valid_target = target == original_tp
+    if risk > 0 and 0 < target < original_tp:
+        rung = round((entry-target)/risk)
+        valid_target = (rung >= 3 and c.round_to_tick(symbol,entry-rung*risk)==target
+                        and entry-stop+1e-8 >= (.4 if rung==3 else rung-3)*risk)
+    protected = 0 < target < stop <= initial_stop and valid_target
     if add:
         add_floor = float(latest.get("limit_price") or last["price"])
-        protected = protected and stop <= add_floor+(add_floor-target)/2+1e-8
+        protected = protected and stop <= add_floor+(add_floor-original_tp)/2+1e-8
     filled = datetime.fromisoformat(original["created_at"].replace("Z","+00:00")).timestamp()
     return dict(cid=cid,price=price,qty=qty,protected=protected,stop=stop,target=target,
                 entry_order_ids=[str(f["order_id"]) for f in fills[:int(qty)]],
@@ -350,7 +358,7 @@ def verify_parent(c,trade,edited):
 
 
 def _trail_scalp(c, manager, symbol, pos, info):
-    """Tighten the verified short stop only. The next exchange poll confirms changes."""
+    """Edit one verified child per poll, prioritizing the protective stop."""
     entry = float(pos["entry_price"])
     mark = float(pos.get("mark_price") or 0)
     if not math.isfinite(mark) or mark <= 0:
@@ -370,7 +378,11 @@ def _trail_scalp(c, manager, symbol, pos, info):
     volatile = manager._is_market_highly_volatile({"symbol": symbol})
     _, lock, _ = trailing_levels(progress, 0, entry, risk, volatile)
     stop = c.round_to_tick(symbol, entry-lock*risk)
-    if not mark < stop < info["stop"] or not ENTRY_LOCK.acquire(blocking=False):
+    tighten = mark < stop < info["stop"]
+    target = next_target(entry, risk, -1, mark, info["stop"], info["target"])
+    if not tighten and (target is None or not info.get("tp_id")):
+        return
+    if not ENTRY_LOCK.acquire(blocking=False):
         return
     try:
         # A Telegram-approved add may have tightened this child since the snapshot.
@@ -383,6 +395,22 @@ def _trail_scalp(c, manager, symbol, pos, info):
                 or float(child.get("stop_price") or 0)!=info["stop"]
                 or time.time() >= info["deadline"]):
             return
+        if not tighten:
+            tp = next((r for r in children if r.get("id")==info["tp_id"]
+                       and r.get("product_id")==child["product_id"]), None)
+            if (not tp or tp.get("side")!="buy" or tp.get("stop_order_type")!="take_profit_order"
+                    or not (tp.get("reduce_only") is True or tp.get("bracket_order") is True)
+                    or float(tp.get("size") or 0)!=info["qty"]
+                    or float(tp.get("stop_price") or 0)!=info["target"]):
+                return
+            new_tp = c.round_to_tick(symbol, target)
+            if not 0 < new_tp < info["target"]:
+                return
+            params = dict(order_id=info["tp_id"],symbol=symbol,stop_price=new_tp)
+            if tp.get("order_type")=="limit_order":
+                params["limit_price"] = new_tp
+            require(c.edit_order(**params).get("success") is True, "scalp TP edit unconfirmed")
+            return
         params = dict(order_id=info["sl_id"],symbol=symbol,stop_price=stop)
         if child.get("order_type") == "limit_order":
             params["limit_price"] = stop
@@ -392,20 +420,20 @@ def _trail_scalp(c, manager, symbol, pos, info):
 
 
 def _scalp_levels(manager, symbol, pos, info):
-    key = (info["cid"], info["qty"], info["stop"])
+    key = (info["cid"], info["qty"], info["stop"], info["target"])
     seen = vars(manager).setdefault("_scalp_levels", {})
     previous = seen.get(symbol)
     if previous == key:
         return
     if previous and previous[:2] == key[:2]:
-        text = (f"🛡️ <b>{symbol} · SC29 trailing SL</b>\n"
+        text = (f"🛡️ <b>{symbol} · SC29 trailing SL &amp; TP</b>\n"
                 f"🔴 SHORT · Stop ${previous[2]:,.2f} → <b>${info['stop']:,.2f}</b>\n"
                 f"🎯 TP <code>${info['target']:,.2f}</code>")
         manager.owner_alert(manager.telegram.send_message, text)
         manager._send_levels(text + "\n<i>Execution venue · read only</i>")
     else:
         manager.notify_filled_levels(symbol, "sell", float(pos["entry_price"]),
-                                     info["stop"], info["target"], "Automatic trailing · fixed TP")
+                                     info["stop"], info["target"], "Automatic trailing · progressive TP")
     seen[symbol] = key
 
 

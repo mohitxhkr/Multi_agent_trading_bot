@@ -9,7 +9,7 @@ import math
 import sys
 import json
 import time
-from src.trade_policy import reserved_cost, target_at_rr, trailing_levels
+from src.trade_policy import next_target, reserved_cost, target_at_rr, trailing_levels
 from src.fill_reconciliation import reconcile_exit
 import logging
 
@@ -292,6 +292,50 @@ class TrailingStopManager:
         if target and math.isfinite(target) and target > 0:
             text += f"\n🎯 TP <code>${target:,.2f}</code>"
         self._send_levels(text + f"\n🛡️ {mode}\n<i>Execution venue · read only</i>")
+
+    def _advance_target(self, symbol, state, side, size, entry, risk, mark, sl, tp, allow_edit):
+        """Use only confirmed, position-closing children of tracked regular entries."""
+        if (symbol not in ("BTCUSD", "ETHUSD") or not state.get("entry_order_ids")
+                or state.get("side") != side or state.get("opened_contracts") != abs(size)
+                or not sl or not tp or not sl.get("stop_price") or not tp.get("id")):
+            return
+        closing = "sell" if side=="buy" else "buy"
+        for child in (sl, tp):
+            if (child.get("side") != closing or float(child.get("size") or 0) != abs(size)
+                    or not (child.get("reduce_only") is True or child.get("bracket_order") is True)):
+                return
+        if state.get("scale_in_count") and state.get("contracts") != abs(size):
+            return
+        stop = float(sl["stop_price"])
+        target = float(tp.get("stop_price") or tp.get("limit_price") or 0)
+        if not math.isfinite(target) or target <= 0:
+            return
+        if state.get("current_tp") != target:
+            if target != state.get("requested_tp"):
+                return
+            state.pop("requested_tp", None)
+            state["current_tp"] = target
+            text = (f"🎯 <b>{symbol} · TP updated</b>\n"
+                    f"TP ${target:,.2f} · SL ${stop:,.2f}")
+            self.owner_alert(self.telegram.send_message, text)
+            self._send_levels(text + "\n<i>Execution venue · read only</i>")
+        if not allow_edit:
+            return
+        sign = 1 if side=="buy" else -1
+        price = next_target(entry, risk, sign, mark, stop, target)
+        if price is None:
+            return
+        price = self.client.round_to_tick(symbol, price)
+        if price <= 0 or sign*(price-target) <= 0:
+            return
+        params = dict(symbol=symbol,order_id=int(tp["id"]))
+        if tp.get("stop_price"):
+            params["stop_price"] = price
+        if tp.get("order_type")=="limit_order" or not tp.get("stop_price"):
+            params["limit_price"] = price
+        state["requested_tp"] = price
+        if self.client.edit_order(**params).get("success") is not True:
+            raise ValueError("TP edit unconfirmed")
 
     def check_and_update_trailing_stops(self) -> List[Dict[str, Any]]:
         """
@@ -765,6 +809,15 @@ class TrailingStopManager:
                         f"🛡️ <b>Trailing SL updated · Stage {stage}</b>{vol_badge}\n{symbol} {side.upper()} "
                         f"at {current_r:+.2f}R\nStop ${current_sl:,.2f} → <b>${new_sl:,.2f}</b>"
                     )
+
+            try:
+                self._advance_target(symbol, pos_state, side, size, entry_price, risk_per_unit,
+                                     mark_price, sl_order, tp_order, new_sl is None)
+            except Exception:
+                logger.warning("TP update unconfirmed for %s", symbol, exc_info=True)
+                if pos_state.get("tp_warning_stage") != current_stage:
+                    pos_state["tp_warning_stage"] = current_stage
+                    self.owner_alert(self.telegram.send_message, f"⚠️ {symbol} TP update unconfirmed. Check Delta.")
 
             # Apply order modification on Delta Exchange if SL updated
             if new_sl and sl_order_id:

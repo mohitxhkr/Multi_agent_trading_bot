@@ -94,14 +94,32 @@ def reserved_cost(trade):
     return max(ROUND_TRIP_COST, rate) if math.isfinite(rate) else math.inf
 
 
+def next_target(entry, risk, sign, mark, stop, target):
+    """Move the working TP one rung ahead in the final 0.2R before it fills."""
+    if (sign not in (-1, 1) or not all(math.isfinite(v) and v > 0 for v in
+            (entry, risk, mark, stop, target)) or sign*(target-mark) <= 0
+            or sign*(mark-stop) <= 0):
+        return None
+    progress = sign*(mark-entry)/risk
+    distance = sign*(target-entry)/risk
+    rung = max(2, round(distance))
+    if progress + 1e-9 < max(1.6, distance - .2) or progress >= distance:
+        return None
+    # Require an exchange-visible profit stop before giving up a nearer exit.
+    minimum = .4 if rung == 2 else rung-2
+    if sign*(stop-entry) + 1e-8 < minimum*risk:
+        return None
+    price = entry + sign*(rung+1)*risk
+    return price if price > 0 and sign*(price-target) > 0 else None
+
+
 def trailing_levels(current_r, stage, entry, risk, volatile=False, cost_rate=ROUND_TRIP_COST):
-    """Return the next stop in initial risk units. The target stays fixed."""
-    if current_r >= 4.7:
-        return 5, max(3.75 if volatile else 4.0, current_r - (0.75 if volatile else 0.55)), None
-    if stage < 4 and current_r >= 3.7:
-        return 4, 2.75 if volatile else 3.0, None
-    if stage < 3 and current_r >= 2.7:
-        return 3, 1.75 if volatile else 2.0, None
+    """Keep a one-R gap at every completed whole R from +2R onward."""
+    if math.isfinite(current_r) and current_r >= 2-1e-9:
+        rung = math.floor(current_r+1e-9)
+        if stage < rung+1:
+            return rung+1, rung-1, None
+        return stage, None, None
     if stage < 2 and current_r >= 1.6:
         return 2, 0.40 if volatile else 0.60, None
     if stage < 1 and current_r >= 1.2:

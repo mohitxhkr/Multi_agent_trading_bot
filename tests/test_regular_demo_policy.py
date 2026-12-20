@@ -223,12 +223,12 @@ def test_trail_reports_only_successful_edits_to_subscribers(tmp_path):
     assert "update unconfirmed" in notifier.send_message.call_args.args[0]
     assert "chat_id" not in notifier.send_message.call_args.kwargs
     updates = manager.check_and_update_trailing_stops()
-    assert updates[0]["new_tp"] is None and updates[0]["new_sl"] == 102
+    assert updates[0]["new_tp"] is None and updates[0]["new_sl"] == 101
     assert [call.kwargs["order_id"] for call in client.edit_order.call_args_list] == [2,2]
     assert manager.state["BTCUSD"]["current_tp"] == 103
     msg = notifier.send_message.call_args
     assert msg.kwargs == {"chat_id":"guest"}
-    assert "$102.00" in msg.args[0] and "$103.00" in msg.args[0] and "$104.00" not in msg.args[0]
+    assert "$101.00" in msg.args[0] and "$103.00" in msg.args[0] and "$104.00" not in msg.args[0]
     manager.state["BTCUSD"]["stage"] = 0
     manager.state["BTCUSD"]["current_sl"] = 99
     client.get_open_orders.return_value["result"][0]["stop_price"] = 102.5

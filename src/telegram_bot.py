@@ -547,7 +547,7 @@ class TelegramConfirmationBot:
         if owner or scalp:
             lines.append("")
         if scalp:
-            lines.append("🛡️ <b>Automatic trailing</b> · starts at +1.2R · fixed TP")
+            lines.append("🛡️ <b>Automatic trailing</b> · starts at +1.2R")
             if not owner:
                 lines.append("Exit 29 minutes from original fill")
                 lines.append("➕ Scale-in · original deadline applies" if spec.get("parent") else "⏱ Post-only limit")
@@ -560,7 +560,7 @@ class TelegramConfirmationBot:
             unit = abs(entry-sl)
             direction_sign = 1 if side == "LONG" else -1
             stage = 0
-            for trigger in (1.2, 1.6, 2.7, 3.7, 4.7):
+            for trigger in (1.2, 1.6):
                 if trigger >= rr:
                     break
                 stage, lock, _ = trailing_levels(trigger, stage, entry, unit, volatile, reserved_cost(spec))
@@ -569,6 +569,9 @@ class TelegramConfirmationBot:
                 lines.append(f"<code>+{trigger:g}R at ${at:,.2f} → SL ${stop:,.2f}</code>")
         elif owner and spec.get("is_scale_in"):
             lines.append("🛡️ Trailing levels depend on the combined fill")
+        if owner:
+            lines.extend(["🎯 Initial TP · may advance near each target",
+                          "🛡️ Move → SL · 2R → 1R · 3R → 2R · 4R → 3R · 5R → 4R · …"])
         if owner and scalp:
             if spec.get("parent"):
                 lines.extend([f"➕ IOC sell · parent {safe(spec['parent']['cid'])} · taker fee possible",

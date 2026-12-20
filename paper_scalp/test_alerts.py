@@ -502,3 +502,26 @@ def test_eth_scalp_protects_combined_fill(monkeypatch):
     child["stop_price"] = 1990
     d._trail_scalp(c,manager,"ETHUSD",pos,info)
     assert c.edit_order.call_count == 1
+
+
+def test_scalp_advances_tp_and_verifies_stop_ladder(parent):
+    o, trade, children, pos = parent
+    manager = o.trailing_stop_manager = Mock(demo_brackets={})
+    manager._is_market_highly_volatile.return_value = False
+    def edit(**kw):
+        children[kw["order_id"]-1]["stop_price"] = kw["stop_price"]
+        return ok({})
+    o.client.edit_order.side_effect = edit
+    def poll(r):
+        pos["mark_price"] = 47100-r*200
+        assert "protected" in d.reconcile(o)
+    poll(1.6)
+    for rung in range(2,6):
+        poll(rung-.1)
+        assert children[1]["stop_price"] == 47100-(rung+1)*200
+        poll(rung)
+        assert children[0]["stop_price"] == 47100-(rung-1)*200
+        poll(rung)
+        assert f"${children[0]['stop_price']:,.2f}" in manager._send_levels.call_args.args[0]
+    assert o.client.edit_order.call_count == 9
+    assert d.owned_position(o.client,pos,"BTCUSD",children)["deadline"] == trade["parent"]["deadline"]

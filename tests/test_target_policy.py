@@ -70,7 +70,7 @@ def test_level_plans_use_two_r():
 
 @pytest.mark.parametrize("volatile", [False, True])
 @pytest.mark.parametrize("current_r,stage", [(2.8, 2), (3.8, 3), (4.8, 4), (6, 5)])
-def test_trailing_never_extends_target(volatile, current_r, stage):
+def test_stop_policy_is_independent_of_target_edits(volatile, current_r, stage):
     next_stage, lock, target = trailing_levels(current_r, stage, 100, 1, volatile)
     assert next_stage >= stage and lock is not None and target is None
 
@@ -81,3 +81,27 @@ def test_replay_keeps_original_target_after_trailing(sign):
     high, low = sorted((100+4.8*sign, 100+4.9*sign), reverse=True)
     assert bracket.step(100+4.8*sign, high, low, 100+4.8*sign) is None
     assert bracket.target == 100+10*sign
+
+
+@pytest.mark.parametrize('sign',[1,-1])
+@pytest.mark.parametrize('volatile',[False,True])
+def test_progressive_replay(sign,volatile):
+    bracket = ReplayBracket(100,100-sign,100+2*sign,volatile,.0016)
+    def step(r):
+        p=100+sign*r
+        return bracket.step(p,p,p,p)
+    assert step(1.65) is None
+    for rung in range(2,7):
+        assert step(rung-.15) is None
+        assert bracket.target == 100+sign*(rung+1)
+        assert step(rung) is None
+        assert bracket.stop == 100+sign*(rung-1)
+    assert step(5) == 100+5*sign
+
+
+def test_no_extension_without_confirmed_profit_stop():
+    from src.trade_policy import next_target
+    assert next_target(100,1,1,101.85,99,102) is None
+    assert next_target(100,1,1,102,100.6,102) is None
+    assert next_target(100,1,1,101.79,100.6,102) is None
+    assert next_target(100,1,1,101.8,100.6,102) == 103

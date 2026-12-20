@@ -82,3 +82,37 @@ def test_profit_booking_and_verified_learning(tmp_path, scalp):
     assert any("profit" in msg and "0.38" in msg for msg in messages)
     assert sum("adaptive learning" in msg for msg in messages) == 1
     assert len(messages) == (1 if scalp else 3)
+
+
+@pytest.mark.parametrize("symbol,sign", [("BTCUSD",1), ("ETHUSD",-1)])
+def test_regular_confirmed_progressive_targets(tmp_path,symbol,sign):
+    m = manager(tmp_path)
+    m._is_market_highly_volatile = lambda _:False
+    c = m.client
+    m.register_initial_trade(symbol,"buy" if sign==1 else "sell",100,100-sign,100+2*sign,1,
+                             entry_order_id=9,sl_order_id=1,tp_order_id=2)
+    m.state[symbol]["fill_notified"] = True
+    pos=dict(product_symbol=symbol,product_id=1,size=sign,entry_price=100)
+    c.get_positions.return_value= dict(success=True,result=[pos])
+    children=[dict(product_id=1,id=i,side="sell" if sign==1 else "buy",size=1,reduce_only=True,
+                   stop_order_type=k,stop_price=p) for i,(k,p) in enumerate(
+                   [("stop_loss_order",100-sign),("take_profit_order",100+2*sign)],1)]
+    c.get_open_orders.return_value=dict(success=True,result=children)
+    c.round_to_tick.side_effect=lambda _,p:p
+    def edit(**kw):
+        children[kw["order_id"]-1]["stop_price"]=kw["stop_price"]
+        return {"success":True}
+    c.edit_order.side_effect=edit
+    def poll(r):
+        pos["mark_price"]=100+sign*r
+        m.check_and_update_trailing_stops()
+    poll(1.65)
+    for rung in range(2,6):
+        poll(rung-.1)
+        assert children[1]["stop_price"] == 100+sign*(rung+1)
+        assert m.state[symbol]["current_tp"] == 100+sign*rung
+        poll(rung)
+        assert m.state[symbol]["current_tp"] == 100+sign*(rung+1)
+        assert children[0]["stop_price"] == 100+sign*(rung-1)
+    poll(4.75)
+    assert c.edit_order.call_count==9

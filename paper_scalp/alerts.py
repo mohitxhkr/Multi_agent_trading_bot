@@ -8,7 +8,7 @@ import threading
 import time
 
 from .worker import IST, TICK, candles, delayed_limit, signal, utc
-from .demo import Blocked, DemoSafety, add_plan, demo, plan, reconcile, require, submit, validate
+from .demo import ActionUnverified, Blocked, DemoSafety, add_plan, demo, plan, reconcile, require, submit, validate
 from .workflow import qualify
 
 LOG = logging.getLogger("demo-scalps")
@@ -128,15 +128,61 @@ def review(o, gate, trade, end, wake):
 
 
 
+READ_RETRY_DELAYS = (2, 4)
+
+
+def notify_owner(o, gate, message):
+    # Telegram latency must never hold up an emergency reduce-only exit.
+    def deliver():
+        o.trailing_stop_manager.owner_alert(lambda: bool(gate.send(message)))
+    try:
+        threading.Thread(target=deliver, daemon=True, name="sc29-owner-alert").start()
+    except RuntimeError:
+        LOG.warning("Cannot start owner alert thread, using direct delivery")
+        deliver()
+
+
 def monitor(o, gate, wake, symbol):
     previous = None
     fast_until = 0
+    failures = 0
+    alarm = False
+
+    def unprotected(reason):
+        nonlocal alarm, unsafe
+        unsafe = True
+        if not alarm:
+            notify_owner(o, gate, f"🚨 {symbol} · {reason}. Check Delta demo immediately.")
+            alarm = True
+
     while True:
+        unsafe = False
         try:
-            status = reconcile(o,symbol)
+            status = reconcile(o, symbol, on_unprotected=unprotected)
+        except ActionUnverified as exc:
+            failures = 0
+            status = f"🚨 {exc}. Check Delta demo immediately."
         except Exception as exc:
-            LOG.warning("Demo reconciliation failed (%s)",type(exc).__name__)
-            status = "reconciliation unavailable, check Delta demo immediately"
+            failures += 1
+            LOG.warning("Demo reconciliation %s failed (attempt %d, %s)",
+                        symbol, failures, type(exc).__name__)
+            if unsafe:
+                o.trailing_stop_manager.demo_brackets.pop(symbol, None)
+                update(**{"monitor_"+symbol: "stop protection unverified"})
+            if failures <= len(READ_RETRY_DELAYS):
+                # Leave the last verified heartbeat to expire naturally.
+                if wake.wait(READ_RETRY_DELAYS[failures-1]):
+                    wake.clear()
+                    fast_until = time.time()+300
+                continue
+            status = "Exchange checks unavailable after 3 attempts. Verify orders and positions on Delta demo."
+        else:
+            failures = 0
+            if unsafe and status == "flat":
+                # Regular positions are monitored here but never managed as scalps.
+                status = "stop protection unverified"
+            if not unsafe and not status.endswith("cancel requested"):
+                alarm = False
         if not status.endswith(", protected"):
             o.trailing_stop_manager.demo_brackets.pop(symbol,None)
         if status == "flat":
@@ -145,10 +191,11 @@ def monitor(o, gate, wake, symbol):
                 learn_closed_scalp(o, symbol)
             except Exception:
                 LOG.warning("SC29 learning unavailable for %s", symbol, exc_info=True)
+        update(**{"monitor_"+symbol:status.partition(" ")[2] if status.startswith("sc29") else status})
         if status != previous:
-            update(**{"monitor_"+symbol:status.partition(" ")[2] if status.startswith("sc29") else status})
-            if status!="flat" or previous:
-                gate.send("🧪 Demo monitor · "+symbol+" · "+status)
+            if status != "stop protection unverified" and (status!="flat" or previous):
+                text = status if status != "flat" else "Checks complete. No active SC29 scalp."
+                notify_owner(o, gate, "🧪 Demo monitor · "+symbol+" · "+text)
             previous = status
         if wake.wait(5 if status!="flat" or time.time()<fast_until else 60):
             wake.clear()

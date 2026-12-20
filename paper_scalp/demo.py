@@ -451,24 +451,60 @@ def _scalp_levels(manager, symbol, pos, info):
     seen[symbol] = key
 
 
-def reconcile(o, only_symbol=None):
+class ActionUnverified(Blocked):
+    """An exchange action may already have been sent. Never retry it as a read."""
+
+
+def stop_covers(pos, symbol, active):
+    """Check exchange stop coverage without assuming ownership of regular trades."""
+    size = float(pos["size"])
+    closing = "sell" if size > 0 else "buy"
+    pid = pos.get("product_id") or (pos.get("product") or {}).get("id")
+    covered = 0.0
+    for row in active:
+        if pid and row.get("product_id"):
+            if str(row["product_id"]) != str(pid):
+                continue
+        elif (row.get("product_symbol") or row.get("symbol")) != symbol:
+            continue
+        kind = row.get("stop_order_type")
+        if kind != "stop_loss_order" and (kind or "stop" not in str(row.get("order_type"))):
+            continue
+        if row.get("side") != closing or not protective(row):
+            continue
+        price = float(row.get("stop_price") or 0)
+        qty = float(row.get("unfilled_size") if row.get("unfilled_size") is not None else row.get("size") or 0)
+        if math.isfinite(price) and price > 0 and math.isfinite(qty) and qty > 0:
+            covered += qty
+    return covered >= abs(size)
+
+
+def reconcile(o, only_symbol=None, *, on_unprotected=None):
     """Recover from exchange state. Only manage the exact last entry fill."""
     c = o.client
     demo(c)
     active = orders(c)
     now = time.time()
+    resting = None
     for row in active:
         cid = row.get("client_order_id") or ""
         match = re.fullmatch(r"sc29(BTCUSD|ETHUSD)([0-9]{10})",cid)
         if (match and only_symbol in (None,match[1]) and row["side"] in ("buy","sell")
                 and row["product_id"]==c.get_product_id(match[1])):
             if now >= int(match[2])+300 or o.emergency_controller.is_halted()[0]:
-                require(c.cancel_order(match[1],row["id"]).get("success"),"cancel unverified")
+                try:
+                    require(c.cancel_order(match[1],row["id"]).get("success"),"cancel unverified")
+                except Exception as exc:
+                    raise ActionUnverified("order cancellation unverified") from exc
                 return cid+" cancel requested"
-            return cid+" resting"
+            resting = cid+" resting"
     for pos in positions(c):
         symbol = pos.get("product_symbol") or pos.get("symbol") or (pos.get("product") or {}).get("symbol")
-        if symbol not in TICK or only_symbol not in (None,symbol) or abs(float(pos["size"])) not in (1,2):
+        if symbol not in TICK or only_symbol not in (None,symbol):
+            continue
+        if on_unprotected and not stop_covers(pos, symbol, active):
+            on_unprotected("No full-size protective stop found")
+        if resting or abs(float(pos["size"])) not in (1,2):
             continue
         info = owned_position(c,pos,symbol,active)
         if not info:
@@ -481,13 +517,18 @@ def reconcile(o, only_symbol=None):
         pid = c.get_product_id(symbol)
         protected = info["protected"]
         if not protected or now >= info["deadline"]:
-            require(any(
-                p.get("product_id")==pid and float(p["size"])==info["sign"]*info["qty"] and p["entry_price"]==pos["entry_price"]
-                for p in positions(c)), "position changed")
-            response = c._request("POST","/v2/orders",single_attempt=True,payload=dict(
-                product_id=pid,size=int(info["qty"]),side="sell" if info["sign"]==1 else "buy",order_type="market_order",
-                reduce_only=True,client_order_id="x"+cid))
-            result(response)
+            if not protected and on_unprotected:
+                on_unprotected("Scalp bracket protection failed verification")
+            try:
+                require(any(
+                    p.get("product_id")==pid and float(p["size"])==info["sign"]*info["qty"] and p["entry_price"]==pos["entry_price"]
+                    for p in positions(c)), "position changed")
+                response = c._request("POST","/v2/orders",single_attempt=True,payload=dict(
+                    product_id=pid,size=int(info["qty"]),side="sell" if info["sign"]==1 else "buy",order_type="market_order",
+                    reduce_only=True,client_order_id="x"+cid))
+                result(response)
+            except Exception as exc:
+                raise ActionUnverified("reduce-only exit unverified") from exc
             return cid+(" timeout exit requested" if protected else "protection unverified, exit requested")
         if hasattr(o,"trailing_stop_manager"):
             o.trailing_stop_manager.demo_brackets[symbol] = (float(pos["entry_price"]),time.monotonic(),info["sign"])
@@ -506,7 +547,7 @@ def reconcile(o, only_symbol=None):
                     manager.owner_alert(manager.telegram.send_message,
                         f"⚠️ {symbol} SC29 trailing check failed. Verify the stop on Delta.")
         return cid+(" scaled, protected" if info["qty"]==2 else " filled, protected")
-    return "flat"
+    return resting or "flat"
 
 def learn_closed_scalp(o, symbol):
     """Only use fully reconciled, observed positions for ranking, never sizing or vetoes."""

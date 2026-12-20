@@ -452,17 +452,15 @@ class TelegramConfirmationBot:
         if owner and spec.get("is_scale_in"):
             title = "🔥 <b>[SCALE-IN: ADDING TO WINNER]</b>"
         lines = [title]
-        if scalp:
-            lines.append("🧪 <b>INDIA DEMO ONLY · SC29 · Experimental</b>")
         if owner and signal:
-            lines.append(f"🧪 <b>TESTNET ORDER</b> · live signal ${signal['entry_price']:,.2f}")
+            lines.append(f"📡 Live signal ${signal['entry_price']:,.2f}")
         if score is not None:
             score = float(score)
             score = confluence_score(score) if not 0 <= score <= 100 else score
             badge = "A+ PRIME CONVICTION" if score >= 90 else "HIGH CONVICTION EDGE" if score >= 80 else "STANDARD"
             lines.append(f"⭐ <b>QUALITY SCORE:</b> <b><u>{score:g}/100</u> ({badge})</b>")
         direction = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
-        profile = "29m demo scalp" if scalp else safe(spec.get("risk_reward_badge") or "Regular")
+        profile = "29-minute scalp" if scalp else safe(spec.get("risk_reward_badge") or "Regular")
         lines.extend([f"💎 <b>PROFILE:</b> {profile}", divider,
                       f"• <b>Asset:</b> <code>{symbol}</code> {direction}",
                       f"• <b>Setup:</b> <i>{setup}</i>"])
@@ -526,7 +524,7 @@ class TelegramConfirmationBot:
                               f"⏱ Original exit {safe(spec['exit_at'])}. Close if protection fails."])
             else:
                 lines.extend([f"⏱ Post-only sell · cancel unfilled at {safe(spec['cancel_at'])}",
-                              "🛡️ Confirm authorizes demo leverage, bracket entry and reduce-only exit "
+                              "🛡️ Confirm authorizes leverage, bracket entry and reduce-only exit "
                               "if protection fails or 29 minutes elapse from the fill minute."])
         zones = self._zone_lines(spec)
         if zones:
@@ -554,6 +552,8 @@ class TelegramConfirmationBot:
         if owner:
             if spec.get("trade_id"):
                 lines.append("<code>"+safe(spec["trade_id"],40)+"</code>")
+            if scalp or signal:
+                lines.append("<i>Execution · Delta India testnet</i>" if scalp else "<i>Execution · TESTNET ORDER</i>")
             if scalp:
                 lines.append(f"⏳ Approve before {safe(spec['approve_by'])}.")
                 return "\n".join(lines)

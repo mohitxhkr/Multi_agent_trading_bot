@@ -70,8 +70,8 @@ class Gate:
                     approve_by=clock(expires), cancel_at=clock(end+300),
                     exit_at=clock(parent["deadline"]) if parent else None)
         text = self.bot.format_trade_proposal_card(card, timeout_seconds=int(expires-time.time()))
-        buttons = [[{"text":"✅ Confirm add" if parent else "✅ Confirm demo order","callback_data":"sc29:yes:"+key},
-                    {"text":"❌ Reject","callback_data":"sc29:no:"+key}]]
+        buttons = [[{"text":"✅ Confirm add" if parent else "✅ Confirm & Execute","callback_data":"sc29:yes:"+key},
+                    {"text":"❌ Reject Trade","callback_data":"sc29:no:"+key}]]
         mid = self.send(text, {"inline_keyboard":buttons})
         require(mid, "delivery failed")
         item = dict(id=mid, expires=expires, done=threading.Event(), confirmed=False)

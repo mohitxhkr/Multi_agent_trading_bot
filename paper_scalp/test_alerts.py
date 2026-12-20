@@ -204,10 +204,13 @@ def test_listener_to_bracket(case,monkeypatch):
             break
         time.sleep(.01)
     card = bot.send_message.call_args.args[0]
-    for label in ("🎯 <b>[NEW TRADE PROPOSAL]", "🧪", "🔴 SHORT", "📍", "🛑", "💼",
+    for label in ("🎯 <b>[NEW TRADE PROPOSAL]", "29-minute scalp", "Execution · Delta India testnet", "🔴 SHORT", "📍", "🛑", "💼",
                   "29 minutes", "Time Machine", "90/180 days", "Approve before"):
         assert label in card
     assert "QUALITY SCORE" not in card
+    assert "DEMO ONLY" not in card and "Experimental" not in card
+    buttons = bot.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"][0]
+    assert [b["text"] for b in buttons] == ["✅ Confirm & Execute", "❌ Reject Trade"]
     data=bot.send_message.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
     cb={"data":data,"id":"abc","from":{"id":123},"message":{"message_id":42,"chat":{"id":123}}}
     response=Mock()

@@ -531,7 +531,9 @@ def reconcile(o, only_symbol=None, *, on_unprotected=None):
                 raise ActionUnverified("reduce-only exit unverified") from exc
             return cid+(" timeout exit requested" if protected else "protection unverified, exit requested")
         if hasattr(o,"trailing_stop_manager"):
-            o.trailing_stop_manager.demo_brackets[symbol] = (float(pos["entry_price"]),time.monotonic(),info["sign"])
+            o.trailing_stop_manager.demo_brackets[symbol] = (
+                float(pos["entry_price"]), time.monotonic(), info["sign"],
+                info["sign"]*(info["price"]-info["initial_stop"]), info["qty"])
             manager = o.trailing_stop_manager
             try:
                 _scalp_levels(manager, symbol, pos, info)

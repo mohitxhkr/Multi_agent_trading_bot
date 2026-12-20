@@ -342,19 +342,21 @@ class TelegramNotifier:
         side: str,
         fill_price: float,
         contracts: int,
-        leverage: int,
+        leverage: Optional[float],
         sl: float,
         tp: float,
-        wallet: Optional[Dict[str, Any]] = None
+        wallet: Optional[Dict[str, Any]] = None,
+        leverage_source: str = "position"
     ) -> bool:
         """Send instant notification when a pending order is FILLED on the orderbook."""
+        leverage_label = f"{leverage:g}x {leverage_source}" if leverage else "Leverage unavailable"
         emoji_dir = "🟢 LONG" if side.upper() == "BUY" else "🔴 SHORT"
         message = (
             f"⚡ <b>[ORDER FILLED &amp; POSITION ACTIVE]</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• <b>Asset:</b> <code>{symbol}</code> {emoji_dir}\n"
             f"• <b>Fill Price:</b> <code>{fmt_p(fill_price)}</code>\n"
-            f"• <b>Size:</b> <code>{contracts} contracts</code> ({leverage}x Isolated)\n"
+            f"• <b>Size:</b> <code>{contracts} contracts</code> ({leverage_label})\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🛑 <b>Stop Loss:</b> <code>{fmt_p(sl)}</code>\n"
             f"🎯 <b>Take Profit:</b> <code>{fmt_p(tp)}</code>\n"

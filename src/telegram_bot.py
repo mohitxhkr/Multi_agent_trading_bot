@@ -16,6 +16,7 @@ import hashlib
 import logging
 from src.telegram_transport import telegram_request
 from src.delta_client import account_error, verified_positions
+from src.position_snapshot import margin_summary, trailing_summary
 # pyrefly: ignore[missing-import]
 from dotenv import load_dotenv
 
@@ -1561,9 +1562,10 @@ class TelegramConfirmationBot:
                 if not active_pos:
                     reply("<b>No open positions.</b>")
                 else:
-                    orders_res = client.get_open_orders()
+                    orders_res = client.get_open_orders(include_pending=True)
                     open_orders = orders_res.get("result") if orders_res.get("success") else None
-                    orders_known = isinstance(open_orders, list)
+                    orders_known = (isinstance(open_orders, list) and len(open_orders) < 100
+                                    and not (orders_res.get("meta") or {}).get("after"))
                     lines = ["<b>Active open positions</b>"]
                     if not orders_known:
                         lines.append(f"Protective orders unknown. {account_error(orders_res)}")
@@ -1581,28 +1583,33 @@ class TelegramConfirmationBot:
                         pid = p.get("product_id")
                         sl_price = tp_price = "None" if orders_known else "Unknown"
                         for o in open_orders:
-                            if o.get("product_id") == pid:
-                                s_type = o.get("stop_order_type")
-                                if s_type == "stop_loss_order":
-                                    sl_price = f"${float(o.get('stop_price') or 0):.5f}"
-                                elif s_type == "take_profit_order":
-                                    tp_price = f"${float(o.get('stop_price') or 0):.5f}"
+                            same = (str(o.get("product_id")) == str(pid) if pid and o.get("product_id")
+                                    else (o.get("product_symbol") or o.get("symbol")) == sym)
+                            if not same or o.get("side") not in (None, "sell" if raw_size > 0 else "buy"):
+                                continue
+                            s_type = o.get("stop_order_type")
+                            qty = o.get("unfilled_size")
+                            qty = o.get("size") if qty is None else qty
+                            coverage = f" · {abs(float(qty)):g}/{contracts:g}" if qty is not None else ""
+                            if s_type == "stop_loss_order" and o.get("stop_price"):
+                                sl_price = f"${float(o['stop_price']):,.2f}{coverage}"
+                            elif s_type == "take_profit_order" and (o.get("stop_price") or o.get("limit_price")):
+                                tp_price = f"${float(o.get('stop_price') or o['limit_price']):,.2f}{coverage}"
 
-                        pinfo = client.get_product_info(sym)
-                        cval = float(pinfo.get("contract_value", 1.0)) if pinfo else 1.0
-                        lev = 25 if "BTC" not in sym else 50
-                        margin = (contracts * cval * ent) / lev
-                        roi_pct = (pnl / margin * 100.0) if margin > 0 else 0.0
-                        pnl_badge = f"+${pnl:.2f} (+{roi_pct:.2f}%)" if pnl >= 0 else f"-${abs(pnl):.2f} ({roi_pct:.2f}%)"
+                        details, margin = margin_summary(client, p)
+                        pnl_badge = f"${pnl:+.2f}"
+                        if margin:
+                            pnl_badge += f" ({pnl/margin:+.2%})"
 
                         lines.append(f"• <b>{sym}</b> {dir_str}")
-                        lines.append(f"  ↳ Contracts: <b>{contracts:,}</b> ({lev}x Isolated | Margin: ${margin:.2f})")
+                        lines.append(f"  ↳ Contracts: <b>{contracts:,}</b> ({details})")
                         lines.append(f"  ↳ Entry: <code>${ent:.5f}</code> | Current Mark: <code>${mark:.5f}</code>")
                         lines.append(f"  ↳ Stop Loss: <code>{sl_price}</code> | Take Profit: <code>{tp_price}</code>")
                         lines.append(f"  ↳ Unrealized PnL: <b>{pnl_badge}</b>")
+                        lines.append(trailing_summary(getattr(orchestrator, "trailing_stop_manager", None), p))
                         lines.append("")
                     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-                    lines.append("🛡️ <i>Regular and SC29 trailing start at +1.2R.</i>")
+                    lines.append("🛡️ <i>Trailing thresholds use the actual fill and original risk.</i>")
                     reply("\n".join(lines))
             except Exception as e:
                 reply("Could not verify positions. Check Delta directly.")
@@ -1708,7 +1715,7 @@ class TelegramConfirmationBot:
                             # Detailed rejection or notification already dispatched directly to Telegram
                             pass
                         elif status == "SUCCESS":
-                            exec_lev = res.get("leverage") or 25
+                            exec_lev = str(res["leverage"])+"x" if res.get("leverage") else "leverage unavailable"
                             exec_side = str(res.get("side") or "").upper()
                             side_badge = f" ({exec_side})" if exec_side else ""
                             ent_v = float(res.get("entry_price") or 0.0)
@@ -1722,7 +1729,7 @@ class TelegramConfirmationBot:
                                 f"🚀 <b>TRADE EXECUTED ON DELTA EXCHANGE!</b>\n\n"
                                 f"• <b>Order ID:</b> <code>#{res.get('order_id')}</code>\n"
                                 f"• <b>Contract:</b> <code>{res.get('symbol', target_sym or 'BTCUSD')}</code>{side_badge}\n"
-                                f"• <b>Size:</b> <code>{res.get('contracts')}</code> contracts ({exec_lev}x Isolated)\n"
+                                f"• <b>Size:</b> <code>{res.get('contracts')}</code> contracts ({exec_lev})\n"
                                 f"{levels_line}"
                                 f"• <b>Status:</b> 🟢 <b>PUNCHED & ACTIVE</b> (SL & TP attached)"
                             )

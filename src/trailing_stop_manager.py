@@ -11,6 +11,7 @@ import json
 import time
 from src.trade_policy import next_target, reserved_cost, target_at_rr, trailing_levels
 from src.fill_reconciliation import reconcile_exit
+from src.position_snapshot import original_bracket, positive, position_leverage
 import logging
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -295,7 +296,7 @@ class TrailingStopManager:
 
     def _advance_target(self, symbol, state, side, size, entry, risk, mark, sl, tp, allow_edit):
         """Use only confirmed, position-closing children of tracked regular entries."""
-        if (symbol not in ("BTCUSD", "ETHUSD") or not state.get("entry_order_ids")
+        if (symbol not in ("BTCUSD", "ETHUSD") or not (state.get("entry_order_ids") or state.get("verified_regular_entry"))
                 or state.get("side") != side or state.get("opened_contracts") != abs(size)
                 or not sl or not tp or not sl.get("stop_price") or not tp.get("id")):
             return
@@ -590,41 +591,51 @@ class TrailingStopManager:
                     and time.monotonic() - fixed[1] < 20 and sl_order and tp_order):
                 continue
             pos_state = self.state.get(symbol)
+            # Migrate the old restart fallback even if the state file survived.
+            if (pos_state and not pos_state.get("entry_order_ids") and not pos_state.get("risk_source")
+                    and not pos_state.get("opened_contracts")):
+                pos_state = None
+            if pos_state and pos_state.get("risk_source") and (
+                    pos_state.get("side") != side or pos_state.get("entry_price") != entry_price):
+                pos_state = None
             if not pos_state:
-                # Attempt to retrieve original trade from trade_journal.json
-                journal_sl = None
-                journal_tp = None
-                journal_path = "state/trade_journal.json"
-                if os.path.exists(journal_path):
-                    try:
-                        with open(journal_path, "r", encoding="utf-8") as jf:
-                            jdata = json.load(jf)
-                            for t in reversed(jdata.get("trades", [])):
-                                if t.get("symbol") == symbol and t.get("status") == "OPEN":
-                                    journal_sl = float(t.get("stop_loss", 0.0))
-                                    journal_tp = float(t.get("take_profit", 0.0))
-                                    break
-                    except Exception as e:
-                        logger.warning(f"Error checking journal for {symbol}: {e}")
-
-                if journal_sl and journal_sl > 0:
-                    current_sl_val = float(sl_order["stop_price"]) if sl_order and sl_order.get("stop_price") else journal_sl
-                    risk = abs(entry_price - journal_sl)
-                    initial_sl_val = journal_sl
-                    initial_tp_val = journal_tp or (float(tp_order["stop_price"]) if tp_order and tp_order.get("stop_price") else 0.0)
-                elif sl_order and sl_order.get("stop_price"):
-                    current_sl_val = float(sl_order["stop_price"])
-                    risk = abs(entry_price - current_sl_val)
-                    if risk < (entry_price * 0.005):
-                        risk = entry_price * 0.015  # Fallback 1.5% if already moved to breakeven
-                    initial_sl_val = current_sl_val
-                    initial_tp_val = float(tp_order["stop_price"]) if tp_order and tp_order.get("stop_price") else 0.0
+                sign = 1 if side == "buy" else -1
+                venue_stop = positive((sl_order or {}).get("stop_price"))
+                venue_tp = positive((tp_order or {}).get("stop_price") or (tp_order or {}).get("limit_price"))
+                initial_sl_val = initial_tp_val = None
+                source = "unverified"
+                original = original_bracket(self.client, pos, symbol)
+                if original:
+                    initial_sl_val, initial_tp_val, oid, cid = original
+                    source = "exchange entry"
                 else:
-                    risk = entry_price * 0.015
-                    current_sl_val = entry_price - risk if side == "buy" else entry_price + risk
-                    initial_sl_val = current_sl_val
-                    initial_tp_val = float(tp_order["stop_price"]) if tp_order and tp_order.get("stop_price") else 0.0
-
+                    # Do not reuse another trade's journal entry for this symbol.
+                    try:
+                        with open("state/trade_journal.json", encoding="utf-8") as jf:
+                            for t in reversed(json.load(jf).get("trades", [])):
+                                if (t.get("symbol") != symbol or t.get("status") != "OPEN"
+                                        or t.get("side") != side or t.get("contracts") != abs(size)
+                                        or positive(t.get("entry_price")) != entry_price):
+                                    continue
+                                stop = positive(t.get("stop_loss"))
+                                target = positive(t.get("take_profit"))
+                                if stop and target and sign*stop < sign*entry_price < sign*target and target == venue_tp:
+                                    initial_sl_val, initial_tp_val = stop, target
+                                    source = "matched journal"
+                                    break
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        logger.warning("Could not match journal for %s", symbol)
+                if not initial_sl_val and venue_stop and sign*(entry_price-venue_stop) > 0:
+                    # A tight loss-side stop is valid. A much farther target can
+                    # indicate an already tightened volatility-buffer stop.
+                    if not venue_tp or sign*(venue_tp-entry_price) <= 3*(sign*(entry_price-venue_stop)):
+                        initial_sl_val = venue_stop
+                        source = "exchange stop"
+                risk = abs(entry_price-initial_sl_val) if initial_sl_val else None
+                current_sl_val = venue_stop or initial_sl_val or 0
+                initial_tp_val = initial_tp_val or venue_tp or 0
                 pos_state = {
                     "symbol": symbol,
                     "side": side,
@@ -632,9 +643,13 @@ class TrailingStopManager:
                     "initial_sl": initial_sl_val,
                     "current_sl": current_sl_val,
                     "initial_tp": initial_tp_val,
-                    "current_tp": initial_tp_val,
-                    "risk_per_unit": risk,
+                    "current_tp": venue_tp or initial_tp_val,
+                    "risk_per_unit": risk or 0,
+                    "risk_source": source,
+                    "next_recovery": time.time()+60,
+                    "opened_contracts": abs(size),
                     "contracts": abs(size),
+                    "fill_notified": True,
                     "highest_r_reached": 0.0,
                     "lowest_r_reached": 0.0,
                     "stage": 0,
@@ -642,16 +657,33 @@ class TrailingStopManager:
                     "tp_order_id": tp_order.get("id") if tp_order else None,
                     "created_at": time.time(),
                 }
+                if original and cid.startswith(f"cl_{symbol}_{side}_"):
+                    pos_state["verified_regular_entry"] = oid
                 self.state[symbol] = pos_state
+                logger.info("Recovered %s trailing risk from %s: %s", symbol, source, risk)
+            elif (pos_state.get("risk_source") in ("unverified", "exchange stop")
+                  and time.time() >= pos_state.get("next_recovery", 0)):
+                pos_state["next_recovery"] = time.time()+60
+                original = original_bracket(self.client, pos, symbol)
+                if original:
+                    stop, target, oid, cid = original
+                    pos_state.update(initial_sl=stop, initial_tp=target, risk_source="exchange entry",
+                                     risk_per_unit=abs(entry_price-stop))
+                    if cid.startswith(f"cl_{symbol}_{side}_"):
+                        pos_state["verified_regular_entry"] = oid
+                    if pos_state.pop("risk_warning", False):
+                        self.owner_alert(self.telegram.send_message,
+                            f"🛡️ {symbol} original risk recovered from the entry bracket. Trailing resumed.")
 
-            # Always synchronize with the active open bracket child order IDs on Delta Exchange
             if sl_order:
                 pos_state["sl_order_id"] = sl_order.get("id")
             elif size != 0:
                 # Emergency protective Stop Loss placement if protection missing
                 logger.warning(f"⚠️ TrailingStopManager: Position {symbol} has NO Stop Loss order! Placing emergency stop...")
                 emer_sl = round(entry_price * 0.985, 2) if side == "buy" else round(entry_price * 1.015, 2)
-                sl_side = "sell" if side == "buy" else "buy"
+                known = positive(pos_state.get("current_sl")) or positive(pos_state.get("initial_sl"))
+                if known and (known < mark_price if side == "buy" else known > mark_price):
+                    emer_sl = (max if side == "buy" else min)(emer_sl, known)
                 try:
                     placed_sl = self.client.place_protective_stop(
                         symbol=symbol,
@@ -709,39 +741,14 @@ class TrailingStopManager:
             # Notify Telegram when order transitions to FILLED on orderbook
             if not pos_state.get("fill_notified"):
                 wallet_metrics = self.get_wallet_metrics()
-                resolved_lev = int(pos_state.get("leverage") or 0)
-                if resolved_lev <= 0:
-                    try:
-                        raw_pos_lev = float(pos.get("leverage") or 0)
-                        if raw_pos_lev > 0:
-                            resolved_lev = int(round(raw_pos_lev))
-                    except (TypeError, ValueError):
-                        pass
-                if resolved_lev <= 0:
-                    try:
-                        pos_margin = float(pos.get("margin") or pos_state.get("required_margin_usd") or 0.0)
-                        if pos_margin > 0 and entry_price > 0 and abs(size) > 0:
-                            c_val = 0.001 if "BTC" in symbol else (0.01 if "ETH" in symbol or "PAXG" in symbol or "XAU" in symbol else 1.0)
-                            if hasattr(self.client, "get_contract_value"):
-                                try:
-                                    c_val = float(self.client.get_contract_value(symbol) or c_val)
-                                except Exception:
-                                    pass
-                            notional = abs(size) * entry_price * c_val
-                            est_lev = int(round(notional / pos_margin))
-                            if est_lev > 0:
-                                resolved_lev = est_lev
-                    except Exception:
-                        pass
-                if resolved_lev <= 0:
-                    resolved_lev = 25
+                resolved_lev, leverage_source = position_leverage(self.client, pos)
                 pos_state["leverage"] = resolved_lev
                 self.owner_alert(self.telegram.notify_order_filled,
                     symbol=symbol,
                     side=side,
                     fill_price=entry_price,
                     contracts=abs(size),
-                    leverage=resolved_lev,
+                    leverage=resolved_lev, leverage_source=leverage_source,
                     sl=pos_state.get("current_sl", 0.0),
                     tp=pos_state.get("current_tp", 0.0),
                     wallet=wallet_metrics
@@ -749,9 +756,13 @@ class TrailingStopManager:
                 pos_state["fill_notified"] = True
                 self._save_state()
 
-            risk_per_unit = pos_state.get("risk_per_unit", entry_price * 0.015)
-            if risk_per_unit <= 0:
-                risk_per_unit = entry_price * 0.015
+            risk_per_unit = positive(pos_state.get("risk_per_unit"))
+            if not risk_per_unit:
+                if not pos_state.get("risk_warning"):
+                    self.owner_alert(self.telegram.send_message,
+                        f"⚠️ {symbol} original risk unavailable. Trailing paused. Check SL and TP on Delta.")
+                    pos_state["risk_warning"] = True
+                continue
 
             # Calculate current R-multiple
             if side == "buy":
@@ -760,6 +771,7 @@ class TrailingStopManager:
                 gain = entry_price - mark_price
 
             current_r = gain / risk_per_unit
+            pos_state["last_trailing_check"] = time.time()
             if current_r > pos_state.get("highest_r_reached", 0.0):
                 pos_state["highest_r_reached"] = round(current_r, 2)
             if "lowest_r_reached" not in pos_state:
@@ -776,7 +788,8 @@ class TrailingStopManager:
                 if not venue_sl or not math.isfinite(venue_sl) or venue_sl <= 0:
                     logger.warning("Skipping trail for %s with invalid exchange stop", symbol)
                     continue
-                current_sl = (max if side == "buy" else min)(current_sl, venue_sl)
+                current_sl = (max if side == "buy" else min)(positive(current_sl) or venue_sl, venue_sl)
+                pos_state["current_sl"] = current_sl
             current_stage = pos_state.get("stage", 0)
             sl_order_id = pos_state.get("sl_order_id")
             new_sl = None

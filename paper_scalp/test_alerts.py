@@ -49,9 +49,10 @@ def case(monkeypatch,tmp_path):
     o.portfolio_monitor.monitor_positions.return_value=dict(overall_status="HEALTHY",active_count=0,
         exchange_sync_status="SYNCHRONIZED",stale_data_status={"is_stale":False},
         protective_order_status={"all_protected":True})
+    from tests.candle_fixtures import trend_snapshot
     o.regime_analyst=Mock()
     o.regime_analyst.scan_universe.return_value={"symbols_data":{
-        s:dict(symbol=s,status="CONFIRMED",_raw_candles_15m={},_raw_candles_1h={})
+        s:dict(symbol=s,status="CONFIRMED",trend_snapshot=trend_snapshot("BEARISH"),_raw_candles_15m={},_raw_candles_1h={})
         for s in ("BTCUSD","ETHUSD")}}
     o._collect_news_sentiment_safe=Mock()
     o.exposure_coach=Mock()
@@ -410,3 +411,30 @@ def test_candidate_blocked_before_card(case,monkeypatch):
         a.candidate(o,"BTCUSD",end)
     o.client.set_leverage.assert_not_called()
     o.telegram_bot.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize("symbol", ["BTCUSD", "ETHUSD"])
+@pytest.mark.parametrize("fault", ["missing", "stale", "opposing"])
+def test_trend_change_after_approval_blocks_before_mutation(case, symbol, fault):
+    o, trade = case
+    trade["symbol"] = symbol
+    raw = o.regime_analyst.scan_universe.return_value["symbols_data"][symbol]
+    if fault == "missing":
+        raw.pop("trend_snapshot")
+    elif fault == "stale":
+        raw["trend_snapshot"]["closes"][14400] -= 14400
+    else:
+        raw["trend_snapshot"].update({"1h": "BULLISH", "4h": "BULLISH"})
+    with pytest.raises(d.Blocked, match="TREND"):
+        d.submit(o, trade, time.time()+60)
+    o.client.set_leverage.assert_not_called()
+    assert not any(x.args[0] == "POST" for x in o.client._request.call_args_list)
+
+
+def test_add_trend_reversal_blocks_before_stop_edit(parent):
+    o, trade, _, _ = parent
+    raw = o.regime_analyst.scan_universe.return_value["symbols_data"]["BTCUSD"]
+    raw["trend_snapshot"]["1h"] = "BULLISH"
+    with pytest.raises(d.Blocked, match="HIGHER_TIMEFRAME_CONFLICT"):
+        d.submit(o, trade, time.time()+60)
+    o.client.edit_order.assert_not_called()

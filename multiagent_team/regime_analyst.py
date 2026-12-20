@@ -878,7 +878,7 @@ class RegimeAnalystAgent:
         analysis["trend_snapshot"] = {
             "15m": (frames.get("15m") or {}).get("trend"),
             "1h": (frames.get("1h") or {}).get("direction"),
-            "4h": (frames.get("4h") or {}).get("direction") if candles_4h else None,
+            "4h": (frames.get("4h") or {}).get("direction") if (frames.get("4h") or {}).get("available") else None,
             "closes": {period: int(bars["t"][-1]) + period for period, bars in
                        ((900, candles_15m), (3600, candles_1h), (14400, candles_4h)) if bars},
         }

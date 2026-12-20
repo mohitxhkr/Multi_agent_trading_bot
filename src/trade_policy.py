@@ -81,13 +81,37 @@ def trailing_levels(current_r, stage, entry, risk, volatile=False, cost_rate=ROU
 def current_trend(snapshot, now):
     """Check the last completed bars without mixing in a still-forming candle."""
     try:
+        if any(snapshot.get(tf) not in ("BULLISH", "BEARISH", "NEUTRAL")
+               for tf in ("15m", "1h", "4h")):
+            return False
         closes = snapshot["closes"]
         for period in (900, 3600, 14400):
             end = closes.get(period, closes.get(str(period)))
-            if end is None and period == 14400 and not snapshot.get("4h"):
-                continue  # optional context, never label a missing frame as aligned
             if end != now - now % period:
                 return False
         return True
     except (KeyError, AttributeError, TypeError, ValueError):
         return False
+
+
+def trend_warning(snapshot, side, now, *, scalp=False, sideways=False, adding=False):
+    """Return the reason to defer an entry, or None. Neutral is an observed reading."""
+    if not current_trend(snapshot, now):
+        return "TREND_DATA_UNAVAILABLE_OR_STALE"
+    if side not in ("buy", "sell"):
+        return "INVALID_DIRECTION"
+    aligned, opposite = ("BULLISH", "BEARISH") if side == "buy" else ("BEARISH", "BULLISH")
+    higher = (snapshot["1h"], snapshot["4h"])
+    if scalp and sideways and not adding:
+        # The separate 5m detector must still confirm rejection of the range edge.
+        if (*higher, snapshot["15m"]).count(opposite) >= 2:
+            return "RANGE_TREND_CONFLICT"
+        return None
+    if scalp and not adding and snapshot["15m"] == aligned and aligned in higher:
+        # A fast continuation can lead one lagging higher timeframe.
+        return None
+    if opposite in higher:
+        return "HIGHER_TIMEFRAME_CONFLICT"
+    if scalp and aligned not in (*higher, snapshot["15m"]):
+        return "SCALP_TREND_UNCONFIRMED"
+    return None

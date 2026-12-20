@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from multiagent_team.deterministic_safety_controller import DeterministicSafetyController
 from .worker import market, TICK
+from src.trade_policy import current_trend
 
 
 class Blocked(Exception):
@@ -115,6 +116,7 @@ def validate(o, trade, confirmed=False):
     active, pending = portfolio(o,symbol,parent)
     require(trade.get("scalp_history",{}).get("passed") is True
             and 0<=time.time()-trade.get("checked_at",0)<60, "agent approval missing or stale")
+    require(current_trend(trade.get("trend_snapshot"), time.time()), "STALE_TREND")
     require(len(active)+len(pending)+int(not parent)<=trade["allowed_positions"],"posture limit")
     wallet = result(c.get_wallet_balances())
     equity = max((float(b["balance"]) for b in wallet if b["asset_symbol"] in ("USD","USDT")), default=0)
@@ -198,6 +200,7 @@ def submit(o, trade, deadline):
         require(float(lev["leverage"]) == trade["leverage"], "leverage not verified")
     token = validate(o, trade, confirmed=True)
     require(not o.emergency_controller.is_halted()[0], "paused")
+    require(current_trend(trade.get("trend_snapshot"), time.time()), "STALE_TREND")
     order = o.execution_agent.submit_demo_scalp(
         dict(trade,gate_decision="APPROVED",owner_confirmed=True), token,
         o.demo_safety,deadline)

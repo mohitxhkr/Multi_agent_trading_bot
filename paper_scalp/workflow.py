@@ -4,6 +4,7 @@ import math
 import time
 
 from .demo import Blocked, demo, require
+from src.trade_policy import trend_warning
 
 LOG = logging.getLogger("demo-workflow")
 
@@ -24,10 +25,12 @@ def qualify(o, trade):
     require(all(assets.get(s,{}).get("status") in ("CONFIRMED","PROVISIONAL")
                 and not assets[s].get("error") for s in ("BTCUSD","ETHUSD")), "REGIME_VETO")
     raw = assets[symbol]
-    if "trend_snapshot" in raw:
-        from src.trade_policy import current_trend
-        require(current_trend(raw["trend_snapshot"], time.time()), "STALE_TREND")
-        trade["trend_snapshot"] = raw["trend_snapshot"]
+    snapshot = raw.get("trend_snapshot")
+    warning = trend_warning(snapshot, trade["side"], time.time(), scalp=True,
+                            sideways=trade.get("sideways") is True, adding=bool(trade.get("parent")))
+    if warning:
+        raise Blocked(warning)
+    trade["trend_snapshot"] = snapshot
     for key,profile in (("order_blocks","order_block_profile"),("area_of_interest","area_of_interest_profile")):
         intraday = (raw.get("macro_15m") or {}).get(key)
         if intraday or raw.get(key):

@@ -122,6 +122,11 @@ def test_confirmation_requires_fresh_venue_positions_and_balance():
     client.get_wallet_balances.return_value = {"success": True, "result": [balance]}
     tick = {"mark_price": 100, "quotes": {"best_bid": 99.99, "best_ask": 100}}
     client.get_ticker.return_value = {"success": True, "result": tick}
+    from tests.candle_fixtures import attach_trend
+    attach_trend(orch, trade)
+    trade["regular_trend_gate"] = True
+    orch.regime_analyst.analyze_symbol.return_value.update(
+        directional_bias="BULLISH", macro_15m={"macd": {"bias": "BULLISH"}})
     assert orch._fresh_safety(trade)["passed"]
     client.get_ticker.assert_called_with("BTCUSD", use_execution_venue=True)
     positions.append({"size": 1, "product_symbol": "ETHUSD"})

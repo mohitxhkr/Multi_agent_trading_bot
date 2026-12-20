@@ -36,16 +36,19 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             "symbols_data": {
                 "BTCUSD": {
                     "regime": "TRENDING_DOWN",
+                    "macro_4h": {"regime": "MACRO_NEUTRAL"},
                     "macro_15m": {"macd": {"bias": "BEARISH"}},
                     "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 1.2},
                 },
                 "ETHUSD": {
                     "regime": "TRENDING_DOWN",
+                    "macro_4h": {"regime": "MACRO_NEUTRAL"},
                     "macro_15m": {"macd": {"bias": "BEARISH"}},
                     "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 0.0},
                 },
                 "XAUUSD": {
                     "regime": "TRENDING_DOWN",
+                    "macro_4h": {"regime": "MACRO_NEUTRAL"},
                     "macro_15m": {"macd": {"bias": "BEARISH"}},
                     "candlestick_footprints": {"bias": "BEARISH", "vol_ratio": 1.1},
                 },
@@ -131,9 +134,9 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         orch = self._make_orch()
         scan_results = {
             "symbols_data": {
-                "ETHUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
-                "SOLUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
-                "BTCUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "ETHUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_4h": {"regime": "MACRO_NEUTRAL"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "SOLUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_4h": {"regime": "MACRO_NEUTRAL"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "BTCUSD": {"regime": "TRENDING_DOWN", "directional_bias": "BEARISH", "macro_4h": {"regime": "MACRO_NEUTRAL"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
             }
         }
         cands = [
@@ -168,9 +171,9 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
         orch = self._make_orch()
         scan_results = {
             "symbols_data": {
-                "BTCUSD": {"regime": "TRENDING_DOWN", "macro_15m": {"macd": {"bias": "BEARISH"}}},
-                "ETHUSD": {"regime": "TRENDING_DOWN", "macro_15m": {"macd": {"bias": "BEARISH"}}},
-                "XAUUSD": {"regime": "TRENDING_DOWN", "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "BTCUSD": {"regime": "TRENDING_DOWN", "macro_4h": {"regime": "MACRO_NEUTRAL"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "ETHUSD": {"regime": "TRENDING_DOWN", "macro_4h": {"regime": "MACRO_NEUTRAL"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
+                "XAUUSD": {"regime": "TRENDING_DOWN", "macro_4h": {"regime": "MACRO_NEUTRAL"}, "macro_15m": {"macd": {"bias": "BEARISH"}}},
             }
         }
         cands = [
@@ -371,6 +374,8 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             "exposure_posture": {"exposure_ceiling_pct": 80.0},
         }
         with patch("multiagent_team.orchestrator.fresh_quote", return_value={"ask_price": 2000.0, "bid_price": 1999.0, "spread_pct": 0.05}):
+            from tests.candle_fixtures import attach_trend
+            attach_trend(orch, trade)
             res = orch._fresh_safety(trade)
 
         self.assertTrue(res.get("passed"))

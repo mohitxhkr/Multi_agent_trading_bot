@@ -116,6 +116,19 @@ class MultiAgentTradingOrchestrator:
 
         self._trend_orderflow_rejections: Dict[str, Dict[str, str]] = {}
 
+    @staticmethod
+    def _regular_alignment(side, analysis):
+        """Use the same combined bias and MACD criteria at scan and confirmation."""
+        regime = str(analysis.get("regime") or "").upper()
+        bias = str(analysis.get("directional_bias") or regime).upper()
+        macd = str(((analysis.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
+        if side not in ("buy", "sell"):
+            return False, False
+        expected, opposite, move = (("BULLISH", "BEARISH", "UP") if side == "buy"
+                                    else ("BEARISH", "BULLISH", "DOWN"))
+        return (opposite not in bias and (expected in bias or move in regime),
+                expected in macd and opposite not in macd)
+
     def _apply_trend_orderflow_gate(
         self,
         candidates: List[Dict[str, Any]],
@@ -200,12 +213,9 @@ class MultiAgentTradingOrchestrator:
             is_sweep_c = "SWEEP" in strat_upper_c
             is_impulse_c = "IMPULSE_SCALP" in strat_upper_c
             is_fvg_c = "FVG" in strat_upper_c
-            htf_ok = (
-                (sd_c == "buy" and ("BULLISH" in h1_dir_c or "UP" in h1_reg_c))
-                or (sd_c == "sell" and ("BEARISH" in h1_dir_c or "DOWN" in h1_reg_c))
-            )
+            htf_ok, macd_ok = self._regular_alignment(sd_c, sym_scan)
             h4_ok = (
-                (not h4_reg_c or h4_reg_c == "UNKNOWN" or "NEUTRAL" in h4_reg_c)
+                h4_reg_c in ("MACRO_NEUTRAL", "NEUTRAL")
                 or (sd_c == "buy" and ("BULLISH" in h4_reg_c or "UP" in h4_reg_c))
                 or (sd_c == "sell" and ("BEARISH" in h4_reg_c or "DOWN" in h4_reg_c))
             )
@@ -213,17 +223,17 @@ class MultiAgentTradingOrchestrator:
                 (sd_c == "buy" and fp_bias_c in ("BULLISH", "NEUTRAL"))
                 or (sd_c == "sell" and fp_bias_c in ("BEARISH", "NEUTRAL"))
             )
-            macd_ok = (sd_c == "buy" and "BULLISH" in macd15_c) or (sd_c == "sell" and "BEARISH" in macd15_c)
             min_sc_ed = 95 if (is_impulse_c or is_fvg_c) else 93
             min_vol_ed = 1.50 if is_impulse_c else 0.90
 
             if is_tier1 and htf_ok and h4_ok and fp_ok and macd_ok and points >= min_sc_ed and fp_vol_c >= min_vol_ed:
+                c["regular_trend_gate"] = True
                 ed_qualified.append(c)
             else:
                 failures = [
                     detail for ok, detail in (
                         (is_tier1, "outside BTC/ETH"),
-                        (htf_ok, f"1H {h1_dir_c or 'unknown'}"),
+                        (htf_ok, f"Combined bias {h1_dir_c or 'unknown'}"),
                         (h4_ok, f"4H {h4_reg_c}"),
                         (fp_ok, f"footprint {fp_bias_c}"),
                         (macd_ok, f"15m MACD {macd15_c or 'unknown'}"),
@@ -923,6 +933,8 @@ class MultiAgentTradingOrchestrator:
             "tracked_positions": tracked,
         })
 
+        if candidate.get("regular_trend_gate"):
+            decision["regular_trend_gate"] = True
         if candidate.get("trend_snapshot"):
             decision["trend_snapshot"] = candidate["trend_snapshot"]
         return decision
@@ -960,10 +972,28 @@ class MultiAgentTradingOrchestrator:
             return {"passed": False, "failure_code": "PREFLIGHT_VETO", "reason": reason}
 
         try:
-            from src.trade_policy import current_trend
-            if "trend_snapshot" in trade and not current_trend(trade["trend_snapshot"], time.time()):
-                return veto("Trend candles changed or are stale. A fresh scan is required.")
+            from src.trade_policy import current_trend, trend_warning
             symbol = trade["symbol"]
+            side = trade["side"]
+            warning = trend_warning(trade.get("trend_snapshot"), side, time.time())
+            if warning:
+                return veto(warning)
+            if approved:
+                # Refresh only the confirmed asset. Never replace the approved order parameters.
+                analysis = self.regime_analyst.analyze_symbol(symbol, resolution="15")
+                if (not isinstance(analysis, dict) or analysis.get("error")
+                        or analysis.get("status") not in ("CONFIRMED", "PROVISIONAL")
+                        or analysis.get("symbol") != symbol or analysis.get("news_blocked")):
+                    return veto("Unable to reconfirm market conditions")
+                fresh = analysis.get("trend_snapshot")
+                warning = trend_warning(fresh, side, time.time())
+                if warning:
+                    return veto(warning)
+                if trade.get("regular_trend_gate"):
+                    if not all(self._regular_alignment(side, analysis)):
+                        return veto("Combined bias or 15m MACD no longer confirms the trade")
+                elif self._is_counter_trend_direction(side, analysis):
+                    return veto("Counter-trend at confirmation")
             pos = self.client.get_positions()
             wallet = self.client.get_wallet_balances()
             positions = verified_positions(pos)
@@ -1022,6 +1052,8 @@ class MultiAgentTradingOrchestrator:
                 return veto("Executable price exceeds approved risk")
             if sign * (price - trade["estimated_liquidation_price"]) + 1e-9 < system_config.liquidation_buffer_multiple * distance:
                 return veto("Insufficient liquidation buffer at executable price")
+            if not current_trend(trade.get("trend_snapshot"), time.time()):
+                return veto("Trend candle rolled over. Request a fresh proposal.")
             return self.safety_controller.validate_and_issue_token(
                 trade_setup=trade, account_equity=equity, active_positions=positions, market_data=quote,
                 telegram_approval={"approved": True, "expired": False} if approved else None)

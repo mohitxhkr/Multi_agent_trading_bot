@@ -131,6 +131,8 @@ def test_demo_basis_does_not_change_market_signal_or_override_drift(side):
     orch.safety_controller.validate_and_issue_token.return_value = {"passed": True}
     plan.update(contracts=1, contract_value=1, required_margin_usd=5, risk_budget=2,
                 estimated_liquidation_price=90 if side == "buy" else 110)
+    from tests.candle_fixtures import attach_trend
+    attach_trend(orch, plan)
     assert orch._fresh_safety(plan)["passed"]
     assert orch._fresh_safety(plan, approved=True)["passed"]
     quotes[1] = ticker(103, side)

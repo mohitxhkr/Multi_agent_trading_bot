@@ -298,6 +298,10 @@ def run_scanner_loop():
     telegram = TelegramNotifier()
     scanner_status["telegram_configured"] = telegram.enabled
     orchestrator = MultiAgentTradingOrchestrator(client=client, interactive=False)
+    # Keep subscriber fan-out off the stop monitor and preserve notification order.
+    from concurrent.futures import ThreadPoolExecutor
+    orchestrator.trailing_stop_manager.level_dispatch = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="stop-alerts")
     _active_orchestrator = orchestrator
     from multiagent_team import proposal_history
     proposal_history.start()

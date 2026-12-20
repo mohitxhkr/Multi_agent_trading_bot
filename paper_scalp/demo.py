@@ -1,4 +1,5 @@
 """Execution-venue checks and recovery for owner-approved demo scalps."""
+import logging
 import math
 import re
 import time
@@ -157,7 +158,6 @@ def validate(o, trade, confirmed=False):
                                 for p in active}), leverage=trade["leverage"],
         reserved_entries=pending)
     if decision.get("gate_decision") != "APPROVED":
-        import logging
         logging.getLogger("demo-workflow").info("SC29 %s risk veto: %s",symbol,decision.get("reason"))
         raise Blocked("risk gate")
     require(decision["contracts"] >= 1
@@ -336,5 +336,14 @@ def reconcile(o, only_symbol=None):
             return cid+(" timeout exit requested" if protected else "protection unverified, exit requested")
         if hasattr(o,"trailing_stop_manager"):
             o.trailing_stop_manager.demo_brackets[symbol] = (float(pos["entry_price"]),time.monotonic())
+            manager = o.trailing_stop_manager
+            key = (cid, info["qty"], info["stop"])
+            if getattr(manager, "_scalp_levels", {}).get(symbol) != key:
+                try:
+                    manager.notify_filled_levels(symbol, "sell", float(pos["entry_price"]),
+                                                 info["stop"], info["target"], "Fixed bracket · no trailing")
+                    manager._scalp_levels = {**getattr(manager, "_scalp_levels", {}), symbol: key}
+                except Exception:
+                    logging.getLogger("demo-workflow").warning("Scalp subscriber update failed", exc_info=True)
         return cid+(" scaled, protected" if info["qty"]==2 else " filled, protected")
     return "flat"

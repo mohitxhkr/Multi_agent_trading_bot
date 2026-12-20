@@ -76,3 +76,18 @@ def trailing_levels(current_r, stage, entry, risk, volatile=False, cost_rate=ROU
     if stage < 1 and current_r >= 1.2:
         return 1, -0.15 if volatile else min(0.35, max(0.15, entry * cost_rate / risk)), None
     return stage, None, None
+
+
+def current_trend(snapshot, now):
+    """Check the last completed bars without mixing in a still-forming candle."""
+    try:
+        closes = snapshot["closes"]
+        for period in (900, 3600, 14400):
+            end = closes.get(period, closes.get(str(period)))
+            if end is None and period == 14400 and not snapshot.get("4h"):
+                continue  # optional context, never label a missing frame as aligned
+            if end != now - now % period:
+                return False
+        return True
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False

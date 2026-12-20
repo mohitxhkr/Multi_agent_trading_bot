@@ -124,7 +124,7 @@ class MultiAgentTradingOrchestrator:
     ) -> List[Dict[str, Any]]:
         """
         Shared Multi-Timeframe Trend & Order-Flow Quality Gate used by BOTH the automatic scanner
-        and the Telegram /trade scan to ensure setups align with 1H+4H trend, 15m MACD,
+        and the Telegram /trade scan to ensure setups align with combined bias and 4H trend, 15m MACD,
         candlestick footprint order flow, volume (>= 0.90x), and raw confluence points (>= 93).
         - Explicitly preserves scale-in candidates when allow_scale_in=True.
         - Rejects individual candidates missing footprint data instead of bypassing the batch.
@@ -893,6 +893,8 @@ class MultiAgentTradingOrchestrator:
     @staticmethod
     def _attach_zones(candidate, analysis):
         # Level alerts and scale-ins do not pass through the regular detector.
+        if (analysis or {}).get("trend_snapshot"):
+            candidate["trend_snapshot"] = analysis["trend_snapshot"]
         intraday = (analysis or {}).get("macro_15m") or {}
         for key, dest in (("order_blocks","order_block_profile"),("area_of_interest","area_of_interest_profile")):
             profile = intraday.get(key) or (analysis or {}).get(key)
@@ -916,10 +918,14 @@ class MultiAgentTradingOrchestrator:
                 return {"gate_decision": "REJECTED", "reason": f"Testnet pricing failed: {exc}"}
             except Exception as exc:
                 return {"gate_decision": "REJECTED", "reason": f"Testnet quote unavailable ({type(exc).__name__})"}
-        return self.risk_gatekeeper.evaluate_candidate({
+        decision = self.risk_gatekeeper.evaluate_candidate({
             **candidate, "exposure_posture": posture or {},
             "tracked_positions": tracked,
         })
+
+        if candidate.get("trend_snapshot"):
+            decision["trend_snapshot"] = candidate["trend_snapshot"]
+        return decision
 
     def _screen_history(self, candidate, candles15, hourly, candles_5m=None):
         """Freeze tick-aligned geometry before historical validation and sizing."""
@@ -954,6 +960,9 @@ class MultiAgentTradingOrchestrator:
             return {"passed": False, "failure_code": "PREFLIGHT_VETO", "reason": reason}
 
         try:
+            from src.trade_policy import current_trend
+            if "trend_snapshot" in trade and not current_trend(trade["trend_snapshot"], time.time()):
+                return veto("Trend candles changed or are stale. A fresh scan is required.")
             symbol = trade["symbol"]
             pos = self.client.get_positions()
             wallet = self.client.get_wallet_balances()
@@ -1527,8 +1536,27 @@ class MultiAgentTradingOrchestrator:
 
         # Agent 6: Telegram 2-Way Human Authorization Gate
         executed_records = []
+        by_symbol = {c["symbol"]: c for c in candidates}
+        reviewed = set()
         last_outcome = None
         for trade in eligible_trades:
+            symbol = trade["symbol"]
+            if symbol in reviewed:
+                continue
+            reviewed.add(symbol)
+            if executed_records:
+                # The preceding order changed available margin and portfolio exposure.
+                source = by_symbol[symbol]
+                trade = self._evaluate_risk(source, posture_data)
+                if trade.get("gate_decision") != "APPROVED":
+                    self.system_monitor.record_trade_rejection("RISK_GATE_REJECT", symbol, trade.get("reason", ""))
+                    continue
+                trade.update(confluence=source.get("confluence", {}), time_machine=source["time_machine"])
+                if sentiment_report:
+                    trade["sentiment_report"] = (sentiment_report.model_dump() if hasattr(sentiment_report, "model_dump")
+                                                 else sentiment_report.dict())
+                if not self._accounts_for(trade, executed_records):
+                    continue
             # 1. Background Pre-Validation by Safety Controller & Agents BEFORE Telegram proposal
             pre_safety = self._fresh_safety(trade)
             if not pre_safety.get("passed"):
@@ -1609,7 +1637,8 @@ class MultiAgentTradingOrchestrator:
                 execute_now = self.telegram_bot.request_trade_confirmation(
                     trade_spec=trade,
                     timeout_seconds=300,
-                    client=self.client
+                    client=self.client,
+                    while_waiting=self.trailing_stop_manager.check_and_update_trailing_stops,
                 )
             elif self.interactive and not india_demo(self.client):
                 user_choice = input("\n   ❓ Confirm order execution on Delta Exchange? [y/N]: ").strip().lower()
@@ -1713,12 +1742,10 @@ class MultiAgentTradingOrchestrator:
 
                 # Journal execution into persistent memory
                 self.portfolio_monitor.journal_execution(exec_res, trade)
-                executed_records.append(exec_res)
 
                 wallet_metrics = self.trailing_stop_manager.get_wallet_metrics()
                 self.telegram.notify_trade_execution(exec_res, trade, wallet=wallet_metrics)
-                
-                return {
+                executed_records.append({
                     "status": "SUCCESS",
                     "trade_id": exec_res["trade_id"],
                     "order_id": exec_res.get("order_id"),
@@ -1730,7 +1757,7 @@ class MultiAgentTradingOrchestrator:
                     "stop_loss_price": exec_res.get("stop_loss_price") or trade.get("stop_loss_price"),
                     "take_profit_price": exec_res.get("take_profit_price") or trade.get("take_profit_price"),
                     "required_margin_usd": exec_res.get("required_margin_usd") or trade.get("required_margin_usd"),
-                }
+                })
             else:
                 print(f"   ⚠️ Order execution failed on Delta Exchange: {exec_res.get('error')}")
                 self._set_proposal_cooldown(trade.get("symbol", ""), time.time())
@@ -1745,6 +1772,8 @@ class MultiAgentTradingOrchestrator:
                 }
                 continue
 
+        if executed_records:
+            return self._batch_result(executed_records)
         if last_outcome is not None:
             return last_outcome
         return {"status": "REJECTED", "code": "PREFLIGHT_VETO", "cycles_elapsed": round(time.time() - cycle_start, 2)}
@@ -1788,6 +1817,23 @@ class MultiAgentTradingOrchestrator:
             self.system_monitor.record_telegram_delivery(False, "rejection")
             logger.error("Telegram rejection failed (%s)", type(e).__name__)
 
+    @staticmethod
+    def _accounts_for(decision, orders):
+        """Wait for prior entries to appear in the new sizing snapshot."""
+        positions = dict(decision.get("positions_at_sizing") or [])
+        for order in orders:
+            size = positions.get(order["symbol"], 0)
+            if size * (1 if order["side"] == "buy" else -1) < order["contracts"]:
+                logger.warning("Deferring next proposal pending reconciliation of %s", order["symbol"])
+                return False
+        return True
+
+    @staticmethod
+    def _batch_result(orders):
+        if len(orders) == 1:
+            return orders[0]
+        return dict(orders[0], executions=orders, notified=True)
+
     def propose_on_demand_trade(
         self,
         symbol: Optional[str] = None,
@@ -1797,7 +1843,7 @@ class MultiAgentTradingOrchestrator:
         """
         Build an institutional trade proposal on demand:
         - If symbol is None or 'ALL': Scans all universe assets (BTC, ETH),
-          evaluates strategies across all assets, and selects the #1 highest-probability trade.
+          evaluates strategies across all assets, and reviews each qualifying asset separately.
         - If symbol is provided: Targets that specific asset.
         Passes through Agent 5 (Risk Gatekeeper) with $2-$4 dollar risk sizing,
         presents interactive confirmation buttons directly on Telegram,
@@ -1950,28 +1996,7 @@ class MultiAgentTradingOrchestrator:
                     self.notify_telegram_rejection("PORTFOLIO", reason, "NO_SETUPS_FOUND", chat_id=chat_id)
                     return {"status": "REJECTED", "code": "NO_SETUPS_FOUND", "reason": reason, "notified": True}
 
-                tm_reject_reasons = []
-                for cand in candidates:
-                    c_sym = cand.get("symbol", "")
-                    sym_raw = (scan_results.get("symbols_data") or {}).get(c_sym) or {}
-                    c15 = sym_raw.get("_raw_candles_15m")
-                    c1h = sym_raw.get("_raw_candles_1h")
-                    c5m = sym_raw.get("_raw_candles_5m")
-                    tm_res = self._screen_history(cand, c15, c1h, candles_5m=c5m) or {}
-                    cand["time_machine"] = tm_res
-                    if tm_res.get("passed"):
-                        candidate = cand
-                        candles_15m = c15 or {}
-                        symbol = c_sym
-                        side = cand.get("side")
-                        break
-                    else:
-                        tm_reject_reasons.append(tm_res.get("reason") or "Recent history failed")
-
-                if not candidate:
-                    reason = tm_reject_reasons[0] if tm_reject_reasons else f"All setups rejected by historical checks."
-                    self.notify_telegram_rejection("PORTFOLIO", reason, "TIME_MACHINE_VETO", chat_id=chat_id)
-                    return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
+                return self._review_scan(candidates, scan_results, posture_data, sentiment_report, chat_id)
 
         if not symbol:
             symbol = "BTCUSD"
@@ -2134,6 +2159,7 @@ class MultiAgentTradingOrchestrator:
                     self.notify_telegram_rejection(symbol, reason, "COUNTER_TREND_VETO", chat_id=chat_id)
                     return {"status": "REJECTED", "code": "COUNTER_TREND_VETO", "reason": reason, "notified": True}
 
+                self._attach_zones(candidate, analysis)
                 side = candidate["side"]
                 ed_checked = self._apply_trend_orderflow_gate(
                     [candidate], {"symbols_data": {symbol: analysis}}, allow_scale_in=True
@@ -2173,6 +2199,42 @@ class MultiAgentTradingOrchestrator:
                         "side": side
                     }
 
+        return self._review_candidate(candidate, candles_15m, candles_1h, posture_data,
+                                      sentiment_report, chat_id, is_scale_in)
+
+    def _review_scan(self, candidates, scan_results, posture_data, sentiment_report, chat_id):
+        orders, reviewed = [], set()
+        last = None
+        reason = "Recent history failed"
+        for candidate in candidates:
+            symbol = candidate["symbol"]
+            if symbol in reviewed:
+                continue
+            raw = scan_results["symbols_data"].get(symbol) or {}
+            self._attach_zones(candidate, raw)
+            c15, c1h = raw.get("_raw_candles_15m"), raw.get("_raw_candles_1h")
+            history = self._screen_history(candidate, c15, c1h, candles_5m=raw.get("_raw_candles_5m")) or {}
+            if not history.get("passed"):
+                reason = history.get("reason") or reason
+                continue
+            reviewed.add(symbol)
+            candidate["time_machine"] = history
+            last = self._review_candidate(candidate, c15 or {}, c1h or {}, posture_data,
+                                          sentiment_report, chat_id, False, orders)
+            if last["status"] == "SUCCESS":
+                orders.append(last)
+            elif last["status"] == "FAILED":
+                break
+        if orders:
+            return self._batch_result(orders)
+        if last:
+            return last
+        self.notify_telegram_rejection("PORTFOLIO", reason, "TIME_MACHINE_VETO", chat_id=chat_id)
+        return {"status": "REJECTED", "code": "TIME_MACHINE_VETO", "reason": reason, "notified": True}
+
+    def _review_candidate(self, candidate, candles_15m, candles_1h, posture_data,
+                          sentiment_report, chat_id, is_scale_in, prior_orders=()):
+        symbol, side = candidate["symbol"], candidate.get("side")
         # 4. Final recent Time Machine check + Risk Gatekeeper evaluation
         tm_check = candidate.get("time_machine")
         if not isinstance(tm_check, dict) or not tm_check:
@@ -2218,6 +2280,8 @@ class MultiAgentTradingOrchestrator:
         if is_scale_in:
             decision["is_scale_in"] = True
 
+        if prior_orders and not self._accounts_for(decision, prior_orders):
+            return {"status": "SKIPPED", "code": "AWAITING_RECONCILIATION"}
         # 5. Background Pre-Validation by Safety Controller BEFORE Telegram Proposal
         pre_safety = self._fresh_safety(decision) or {}
         if not pre_safety.get("passed"):

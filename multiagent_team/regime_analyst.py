@@ -874,6 +874,14 @@ class RegimeAnalystAgent:
         analysis["supporting_evidence"] = regime_meta["supporting_evidence"]
         analysis["conflicting_evidence"] = regime_meta["conflicting_evidence"]
         analysis["signal_timestamp"] = candles_15m["t"][-1] + 900
+        frames = regime_meta.get("timeframe_analysis") or {}
+        analysis["trend_snapshot"] = {
+            "15m": (frames.get("15m") or {}).get("trend"),
+            "1h": (frames.get("1h") or {}).get("direction"),
+            "4h": (frames.get("4h") or {}).get("direction") if candles_4h else None,
+            "closes": {period: int(bars["t"][-1]) + period for period, bars in
+                       ((900, candles_15m), (3600, candles_1h), (14400, candles_4h)) if bars},
+        }
         analysis["is_provisional"] = regime_meta["is_provisional"]
         analysis["reason"] = regime_meta["reason"]
         analysis["status"] = regime_meta["status"]

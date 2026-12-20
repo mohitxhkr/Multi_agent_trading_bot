@@ -109,9 +109,9 @@ def section(trade,scalp=False):
         lines = [heading]
         if n:
             flat = n - stats["wins"] - stats["losses"]
-            lines.append(f"🟢 Wins <b>{stats['wins']}</b>   ·   🔴 Losses <b>{stats['losses']}</b>"
-                         + (f"   ·   ⚪ {flat} flat" if flat else ""))
-            lines.append(f"🏆 Win rate <b>{stats['win_rate_pct']:.1f}%</b> · {n} trades")
+            lines.append(f"Wins <b>{stats['wins']}</b> · Losses <b>{stats['losses']}</b>"
+                         + (f" · {flat} flat" if flat else ""))
+            lines.append(f"Win rate <b>{stats['win_rate_pct']:.1f}%</b> · {n} trades")
         else:
             lines.append("No completed matches")
         model = "SC29 base" if scalp else "15m strategy proxy"
@@ -121,10 +121,10 @@ def section(trade,scalp=False):
         if mc["simulations"]:
             lines.extend([
                 f"{mc['simulations']:,} simulations · {mc['risk_fraction']:.0%} risk per trade",
-                f"📈 Profit probability <b>{mc['probability_profit']:.1%}</b> · Loss <b>{mc['probability_loss']:.1%}</b>",
-                f"💰 Median return <b>{mc['median_final_equity']-1:+.1%}</b>",
-                f"📉 5th percentile return {mc['final_equity']['p5']-1:+.1%}",
-                f"🛡️ Chance of drawdown &gt;{mc['drawdown_limit']:.0%} · {mc['probability_drawdown_exceeded']:.1%}",
+                f"Profit chance <b>{mc['probability_profit']:.1%}</b> · Loss <b>{mc['probability_loss']:.1%}</b>",
+                f"Median return <b>{mc['median_final_equity']-1:+.1%}</b>",
+                f"5th percentile {mc['final_equity']['p5']-1:+.1%}",
+                f"Chance of drawdown &gt;{mc['drawdown_limit']:.0%} · {mc['probability_drawdown_exceeded']:.1%}",
             ])
         else:
             lines.append("Need at least 12 completed trades" if n < 12 else "Simulation unavailable")

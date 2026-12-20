@@ -132,6 +132,8 @@ def test_new_card_keeps_live_zones_and_owner_privacy(monkeypatch):
     owner = bot.format_trade_proposal_card(trade,90)
     public = bot.format_subscriber_trade_proposal_card(trade)
     for card in (owner,public):
+        assert "━━" not in card and "<u>" not in card
+        assert card.index("📍 Entry") < card.index("🛑 Stop") < card.index("🎯 TP") < card.index("📊 <b>Backtest")
         assert "142pts" not in card and "96.34/100" in card
         assert "15m · nearest demand" in card and "$97.00 – $98.00" in card
         assert "1h · retest bearish" in card and "$104.00 – $106.00" in card
@@ -174,7 +176,7 @@ def test_read_only_scalp_and_regular_levels(monkeypatch):
     bot.send_message.assert_called_once()
     msg = bot.send_message.call_args.args[0]
     assert bot.send_message.call_args.kwargs == dict(chat_id="2", reply_markup=None)
-    assert "+1.2R at $101.20 → SL $100.16" in msg and "+1.6R at $101.60 → SL $100.60" in msg
+    assert "Planned trailing" not in msg and "+1.2R" not in msg and "🛑 Stop" in msg
     assert "secret-id" not in msg and "4 contracts" not in msg and "25x" not in msg
     trade.update(scalp_history=dict(status="CAUTION"),posture="TEST",approve_by="12:00 IST",side="sell",
                  stop_loss_price=101,take_profit_price=98)
@@ -232,3 +234,82 @@ def test_card_counts_flat_separately_and_skips_small_simulation(monkeypatch):
     card = history.section(proposal())
     assert "Wins <b>2</b>" in card and "Losses <b>1</b>" in card and "1 flat" in card
     assert "50.0%" in card and "Need at least 12" in card
+
+
+@pytest.mark.parametrize("volatile,expected", [(False, 100.6), (True, 100.4)])
+def test_subscriber_levels_follow_fill_and_automated_stop(tmp_path, volatile, expected):
+    from src.trailing_stop_manager import TrailingStopManager
+    client, notifier = Mock(), Mock(chat_id="owner")
+    notifier.subscriber_manager.get_active_subscribers.return_value = [
+        dict(chat_id="owner"), dict(chat_id="guest"), dict(chat_id="guest")]
+    manager = TrailingStopManager(client, notifier, str(tmp_path/"state.json"), Mock(), Mock())
+    manager._is_market_highly_volatile = lambda state: volatile
+    manager.get_wallet_metrics = lambda: {}
+    manager.register_initial_trade("BTCUSD","buy",100,99,102,1,entry_order_id=1)
+    notifier.send_message.assert_not_called()
+    pos = dict(product_symbol="BTCUSD",product_id=1,size=1,entry_price=100,mark_price=100)
+    client.get_positions.return_value = dict(success=True,result=[pos])
+    client.get_open_orders.return_value = dict(success=True,result=[
+        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=99,side="sell"),
+        dict(product_id=1,id=3,stop_order_type="take_profit_order",stop_price=102,side="sell")])
+    client.round_to_tick.side_effect = lambda symbol, price: price
+    client.edit_order.return_value = dict(success=True)
+    manager.check_and_update_trailing_stops()
+    manager.check_and_update_trailing_stops()
+    assert notifier.send_message.call_count == 1
+    msg = notifier.send_message.call_args
+    assert msg.kwargs == {"chat_id":"guest"} and "$99.00" in msg.args[0]
+    assert "Filled" in msg.args[0] and "contracts" not in msg.args[0]
+    pos["mark_price"] = 101.7
+    manager.check_and_update_trailing_stops()
+    assert client.edit_order.call_args.kwargs["stop_price"] == expected
+    assert f"${expected:.2f}" in notifier.send_message.call_args.args[0]
+
+
+@pytest.mark.parametrize("second_approved", [True, False])
+def test_two_asset_review_requires_separate_checks_and_skips_duplicates(second_approved):
+    from multiagent_team.orchestrator import MultiAgentTradingOrchestrator as Bot
+    bot = Bot.__new__(Bot)
+    bot.client = demo()
+    bot.telegram_bot = Mock(is_configured=True)
+    bot.telegram_bot.request_trade_confirmation.side_effect = [True, second_approved]
+    bot._screen_history = Mock(return_value={"passed":True})
+    bot._evaluate_risk = Mock(side_effect=[
+        dict(gate_decision="APPROVED",contracts=1,positions_at_sizing=positions)
+        for positions in ([], [("BTCUSD",1)])])
+    bot._fresh_safety = Mock(return_value=dict(passed=True,token="test"))
+    bot._set_proposal_cooldown = Mock()
+    bot.risk_gatekeeper, bot.portfolio_monitor = Mock(), Mock()
+    bot.trailing_stop_manager, bot.telegram, bot.execution_agent = Mock(), Mock(), Mock()
+    bot.execution_agent.execute_approved_trade.side_effect = [
+        dict(success=True,trade_id=s,order_id=i) for i,s in enumerate(("BTCUSD","ETHUSD"),1)]
+    result = bot._review_scan([dict(proposal(),symbol=s,confluence={}) for s in ("BTCUSD","BTCUSD","ETHUSD")],
+                              {"symbols_data":{}}, {}, None, None)
+    assert bot.telegram_bot.request_trade_confirmation.call_count == 2
+    assert bot.execution_agent.execute_approved_trade.call_count == 1 + second_approved
+    assert bot._fresh_safety.call_count == 3 + second_approved
+    if not second_approved:
+        assert result["symbol"] == "BTCUSD" and "executions" not in result
+        return
+    assert [x["symbol"] for x in result["executions"]] == ["BTCUSD","ETHUSD"]
+    assert bot._screen_history.call_count == bot._evaluate_risk.call_count == 2
+    prior = result["executions"][:1]
+    assert not bot._accounts_for({}, prior)
+    assert not bot._accounts_for(dict(positions_at_sizing=[("BTCUSD",-1)]), prior)
+    assert bot._accounts_for(dict(positions_at_sizing=[("BTCUSD",1)]), prior)
+
+
+def test_real_timeframes_on_both_cards_and_rollover():
+    from src.trade_policy import current_trend
+    from multiagent_team.orchestrator import MultiAgentTradingOrchestrator as Bot
+    snapshot = {"15m":"BULLISH","1h":"BEARISH","4h":"NEUTRAL",
+                "closes":{900:14400,3600:14400,14400:14400}}
+    trade = proposal()
+    Bot._attach_zones(trade, {"trend_snapshot": snapshot})
+    bot = TelegramConfirmationBot.__new__(TelegramConfirmationBot)
+    for card in (bot.format_trade_proposal_card(trade),bot.format_subscriber_trade_proposal_card(trade)):
+        assert "15m ↗ · 1h ↘ · 4h →" in card
+    assert current_trend(snapshot, 15299.8)
+    assert not current_trend(snapshot, 15300)
+    assert not current_trend(snapshot, 14399)
+    assert not current_trend({}, 14400)

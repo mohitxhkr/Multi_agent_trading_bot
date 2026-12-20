@@ -389,9 +389,9 @@ class TelegramConfirmationBot:
         import math
         lines = []
         for key, title, active, levels in (
-            ("area_of_interest", "📍 Area of Interest (AOI)", "active_retest_aoi",
+            ("area_of_interest", "AOI", "active_retest_aoi",
              (("nearest_demand_aoi","demand"),("nearest_supply_aoi","supply"))),
-            ("order_block", "🧱 Order Block", "active_retest_ob",
+            ("order_block", "Order block", "active_retest_ob",
              (("nearest_bullish_ob","bullish"),("nearest_bearish_ob","bearish"))),
         ):
             profile = spec.get(key+"_profile") or {}
@@ -480,30 +480,39 @@ class TelegramConfirmationBot:
         score = spec.get("score")
         setup = safe(strategy.replace("_"," "))
         scalp = "scalp_history" in spec
-        divider = "━━━━━━━━━━━━━━━━━━━━━━"
-        title = "🎯 <b>[NEW TRADE PROPOSAL]</b>" if owner else "📢 <b>[TRADE SIGNAL PROPOSAL]</b>"
-        if owner and spec.get("is_scale_in"):
-            title = "🔥 <b>[SCALE-IN: ADDING TO WINNER]</b>"
-        lines = [title]
-        if owner and signal:
-            lines.append(f"📡 Live signal ${signal['entry_price']:,.2f}")
+        adding = spec.get("is_scale_in") or (scalp and spec.get("parent"))
+        title = "Scale-in" if adding else "Trade proposal" if owner else "Trade signal"
+        direction = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
+        lines = [f"<b>{direction} · {symbol}</b>  ·  {title}"]
+        if scalp:
+            lines.append(f"<i>{setup} · 29-minute scalp</i>")
+        else:
+            lines.append(f"<i>{setup}</i>")
+            if spec.get("risk_reward_badge"):
+                badge = safe(spec["risk_reward_badge"]).lstrip("🟢🔴🟠⚪ ")
+                lines.append(badge.capitalize())
+        trend = spec.get("trend_snapshot")
+        if trend:
+            icons = {"BULLISH": "↗", "BEARISH": "↘", "NEUTRAL": "→"}
+            frames = [f"{tf} {icons.get(trend.get(tf), '—')}" for tf in ("15m", "1h", "4h")]
+            if scalp:
+                frames.insert(0, "5m range" if spec.get("sideways") else "5m down")
+            lines.append("📈 " + " · ".join(frames))
+        quality = ""
         if score is not None:
             score = float(score)
             score = confluence_score(score) if not 0 <= score <= 100 else score
-            badge = "A+ PRIME CONVICTION" if score >= 90 else "HIGH CONVICTION EDGE" if score >= 80 else "STANDARD"
-            lines.append(f"⭐ <b>QUALITY SCORE:</b> <b><u>{score:g}/100</u> ({badge})</b>")
-        direction = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
-        profile = "29-minute scalp" if scalp else safe(spec.get("risk_reward_badge") or "Regular")
-        lines.extend([f"💎 <b>PROFILE:</b> {profile}", divider,
-                      f"• <b>Asset:</b> <code>{symbol}</code> {direction}",
-                      f"• <b>Setup:</b> <i>{setup}</i>"])
+            quality = f"  ·  ⭐ Score {score:g}/100"
         entry = float(prices.get("entry_price") or prices.get("entry") or 0)
         sl = float(prices.get("stop_loss_price") or prices.get("stop_loss") or 0)
         tp = float(prices.get("take_profit_price") or prices.get("take_profit") or 0)
         rr = abs(tp-entry)/abs(entry-sl) if entry!=sl else 0
-        order = [divider, f"📍 <b>Entry:</b> <code>${entry:,.2f}</code>",
-                 f"🛑 <b>Stop Loss:</b> <code>${sl:,.2f}</code>",
-                 f"🎯 <b>Take Profit:</b> <code>${tp:,.2f}</code>"]
+        lines.extend([f"Gross R:R <b>1:{rr:.2f}</b>{quality}", "",
+                      f"📍 Entry <code>${entry:,.2f}</code>",
+                      f"🛑 Stop <code>${sl:,.2f}</code>",
+                      f"🎯 TP <code>${tp:,.2f}</code>"])
+        if owner and signal and signal.get("entry_price") not in (None, entry):
+            lines.append(f"<i>Live signal ${signal['entry_price']:,.2f}</i>")
         risk = spec.get("dollar_risk_usd")
         if owner:
             qty = int(spec.get("contracts") or 0)
@@ -515,7 +524,7 @@ class TelegramConfirmationBot:
                 size += f" · {int(float(spec['leverage']))}x"
             if spec.get("required_margin_usd") is not None:
                 size += f" · margin ${float(spec['required_margin_usd']):,.2f}"
-            order.extend([divider, "💼 <b>Order Size:</b> " + size])
+            lines.extend(["", "💼 " + size])
             if scalp and spec.get("contract_value"):
                 risk = qty * float(spec["contract_value"]) * abs(entry-sl)
             mult = float(spec.get("conviction_multiplier") or 1)
@@ -523,11 +532,56 @@ class TelegramConfirmationBot:
                 lines.append(f"Size multiplier · {mult:.2f}x")
             warnings = spec.get("drawdown_warnings") or (spec.get("circuit_breaker") or {}).get("drawdown_warnings")
             if warnings:
-                lines.append("<b>DRAWDOWN LIMIT NOTE</b>\n"+safe(" · ".join(map(str,warnings)),300))
+                lines.append("⚠️ <b>DRAWDOWN LIMIT NOTE</b>\n"+safe(" · ".join(map(str,warnings)),300))
 
+        if owner and risk is not None:
+            label = "Added risk" if adding else "Risk"
+            lines.append(f"{label} <b>${float(risk):,.2f}</b>" + (" before costs" if scalp else " estimated"))
+            if spec.get("contract_value") and qty:
+                gross = qty * float(spec["contract_value"]) * abs(tp-entry)
+                lines.append(f"Gross reward <b>${gross:,.2f}</b>")
+        if owner or scalp:
+            lines.append("")
+        if scalp:
+            lines.append("🛡️ <b>Fixed bracket</b> · no trailing")
+            if not owner:
+                lines.append("Exit 29 minutes from original fill")
+                lines.append("➕ Scale-in · original deadline applies" if spec.get("parent") else "⏱ Post-only limit")
+                lines.append("Valid until " + safe(spec.get("approve_by", "expiry")) + " · proposal only")
+        elif owner and not spec.get("is_scale_in") and entry > 0 and abs(entry-sl) > 0:
+            from src.trade_policy import trailing_levels, reserved_cost
+            posture = spec.get("exposure_posture") or {}
+            volatile = bool(spec.get("is_high_volatility") or posture.get("btc_volatility_state") == "EXPANSION"
+                            or "EXPANSION" in str(posture.get("posture", "")))
+            if rr > 1.2:
+                lines.append("🛡️ <b>Planned trailing SL</b> · " + ("volatile" if volatile else "normal"))
+            unit = abs(entry-sl)
+            direction_sign = 1 if side == "LONG" else -1
+            stage = 0
+            for trigger in (1.2, 1.6, 2.7, 3.7, 4.7):
+                if trigger >= rr:
+                    break
+                stage, lock, _ = trailing_levels(trigger, stage, entry, unit, volatile, reserved_cost(spec))
+                at = entry + direction_sign * trigger * unit
+                stop = entry + direction_sign * lock * unit
+                lines.append(f"<code>+{trigger:g}R at ${at:,.2f} → SL ${stop:,.2f}</code>")
+        elif owner and spec.get("is_scale_in"):
+            lines.append("🛡️ Trailing levels depend on the combined fill")
+        if owner and scalp:
+            if spec.get("parent"):
+                lines.extend([f"➕ IOC sell · parent {safe(spec['parent']['cid'])} · taker fee possible",
+                              "🛡️ Tighten stop before adding. Tighter stop remains even if unfilled.",
+                              f"⏱ Original exit {safe(spec['exit_at'])}. Close if protection fails."])
+            else:
+                lines.extend([f"⏱ Post-only sell · cancel unfilled · {safe(spec['cancel_at'])}",
+                              "🛡️ Confirm authorizes leverage, bracket entry and reduce-only exit "
+                              "if protection fails or 29 minutes elapse from the fill minute."])
+        zones = self._zone_lines(spec)
+        if zones:
+            lines.extend(["", "🗺 <b>Market zones</b>", *zones])
         sentiment = spec.get("sentiment_report") or {}
         if owner and sentiment:
-            lines.extend([divider, "🧠 <b>MARKET SENTIMENT &amp; MACRO PULSE:</b>"])
+            lines.extend(["", "🧭 <b>Sentiment</b>"])
             index = sentiment.get("fear_greed_index")
             bias = sentiment.get("composite_score")
             asset = symbol.removesuffix("USD")
@@ -538,64 +592,21 @@ class TelegramConfirmationBot:
                 tag = "BULLISH" if bias >= .15 else "BEARISH" if bias <= -.15 else "NEUTRAL"
                 text = f"{tag} BIAS ({bias:+.2f})"
                 if local.get("sentiment"):
-                    text += f" · {asset} Sentiment: {safe(local['sentiment'])}"
+                    text += f"\n{asset} Sentiment: {safe(local['sentiment'])}"
                 lines.append(text)
 
-        lines.append(divider)
-        if owner and risk is not None:
-            label = "Added Risk" if spec.get("is_scale_in") else "Total Risk"
-            lines.append(f"💵 <b>{label}:</b> ${float(risk):,.2f} USD" + (" before costs" if scalp else " estimated"))
-            if spec.get("contract_value") and qty:
-                gross = qty * float(spec["contract_value"]) * abs(tp-entry)
-                lines.append(f"💰 <b>Gross Reward:</b> ${gross:,.2f} USD")
-        lines.append(f"⚖️ <b>Risk to Reward Ratio:</b> 1 : {rr:.2f} · before costs")
-        lines.extend(order)
-        if scalp:
-            lines.append("🛡️ Fixed bracket · 29m from original fill · no automatic trailing")
-            if not owner:
-                lines.append("➕ Scale-in · original deadline applies" if spec.get("parent") else "⏱ Post-only limit")
-                lines.append("Valid until " + safe(spec.get("approve_by", "expiry")) + " · proposal only")
-        elif not spec.get("is_scale_in") and entry > 0 and abs(entry-sl) > 0:
-            from src.trade_policy import trailing_levels, reserved_cost
-            posture = spec.get("exposure_posture") or {}
-            volatile = bool(spec.get("is_high_volatility") or posture.get("btc_volatility_state") == "EXPANSION"
-                            or "EXPANSION" in str(posture.get("posture", "")))
-            lines.append("🛡️ <b>Planned trailing SL</b> · " + ("volatile" if volatile else "normal"))
-            unit = abs(entry-sl)
-            direction_sign = 1 if side == "LONG" else -1
-            stage = 0
-            for trigger in (1.2, 1.6, 2.7, 3.7, 4.7):
-                if trigger >= rr:
-                    break
-                stage, lock, _ = trailing_levels(trigger, stage, entry, unit, volatile, reserved_cost(spec))
-                at = entry + direction_sign * trigger * unit
-                stop = entry + direction_sign * lock * unit
-                lines.append(f"+{trigger:g}R at ${at:,.2f} → SL ${stop:,.2f}")
-        elif spec.get("is_scale_in"):
-            lines.append("🛡️ Trailing levels depend on the combined fill")
-        if owner and scalp:
-            if spec.get("parent"):
-                lines.extend([f"➕ IOC sell · parent {safe(spec['parent']['cid'])} · taker fee possible",
-                              "🛡️ Tighten stop before adding. Tighter stop remains even if unfilled.",
-                              f"⏱ Original exit {safe(spec['exit_at'])}. Close if protection fails."])
-            else:
-                lines.extend([f"⏱ Post-only sell · cancel unfilled at {safe(spec['cancel_at'])}",
-                              "🛡️ Confirm authorizes leverage, bracket entry and reduce-only exit "
-                              "if protection fails or 29 minutes elapse from the fill minute."])
-        zones = self._zone_lines(spec)
-        if zones:
-            lines.extend([divider,"🌐 <b>Live market zones</b>",*zones])
-        lines.extend([divider, section(spec, scalp=scalp), divider])
+        lines.extend(["", section(spec, scalp=scalp), ""])
         if owner:
             if spec.get("trade_id"):
-                lines.append("<code>"+safe(spec["trade_id"],40)+"</code>")
+                lines.append("ID · <code>"+safe(spec["trade_id"],40)+"</code>")
             if scalp or signal:
                 lines.append("<i>Execution · Delta India testnet</i>" if scalp else "<i>Execution · TESTNET ORDER</i>")
             if scalp:
-                lines.append(f"⏳ Approve before {safe(spec['approve_by'])}.")
+                deadline = safe(spec["approve_by"])
+                lines.append("⌛ Expired" if deadline == "expired" else f"⏳ Approve before {deadline}.")
                 return "\n".join(lines)
             expiry = f"{seconds//60}m" if seconds%60 == 0 else f"{seconds}s"
-            lines.append(f"<i>Tap below to approve or decline (expires in {expiry}).</i>")
+            lines.append(f"<i>Tap below to approve or decline · {expiry}</i>")
         else:
             lines.append("<i>Read-only signal</i>")
         return "\n".join(lines)
@@ -659,10 +670,7 @@ class TelegramConfirmationBot:
         }
 
         card_text = self.format_trade_proposal_card(sample_spec, timeout_seconds=300)
-        card_text = card_text.replace(
-            "🎯 <b>[NEW TRADE PROPOSAL]</b>",
-            "🎯 <b>[SAMPLE DEMONSTRATION TRADE PROPOSAL]</b>"
-        )
+        card_text = "🧪 <b>Sample · no orders</b>\n" + card_text
         reply_markup = {
             "inline_keyboard": [
                 [
@@ -832,7 +840,8 @@ class TelegramConfirmationBot:
         trade_spec: Dict[str, Any],
         timeout_seconds: int = 600,
         client: Optional[Any] = None,
-        chat_id: Optional[str] = None
+        chat_id: Optional[str] = None,
+        while_waiting=None,
     ) -> bool:
         """
         Send trade analysis with confirmation buttons and BLOCK until the user taps
@@ -860,10 +869,22 @@ class TelegramConfirmationBot:
             logger.warning(f"Trade {trade_id} already confirmed! Preventing duplicate execution.")
             return False
 
+        if "trend_snapshot" in trade_spec:
+            from src.trade_policy import current_trend
+            now = time.time()
+            if not current_trend(trade_spec["trend_snapshot"], now):
+                trade_spec["telegram_delivery_failed"] = True
+                return False
+            timeout_seconds = min(timeout_seconds, int(900 - now % 900))
+            if timeout_seconds < 1:
+                trade_spec["telegram_delivery_failed"] = True
+                return False
         proposal_text = self.format_trade_proposal_card(trade_spec, timeout_seconds=timeout_seconds)
 
         # Generate cryptographic parameter nonce and expiry
         expiry_timestamp = trade_spec.get("approval_expiry") or (time.time() + timeout_seconds)
+        if "trend_snapshot" in trade_spec:
+            expiry_timestamp = min(expiry_timestamp, now - now % 900 + 900)
         param_signature = trade_spec.get("approval_nonce") or hashlib.sha256(
             f"{trade_id}:{trade_spec.get('symbol')}:{trade_spec.get('side')}:{trade_spec.get('entry_price', 0):.4f}:{trade_spec.get('stop_loss_price', 0):.4f}:{trade_spec.get('take_profit_price', 0):.4f}:{trade_spec.get('contracts', 1)}:{trade_spec.get('leverage', 25)}:{trade_spec.get('dollar_risk_usd', 0):.2f}:{int(expiry_timestamp)}".encode()
         ).hexdigest()[:16]
@@ -1007,7 +1028,17 @@ class TelegramConfirmationBot:
 
         try:
             start_time = time.time()
+            timeout_seconds = max(0, min(timeout_seconds, expiry_timestamp - start_time))
+            next_check = time.monotonic() + 10
             while time.time() - start_time < timeout_seconds:
+                if while_waiting and not conf_event.is_set() and time.monotonic() >= next_check:
+                    try:
+                        while_waiting()
+                    except Exception:
+                        logger.exception("Position check failed during confirmation")
+                    next_check = time.monotonic() + 10
+                    if time.time() - start_time >= timeout_seconds:
+                        break
                 # 1. Check if event was set by process_incoming_commands callback handler
                 if conf_event.is_set():
                     return bool(result_holder.get("confirmed"))
@@ -1030,9 +1061,9 @@ class TelegramConfirmationBot:
             import re
             prompt_pattern = r"<i>Tap below to approve or decline.*?</i>"
             if re.search(prompt_pattern, proposal_text):
-                timeout_text = re.sub(prompt_pattern, f"⌛ <b>PROPOSAL EXPIRED ({timeout_seconds // 60}m) — NO ORDER PLACED.</b>", proposal_text)
+                timeout_text = re.sub(prompt_pattern, f"⌛ <b>PROPOSAL EXPIRED — NO ORDER PLACED.</b>", proposal_text)
             else:
-                timeout_text = proposal_text + f"\n\n⌛ <b>PROPOSAL EXPIRED ({timeout_seconds // 60}m) — NO ORDER PLACED.</b>"
+                timeout_text = proposal_text + f"\n\n⌛ <b>PROPOSAL EXPIRED — NO ORDER PLACED.</b>"
             _edit(msg_id, timeout_text, {"inline_keyboard": []})
             logger.info(f"Trade proposal {trade_id} timed out. Order cancelled.")
             return False
@@ -1641,7 +1672,7 @@ class TelegramConfirmationBot:
             if target_sym:
                 reply(f"🔍 <i>Evaluating live trade setup for <code>{target_sym}</code>{dir_txt}...</i>")
             else:
-                reply(f"🔍 <i>Scanning primary assets (BTC, ETH){dir_txt} for best trade setup...</i>")
+                reply(f"🔍 <i>Scanning primary assets (BTC, ETH){dir_txt} for qualifying setups...</i>")
 
             # Asynchronously dispatch in dedicated worker thread so the Telegram polling listener never freezes!
             def _async_trade_task():

@@ -37,6 +37,7 @@ class TrailingStopManager:
         self.risk_manager = risk_manager
         self.learner = learner
         self.state: Dict[str, Any] = self._load_state()
+        self.level_dispatch = None
 
     def _load_state(self) -> Dict[str, Any]:
         if os.path.exists(self.state_file):
@@ -232,6 +233,41 @@ class TrailingStopManager:
                 "total_usd": 0.0,
                 "total_inr": 0.0
             }
+
+    def _send_levels(self, text):
+        if self.level_dispatch:
+            self.level_dispatch.submit(self._deliver_levels, text)
+        else:
+            self._deliver_levels(text)
+
+    def _deliver_levels(self, text):
+        """Only opt-in readers. Omit wallet information, quantities and controls."""
+        try:
+            manager = getattr(self.telegram, "subscriber_manager", None)
+            if not manager:
+                return
+            seen = {"", str(self.telegram.chat_id).strip()}
+            for sub in manager.get_active_subscribers(topic="levels"):
+                chat = str(sub.get("chat_id") or "").strip()
+                if chat not in seen:
+                    seen.add(chat)
+                    try:
+                        self.telegram.send_message(text, chat_id=chat)
+                    except Exception:
+                        logger.warning("Subscriber stop update failed", exc_info=True)
+        except Exception:
+            logger.warning("Subscriber list unavailable", exc_info=True)
+
+    def notify_filled_levels(self, symbol, side, entry, stop, target, mode):
+        if symbol not in ("BTCUSD", "ETHUSD") or not all(math.isfinite(x) and x > 0 for x in (entry, stop)):
+            return
+        direction = "🟢 LONG" if side == "buy" else "🔴 SHORT"
+        text = (f"<b>{direction} · {symbol}</b> · Filled\n"
+                f"📍 Fill <code>${entry:,.2f}</code>\n"
+                f"🛑 SL <code>${stop:,.2f}</code>")
+        if target and math.isfinite(target) and target > 0:
+            text += f"\n🎯 TP <code>${target:,.2f}</code>"
+        self._send_levels(text + f"\n🛡️ {mode}\n<i>Execution venue · read only</i>")
 
     def check_and_update_trailing_stops(self) -> List[Dict[str, Any]]:
         """
@@ -649,6 +685,19 @@ class TrailingStopManager:
             is_volatile = self._is_market_highly_volatile(pos_state)
             vol_badge = " 🌪️ [VOLATILITY BUFFER ACTIVE]" if is_volatile else ""
 
+            # Wait for the venue's actual stop child, even if fill notification came earlier.
+            if (pos_state.get("entry_order_ids") and sl_order and sl_order.get("stop_price")
+                    and pos_state.get("side") == side
+                    and abs(size) == pos_state.get("opened_contracts")
+                    and pos_state.get("levels_sent_size") != abs(size)):
+                try:
+                    tp = float((tp_order or {}).get("stop_price") or (tp_order or {}).get("limit_price") or 0)
+                    self.notify_filled_levels(symbol, side, entry_price, venue_sl, tp,
+                                              "Volatile trailing" if is_volatile else "Normal trailing")
+                    pos_state["levels_sent_size"] = abs(size)
+                except Exception:
+                    logger.warning("Fill levels unavailable", exc_info=True)
+
             stage, lock, target = trailing_levels(current_r, current_stage, entry_price, risk_per_unit, is_volatile, reserved_cost(pos_state))
             if lock is not None:
                 sign = 1 if side == "buy" else -1
@@ -717,33 +766,14 @@ class TrailingStopManager:
                             self.telegram.send_message(stage_narrative)
                         except Exception:
                             logger.warning("Owner trailing update failed", exc_info=True)
-                        sub_mgr = getattr(self.telegram, "subscriber_manager", None)
-                        if sub_mgr and hasattr(sub_mgr, "get_active_subscribers"):
-                            try:
-                                mode_lbl = "🌪️ Volatility Buffer Mode" if is_volatile else "🛡️ Normal Market Mode"
-                                active_tp = float(pos_state.get("current_tp") or 0.0)
-                                tp_str = f"<code>${active_tp:,.2f}</code>" if active_tp > 0 else "<i>Open Runner</i>"
-                                sub_trail_msg = (
-                                    f"📢 <b>[TRAILING SL UPDATE · READ ONLY]</b>\n"
-                                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"• <b>Asset:</b> <code>{symbol}</code> ({side.upper()})\n"
-                                    f"• <b>Market Mode:</b> {mode_lbl}\n"
-                                    f"• <b>Current Profit:</b> <b>+{current_r:.2f}R</b> (Mark: <code>${mark_price:,.2f}</code>)\n"
-                                    f"• <b>New Trailing SL:</b> <code>${new_sl:,.2f}</code>\n"
-                                    f"• <b>Target TP:</b> {tp_str}\n"
-                                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"💡 <i>Confirmed execution-venue stop <code>${new_sl:,.2f}</code> · may differ from signal prices.</i>"
-                                )
-                                admin_cid = str(getattr(self.telegram, "chat_id", "") or "").strip()
-                                for sub in sub_mgr.get_active_subscribers(topic="levels"):
-                                    scid = str(sub.get("chat_id", "")).strip()
-                                    if scid and scid != admin_cid:
-                                        try:
-                                            self.telegram.send_message(sub_trail_msg, chat_id=scid)
-                                        except Exception:
-                                            logger.warning("Subscriber trailing update failed", exc_info=True)
-                            except Exception as se:
-                                logger.warning(f"Failed to broadcast trailing SL update to subscribers: {se}")
+                        mode = "Volatile" if is_volatile else "Normal"
+                        active_tp = float(pos_state.get("current_tp") or 0)
+                        text = (f"🛡️ <b>{symbol} · Trailing SL</b>\n"
+                                f"{side.upper()} · {mode} · {current_r:+.2f}R\n"
+                                f"🛑 New SL <code>${new_sl:,.2f}</code>")
+                        if active_tp > 0:
+                            text += f"\n🎯 TP <code>${active_tp:,.2f}</code>"
+                        self._send_levels(text + "\n<i>Execution venue · read only</i>")
 
                     updates_made.append({
                         "symbol": symbol,

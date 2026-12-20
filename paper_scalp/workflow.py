@@ -24,6 +24,10 @@ def qualify(o, trade):
     require(all(assets.get(s,{}).get("status") in ("CONFIRMED","PROVISIONAL")
                 and not assets[s].get("error") for s in ("BTCUSD","ETHUSD")), "REGIME_VETO")
     raw = assets[symbol]
+    if "trend_snapshot" in raw:
+        from src.trade_policy import current_trend
+        require(current_trend(raw["trend_snapshot"], time.time()), "STALE_TREND")
+        trade["trend_snapshot"] = raw["trend_snapshot"]
     for key,profile in (("order_blocks","order_block_profile"),("area_of_interest","area_of_interest_profile")):
         intraday = (raw.get("macro_15m") or {}).get(key)
         if intraday or raw.get(key):

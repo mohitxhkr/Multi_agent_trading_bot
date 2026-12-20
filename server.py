@@ -151,56 +151,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    _once_lock = threading.Lock()
-    _sample_result = {}
-
-    def do_POST(self):
-        import hmac
-        import re
-        if (self.path != "/profile-check" or not _active_orchestrator or
-                not os.getenv("RENDER_GIT_COMMIT") or time.time() > 1797798999):
-            return self._send_json(404, {})
-        bot = _active_orchestrator.telegram_bot
-        if not bot.bot_token:
-            return self._send_json(503, {})
-        def proof(value):
-            return hmac.digest(bot.bot_token.encode(), ("profiles-f824ab9c:"+value).encode(), "sha256").hex()
-        if not hmac.compare_digest(proof("once"), self.headers.get("X-Check", "")):
-            return self._send_json(403, {})
-        m = _active_orchestrator.trailing_stop_manager
-        owner = str(bot.chat_id).strip()
-        subscribers = {str(row["chat_id"]).strip() for row in bot.subscriber_manager.get_active_subscribers(topic="levels")}
-        guests = [cid for cid in subscribers if cid != owner and re.fullmatch("[0-9]+", cid)
-                  and hmac.compare_digest(proof("guest"+cid), self.headers.get("X-Guest",""))]
-        if len(guests)!=1 or not hmac.compare_digest(proof("admin"+owner),self.headers.get("X-Admin","")):
-            return self._send_json(409, {"owner_match":proof("admin"+owner)==self.headers.get("X-Admin"),"guest_match":bool(guests)})
-        with self._once_lock:
-            if not self._sample_result:
-                self._sample_result["started"] = True
-                from paper_scalp.alerts import Gate
-                gate = Gate(bot)
-                for profile, symbol in (("regular","BTCUSD"), ("scalp","ETHUSD")):
-                    trade = dict(symbol=symbol, side="buy", strategy="TEST ONLY", entry_price=100,
-                                 stop_loss_price=99, take_profit_price=102)
-                    if profile == "scalp":
-                        trade.update(scalp_history={}, approve_by="TEST ONLY")
-                    text = ("🧪 <b>TEST ONLY · NO ORDER · FICTIONAL PRICES</b>\n"
-                            + bot.format_subscriber_trade_proposal_card(trade).partition("📊 <b>Backtest")[0]
-                            + "\n<i>Delivery test only. No action needed.</i>")
-                    for role, chat in (("owner",owner), ("subscriber",guests[0])):
-                        start = time.monotonic()
-                        try:
-                            if role == "owner" and profile == "scalp":
-                                mid = gate.send(text)
-                            else:
-                                mid = bot.send_message(text, chat_id=chat, reply_markup=None)
-                            accepted = type(mid) is int and mid>0
-                        except Exception:
-                            accepted = False
-                        self._sample_result[profile+"_"+role] = dict(
-                            accepted=accepted, seconds=round(time.monotonic()-start,3))
-            return self._send_json(200,self._sample_result)
-
     def do_HEAD(self):
         clean_path, _ = self._parse_request()
         if clean_path in _HEALTH_PATHS:

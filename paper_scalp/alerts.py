@@ -77,6 +77,10 @@ class Gate:
         item = dict(id=mid, expires=expires, done=threading.Event(), confirmed=False)
         with self.lock:
             self.pending[key] = item
+        try:
+            self.bot.broadcast_signal(card, self.owner, expires)
+        except Exception:
+            LOG.exception("Subscriber delivery unavailable")
         item["done"].wait(max(0, expires-time.time()))
         with self.lock:
             self.pending.pop(key)

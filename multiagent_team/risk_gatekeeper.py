@@ -218,7 +218,8 @@ class RiskGatekeeperAgent:
                     "gate_decision": "REJECTED",
                     "reason": f"Low Win Rate Veto: {tm_wr:.1f}% historical win rate is below the mandatory {min_wr_req:.1f}% minimum."
                 }
-            if not practical and tm_ev < 0.30:
+            min_ev_req = 0.30
+            if not practical and tm_ev < min_ev_req:
                 return {
                     "gate_decision": "REJECTED",
                     "reason": f"Low Expectancy Veto: Net EV {tm_ev:+.2f}R is below the mandatory +{min_ev_req:.2f}R minimum."

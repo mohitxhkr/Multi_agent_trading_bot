@@ -129,7 +129,7 @@ class TelegramSubscriberManager:
         """
         subs = self.load_subscribers()
         results = []
-        seen_cids = set()
+        seen_cids = {str(row.get("chat_id", "")).strip() for row in subs.values()}
         for s in subs.values():
             if not s.get("active", True):
                 continue

@@ -153,3 +153,73 @@ def test_demo_minimum_and_account_cap(monkeypatch):
         dict(product_symbol="A",size=1),dict(product_symbol="B",size=1)])
     result = bot.risk_gatekeeper.evaluate_candidate(proposal())
     assert result["gate_decision"]=="REJECTED" and "concurrency" in result["reason"]
+
+
+def test_read_only_scalp_and_regular_levels(monkeypatch):
+    from types import SimpleNamespace
+    from src.telegram_subscriber_manager import TelegramSubscriberManager
+    bot = TelegramConfirmationBot.__new__(TelegramConfirmationBot)
+    bot.chat_id = "1"
+    manager = TelegramSubscriberManager.__new__(TelegramSubscriberManager)
+    manager.load_subscribers = lambda: {
+        "1": dict(chat_id="1"), "2": dict(chat_id="2"),
+        "3": dict(chat_id="3", active=False), "4": dict(chat_id="4", levels_enabled=False)}
+    monkeypatch.setenv("TELEGRAM_SUBSCRIBER_CHAT_IDS","3,4")
+    monkeypatch.delenv("TELEGRAM_CHANNEL_ID", raising=False)
+    bot.subscriber_manager = manager
+    monkeypatch.setattr("src.telegram_bot.threading.Thread", lambda target, daemon: SimpleNamespace(start=target))
+    bot.send_message = Mock()
+    trade = dict(proposal(), trade_id="secret-id", contracts=4, required_margin_usd=25)
+    bot.broadcast_signal(trade,"1",time.time()+60)
+    bot.send_message.assert_called_once()
+    msg = bot.send_message.call_args.args[0]
+    assert bot.send_message.call_args.kwargs == dict(chat_id="2", reply_markup=None)
+    assert "+1.2R at $101.20 → SL $100.16" in msg and "+1.6R at $101.60 → SL $100.60" in msg
+    assert "secret-id" not in msg and "4 contracts" not in msg and "25x" not in msg
+    trade.update(scalp_history=dict(status="CAUTION"),posture="TEST",approve_by="12:00 IST",side="sell",
+                 stop_loss_price=101,take_profit_price=98)
+    bot.broadcast_signal(trade,"1",time.time()+60)
+    msg = bot.send_message.call_args.args[0]
+    assert bot.send_message.call_count == 2 and "Fixed bracket" in msg and "secret-id" not in msg
+    assert "Planned trailing" not in msg and bot.send_message.call_args.kwargs["reply_markup"] is None
+    bot.broadcast_signal(trade,"1",time.time()-1)
+    assert bot.send_message.call_count == 2
+
+
+def test_strict_low_ev_returns_a_veto_without_exception():
+    client = demo()
+    client.environment = "production"
+    trade = dict(proposal(), time_machine=dict(passed=True,win_rate_pct=70,expected_value_r=0.1))
+    decision = RiskGatekeeperAgent(client, RiskManager()).evaluate_candidate(trade)
+    assert decision["gate_decision"] == "REJECTED" and "Low Expectancy Veto" in decision["reason"]
+
+
+def test_trail_reports_only_successful_edits_to_subscribers(tmp_path):
+    from src.trailing_stop_manager import TrailingStopManager
+    client, notifier = Mock(), Mock(chat_id="owner")
+    notifier.subscriber_manager.get_active_subscribers.return_value = [
+        dict(chat_id="owner"), dict(chat_id="guest")]
+    manager = TrailingStopManager(client, notifier, str(tmp_path/"state.json"), Mock(), Mock())
+    manager._is_market_highly_volatile = lambda state: False
+    manager.register_initial_trade("BTCUSD","buy",100,99,103,1)
+    manager.state["BTCUSD"]["fill_notified"] = True
+    client.get_positions.return_value = dict(success=True, result=[
+        dict(product_symbol="BTCUSD",product_id=1,size=1,entry_price=100,mark_price=102.8)])
+    client.get_open_orders.return_value = dict(success=True, result=[
+        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=99,side="sell"),
+        dict(product_id=1,id=3,order_type="stop_market_order",stop_order_type="take_profit_order",stop_price=103,side="sell")])
+    client.round_to_tick.side_effect = lambda symbol, price: price
+    client.edit_order.side_effect = [dict(success=False),dict(success=True),dict(success=False)]
+    assert not manager.check_and_update_trailing_stops()
+    notifier.send_message.assert_not_called()
+    updates = manager.check_and_update_trailing_stops()
+    assert updates[0]["new_tp"] is None and updates[0]["new_sl"] == 102
+    assert [call.kwargs["order_id"] for call in client.edit_order.call_args_list] == [2,2,3]
+    msg = notifier.send_message.call_args
+    assert msg.kwargs == {"chat_id":"guest"}
+    assert "$102.00" in msg.args[0] and "$103.00" in msg.args[0] and "$104.00" not in msg.args[0]
+    manager.state["BTCUSD"]["stage"] = 0
+    manager.state["BTCUSD"]["current_sl"] = 99
+    client.get_open_orders.return_value["result"][0]["stop_price"] = 102.5
+    assert manager.check_and_update_trailing_stops() == []
+    assert client.edit_order.call_count == 3

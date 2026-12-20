@@ -423,6 +423,39 @@ class TelegramConfirmationBot:
                         lines.append(f"{title} · "+html.escape(str(detail)[:120]))
         return lines
 
+    def broadcast_signal(self, trade_spec, target_chat, expires, chart_path=None, chart_cap=None):
+        """Send a read-only copy after owner delivery. No approval callbacks."""
+        trade_spec = dict(trade_spec)
+        # Broadcast read-only proposal + candlestick projection chart directly to bot subscribers (no execution buttons, no account details)
+        if hasattr(self, "subscriber_manager") and self.subscriber_manager:
+            def _broadcast_to_subscribers():
+                try:
+                    sub_text = self.format_subscriber_trade_proposal_card(trade_spec)
+                    admin_ids = {str(target_chat or "").strip(), str(self.chat_id or "").strip()}
+                    subs = self.subscriber_manager.get_active_subscribers(topic="levels")
+                    sent_cnt = 0
+                    for sub in subs:
+                        sub_cid = str(sub.get("chat_id", "")).strip()
+                        if expires and time.time() >= expires:
+                            break
+                        if not sub_cid or sub_cid in admin_ids:
+                            continue
+                        if chart_path and chart_cap and os.path.exists(str(chart_path)):
+                            try:
+                                self.send_photo(chart_path, caption=chart_cap, chat_id=sub_cid)
+                            except Exception as pe:
+                                logger.warning(f"Subscriber chart send failed for {sub_cid}: {pe}")
+                        try:
+                            if self.send_message(sub_text, reply_markup=None, chat_id=sub_cid):
+                                sent_cnt += 1
+                        except Exception as me:
+                            logger.warning(f"Subscriber proposal send failed for {sub_cid}: {me}")
+                    logger.info(f"Subscriber read-only trade proposal broadcast delivered to {sent_cnt} subscriber(s).")
+                except Exception as sub_err:
+                    logger.warning(f"Subscriber proposal broadcast error: {sub_err}")
+
+            threading.Thread(target=_broadcast_to_subscribers, daemon=True).start()
+
     def format_trade_proposal_card(self, trade_spec: Dict[str, Any], timeout_seconds: int = 300) -> str:
         return self._proposal_text(trade_spec,timeout_seconds,owner=True)
 
@@ -517,6 +550,29 @@ class TelegramConfirmationBot:
                 lines.append(f"💰 <b>Gross Reward:</b> ${gross:,.2f} USD")
         lines.append(f"⚖️ <b>Risk to Reward Ratio:</b> 1 : {rr:.2f} · before costs")
         lines.extend(order)
+        if scalp:
+            lines.append("🛡️ Fixed bracket · 29m from original fill · no automatic trailing")
+            if not owner:
+                lines.append("➕ Scale-in · original deadline applies" if spec.get("parent") else "⏱ Post-only limit")
+                lines.append("Valid until " + safe(spec.get("approve_by", "expiry")) + " · proposal only")
+        elif not spec.get("is_scale_in") and entry > 0 and abs(entry-sl) > 0:
+            from src.trade_policy import trailing_levels, reserved_cost
+            posture = spec.get("exposure_posture") or {}
+            volatile = bool(spec.get("is_high_volatility") or posture.get("btc_volatility_state") == "EXPANSION"
+                            or "EXPANSION" in str(posture.get("posture", "")))
+            lines.append("🛡️ <b>Planned trailing SL</b> · " + ("volatile" if volatile else "normal"))
+            unit = abs(entry-sl)
+            direction_sign = 1 if side == "LONG" else -1
+            stage = 0
+            for trigger in (1.2, 1.6, 2.7, 3.7, 4.7):
+                if trigger >= rr:
+                    break
+                stage, lock, _ = trailing_levels(trigger, stage, entry, unit, volatile, reserved_cost(spec))
+                at = entry + direction_sign * trigger * unit
+                stop = entry + direction_sign * lock * unit
+                lines.append(f"+{trigger:g}R at ${at:,.2f} → SL ${stop:,.2f}")
+        elif spec.get("is_scale_in"):
+            lines.append("🛡️ Trailing levels depend on the combined fill")
         if owner and scalp:
             if spec.get("parent"):
                 lines.extend([f"➕ IOC sell · parent {safe(spec['parent']['cid'])} · taker fee possible",
@@ -844,6 +900,7 @@ class TelegramConfirmationBot:
 
         # Send directional candlestick projection chart (auto-generate if caller didn't attach one)
         signal = trade_spec.get("market_signal") or trade_spec
+        chart_cap = None
         chart_path = trade_spec.get("chart_path")
         if not chart_path or not os.path.exists(str(chart_path)):
             try:
@@ -935,33 +992,7 @@ class TelegramConfirmationBot:
             logger.error("Failed to post proposal message to Telegram!")
             return False
 
-        # Broadcast read-only proposal + candlestick projection chart directly to bot subscribers (no execution buttons, no account details)
-        if hasattr(self, "subscriber_manager") and self.subscriber_manager:
-            def _broadcast_to_subscribers():
-                try:
-                    sub_text = self.format_subscriber_trade_proposal_card(trade_spec)
-                    admin_ids = {str(target_chat or "").strip(), str(self.chat_id or "").strip()}
-                    subs = self.subscriber_manager.get_active_subscribers()
-                    sent_cnt = 0
-                    for sub in subs:
-                        sub_cid = str(sub.get("chat_id", "")).strip()
-                        if not sub_cid or sub_cid in admin_ids:
-                            continue
-                        if chart_path and os.path.exists(str(chart_path)):
-                            try:
-                                self.send_photo(chart_path, caption=chart_cap, chat_id=sub_cid)
-                            except Exception as pe:
-                                logger.warning(f"Subscriber chart send failed for {sub_cid}: {pe}")
-                        try:
-                            if self.send_message(sub_text, reply_markup=None, chat_id=sub_cid):
-                                sent_cnt += 1
-                        except Exception as me:
-                            logger.warning(f"Subscriber proposal send failed for {sub_cid}: {me}")
-                    logger.info(f"Subscriber read-only trade proposal broadcast delivered to {sent_cnt} subscriber(s).")
-                except Exception as sub_err:
-                    logger.warning(f"Subscriber proposal broadcast error: {sub_err}")
-
-            threading.Thread(target=_broadcast_to_subscribers, daemon=True).start()
+        self.broadcast_signal(trade_spec, target_chat, expiry_timestamp, chart_path, chart_cap)
 
         def _edit(mid: int, t: str, rm: Optional[Dict[str, Any]] = None) -> bool:
             if target_chat and target_chat != self.chat_id:

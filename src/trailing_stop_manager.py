@@ -1,11 +1,11 @@
 """
 Trailing Stop Loss & Profit Preservation Engine for Delta Exchange.
-Monitors open positions and dynamically trails stop-loss orders in lockstep with
-R-multiples (1:1 -> Breakeven, 1:2 -> Lock +1R & target 1:3, 1:3 -> Lock +2R & target 1:5).
+Uses the shared trailing_levels policy for regular positions.
 """
 
 from typing import Dict, Any, List, Optional
 import os
+import math
 import sys
 import json
 import time
@@ -432,10 +432,19 @@ class TrailingStopManager:
                     o_type = str(ord.get("order_type", "") or "").lower()
                     o_side = str(ord.get("side", "") or "").lower()
                     is_reduce = bool(ord.get("reduce_only"))
-                    if s_type == "stop_loss_order" or ("stop" in o_type and o_side == closing_side):
-                        sl_order = ord
-                    elif s_type == "take_profit_order" or (o_type == "limit_order" and o_side == closing_side and is_reduce):
+                    if o_side and o_side != closing_side:
+                        continue
+                    # A take-profit child can itself be a stop-market order.
+                    # Prefer explicit bracket types over generic order types.
+                    if s_type == "take_profit_order":
                         tp_order = ord
+                    elif s_type == "stop_loss_order":
+                        sl_order = ord
+                    elif not s_type and o_side == closing_side:
+                        if "stop" in o_type and sl_order is None:
+                            sl_order = ord
+                        elif o_type == "limit_order" and is_reduce and tp_order is None:
+                            tp_order = ord
 
             # Retrieve or initialize state
             # The demo monitor owns fixed 1:2 brackets only while it verifies both
@@ -619,6 +628,15 @@ class TrailingStopManager:
                 pos_state["lowest_r_reached"] = round(current_r, 2)
 
             current_sl = pos_state.get("current_sl", pos_state["initial_sl"])
+            if sl_order and sl_order.get("stop_price"):
+                try:
+                    venue_sl = float(sl_order["stop_price"])
+                except (TypeError, ValueError):
+                    venue_sl = None
+                if not venue_sl or not math.isfinite(venue_sl) or venue_sl <= 0:
+                    logger.warning("Skipping trail for %s with invalid exchange stop", symbol)
+                    continue
+                current_sl = (max if side == "buy" else min)(current_sl, venue_sl)
             current_stage = pos_state.get("stage", 0)
             sl_order_id = pos_state.get("sl_order_id")
             tp_order_id = pos_state.get("tp_order_id")
@@ -695,15 +713,18 @@ class TrailingStopManager:
 
                     # Notify Admin + Broadcast SL Trailing Level to Subscribers (Volatility Buffer & Normal Market)
                     if stage_narrative:
-                        self.telegram.send_message(stage_narrative)
+                        try:
+                            self.telegram.send_message(stage_narrative)
+                        except Exception:
+                            logger.warning("Owner trailing update failed", exc_info=True)
                         sub_mgr = getattr(self.telegram, "subscriber_manager", None)
                         if sub_mgr and hasattr(sub_mgr, "get_active_subscribers"):
                             try:
                                 mode_lbl = "🌪️ Volatility Buffer Mode" if is_volatile else "🛡️ Normal Market Mode"
-                                active_tp = new_tp if new_tp else float(pos_state.get("current_tp") or 0.0)
+                                active_tp = float(pos_state.get("current_tp") or 0.0)
                                 tp_str = f"<code>${active_tp:,.2f}</code>" if active_tp > 0 else "<i>Open Runner</i>"
                                 sub_trail_msg = (
-                                    f"📢 <b>[TRAILING SL UPDATE — MOVE YOUR STOP LOSS]</b>\n"
+                                    f"📢 <b>[TRAILING SL UPDATE · READ ONLY]</b>\n"
                                     f"━━━━━━━━━━━━━━━━━━━━━━\n"
                                     f"• <b>Asset:</b> <code>{symbol}</code> ({side.upper()})\n"
                                     f"• <b>Market Mode:</b> {mode_lbl}\n"
@@ -711,20 +732,23 @@ class TrailingStopManager:
                                     f"• <b>New Trailing SL:</b> <code>${new_sl:,.2f}</code>\n"
                                     f"• <b>Target TP:</b> {tp_str}\n"
                                     f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                                    f"💡 <i>Move your Stop Loss manually to <code>${new_sl:,.2f}</code> to protect profit.</i>"
+                                    f"💡 <i>Confirmed execution-venue stop <code>${new_sl:,.2f}</code> · may differ from signal prices.</i>"
                                 )
                                 admin_cid = str(getattr(self.telegram, "chat_id", "") or "").strip()
-                                for sub in sub_mgr.get_active_subscribers():
+                                for sub in sub_mgr.get_active_subscribers(topic="levels"):
                                     scid = str(sub.get("chat_id", "")).strip()
                                     if scid and scid != admin_cid:
-                                        self.telegram.send_message(sub_trail_msg, chat_id=scid)
+                                        try:
+                                            self.telegram.send_message(sub_trail_msg, chat_id=scid)
+                                        except Exception:
+                                            logger.warning("Subscriber trailing update failed", exc_info=True)
                             except Exception as se:
                                 logger.warning(f"Failed to broadcast trailing SL update to subscribers: {se}")
 
                     updates_made.append({
                         "symbol": symbol,
                         "new_sl": new_sl,
-                        "new_tp": new_tp,
+                        "new_tp": new_tp if new_tp == pos_state.get("current_tp") else None,
                         "stage": new_stage,
                         "r_multiple": current_r,
                     })

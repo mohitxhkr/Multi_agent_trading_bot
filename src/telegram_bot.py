@@ -655,6 +655,7 @@ class TelegramConfirmationBot:
             "take_profit_price": 76900.0,
             "reward_to_risk_ratio": 2.0,
             "contracts": 1,
+            "contract_value": 0.001,
             "leverage": 25,
             "required_margin_usd": 30.32,
             "dollar_risk_usd": 2.20,
@@ -666,10 +667,23 @@ class TelegramConfirmationBot:
             "conviction_multiplier": 1.25,
             "risk_reward_badge": "🟢 MIN RISK · MAX PROFIT",
             "risk_reward_desc": "Asymmetric Institutional Alpha",
+            "trend_snapshot": {"15m": "BULLISH", "1h": "BULLISH", "4h": "BULLISH"},
+            "exposure_posture": {
+                "posture": "MODERATE_SELECTIVE",
+                "direction_bias": "LONGS_ONLY",
+            },
             "confluence": {
+                "macro_4h": "MACRO_BULLISH (4H RSI: 58.4)",
                 "macd_detail": "15m: BULLISH_CROSS (BULLISH_EXPANSION) | 1H: BULLISH",
                 "vwap_detail": "$75,720.00 (ABOVE_VWAP | FAIR_VALUE_CORE | RISING_BULLISH)",
-                "liquidity_detail": "BSL: $77,200.00 (+1.85%) | SSL: $75,200.00 (-0.79%) | State: SWEEP_MSS_CONFIRMED | Spread: 0.020% (A+_PRIME_DEPTH)"
+                "liquidity_detail": "BSL: $77,200.00 (+1.85%) | SSL: $75,200.00 (-0.79%) | State: SWEEP_MSS_CONFIRMED | Spread: 0.020% (A+_PRIME_DEPTH)",
+                "area_of_interest_detail": "Demand Zone $75,650–$75,820",
+                "order_block_detail": "OB: BULLISH_OB (Wick: YES | BullOBs: 2 | BearOBs: 1)",
+                "fvg_detail": "Retest: BULLISH_FVG (CE: YES | Wick: YES)",
+                "box_theory_detail": "Breakout above Range Equilibrium",
+                "footprint_detail": "BULLISH (Delta: +38.4% | Vol: 1.72x)",
+                "order_flow_detail": "VP POC: $75,710.00 | CVD: RISING_ACCUMULATION | OBI: HEAVY_BID_IMBALANCE (+0.31)",
+                "session_detail": "NY Killzone (+5pts)",
             },
             "liquidity_profile": {
                 "spread_pct": 0.02,
@@ -681,7 +695,8 @@ class TelegramConfirmationBot:
                 "wins": 22,
                 "losses": 6,
                 "win_rate_pct": 78.6,
-                "expected_value_r": 0.48
+                "expected_value_r": 0.48,
+                "advisory": True,
             },
             "sentiment_report": {
                 "fear_greed_index": 25,

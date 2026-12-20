@@ -136,7 +136,9 @@ def test_new_card_keeps_live_zones_and_owner_privacy(monkeypatch):
     owner = bot.format_trade_proposal_card(trade,90)
     public = bot.format_subscriber_trade_proposal_card(trade)
     for card in (owner,public):
-        assert "━━" not in card and "<u>" not in card
+        assert "━━" in card and "<u>" not in card
+        assert "<b>Risk:Reward</b> <b>1:2.00</b>" in card
+        assert "<b>$100.00</b>" in card and "<b>Profile</b> · Regular" in card
         assert card.index("📍 Entry") < card.index("🛑 Stop") < card.index("🎯 TP") < card.index("📊 <b>Backtest")
         assert "142pts" not in card and "96.34/100" in card
         assert "15m · nearest demand" in card and "$97.00 – $98.00" in card

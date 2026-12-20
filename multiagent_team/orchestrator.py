@@ -674,8 +674,8 @@ class MultiAgentTradingOrchestrator:
         from src.technical_analysis import round_price
         sl_dist = max(atr * 1.5, cur_mark * 0.0085)
         sl = round_price(cur_mark - sl_dist) if side == "buy" else round_price(cur_mark + sl_dist)
-        tp = round_price(cur_mark + (sl_dist * 2.5)) if side == "buy" else round_price(cur_mark - (sl_dist * 2.5))
-        rr = 2.5
+        rr = 2.0
+        tp = round_price(cur_mark + (sl_dist * rr)) if side == "buy" else round_price(cur_mark - (sl_dist * rr))
 
         return {
             "symbol": symbol,
@@ -1914,8 +1914,8 @@ class MultiAgentTradingOrchestrator:
         from src.technical_analysis import round_price
         sl_dist = min(atr * 1.1, cur_mark * 0.0085) if atr > 0 else (cur_mark * 0.0075)
         sl = round_price(cur_mark - sl_dist) if side == "buy" else round_price(cur_mark + sl_dist)
-        tp = round_price(cur_mark + (sl_dist * 2.5)) if side == "buy" else round_price(cur_mark - (sl_dist * 2.5))
-        rr = 2.5
+        rr = 2.0
+        tp = round_price(cur_mark + (sl_dist * rr)) if side == "buy" else round_price(cur_mark - (sl_dist * rr))
         return {
             "symbol": symbol,
             "side": side,

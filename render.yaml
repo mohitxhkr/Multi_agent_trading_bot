@@ -44,7 +44,7 @@ services:
       - key: MAX_ALLOWED_LEVERAGE
         value: "25"
       - key: MIN_REWARD_TO_RISK
-        value: "2.2"
+        value: "2.0"
       - key: BTC_LEVERAGE
         value: "25"
       - key: ALT_LEVERAGE

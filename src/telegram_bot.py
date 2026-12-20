@@ -481,16 +481,12 @@ class TelegramConfirmationBot:
         setup = safe(strategy.replace("_"," "))
         scalp = "scalp_history" in spec
         adding = spec.get("is_scale_in") or (scalp and spec.get("parent"))
-        title = "Scale-in" if adding else "Trade proposal" if owner else "Trade signal"
+        title = "🔥 <b>SCALE-IN</b>" if adding else "🎯 <b>TRADE PROPOSAL</b>" if owner else "📢 <b>TRADE SIGNAL</b>"
         direction = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
-        lines = [f"<b>{direction} · {symbol}</b>  ·  {title}"]
-        if scalp:
-            lines.append(f"<i>{setup} · 29-minute scalp</i>")
-        else:
-            lines.append(f"<i>{setup}</i>")
-            if spec.get("risk_reward_badge"):
-                badge = safe(spec["risk_reward_badge"]).lstrip("🟢🔴🟠⚪ ")
-                lines.append(badge.capitalize())
+        divider = "━━━━━━━━━━━━━━━━━━━━━━"
+        profile = "29-minute scalp" if scalp else "Regular"
+        lines = [title, f"💎 <b>Profile</b> · {profile}", divider,
+                 f"<b>{direction} · {symbol}</b>", f"🧭 <b>Setup</b> · <i>{setup}</i>"]
         trend = spec.get("trend_snapshot")
         if trend:
             icons = {"BULLISH": "↗", "BEARISH": "↘", "NEUTRAL": "→"}
@@ -501,19 +497,21 @@ class TelegramConfirmationBot:
         quality = ""
         assessment = spec.get("entry_quality")
         if assessment and assessment.get("rank") is not None:
-            quality = f"  ·  ⭐ Rank {assessment['rank']:g}/100"
+            quality = f"⭐ Rank <b>{assessment['rank']:g}/100</b>"
         elif score is not None:
             score = float(score)
             score = confluence_score(score) if not 0 <= score <= 100 else score
-            quality = f"  ·  ⭐ Score {score:g}/100"
+            quality = f"⭐ Score <b>{score:g}/100</b>"
+        if quality:
+            lines.append(quality)
         entry = float(prices.get("entry_price") or prices.get("entry") or 0)
         sl = float(prices.get("stop_loss_price") or prices.get("stop_loss") or 0)
         tp = float(prices.get("take_profit_price") or prices.get("take_profit") or 0)
         rr = abs(tp-entry)/abs(entry-sl) if entry!=sl else 0
-        lines.extend([f"Gross R:R <b>1:{rr:.2f}</b>{quality}", "",
-                      f"📍 Entry <code>${entry:,.2f}</code>",
-                      f"🛑 Stop <code>${sl:,.2f}</code>",
-                      f"🎯 TP <code>${tp:,.2f}</code>"])
+        lines.extend([divider, f"📍 Entry <b>${entry:,.2f}</b>",
+                      f"🛑 Stop Loss <b>${sl:,.2f}</b>",
+                      f"🎯 TP <b>${tp:,.2f}</b>",
+                      f"⚖️ <b>Risk:Reward</b> <b>1:{rr:.2f}</b> · before costs"])
         if owner and assessment:
             lines.append(f"<i>Est. net R:R 1:{assessment['net_rr']:.2f} · before funding</i>")
         if owner and signal and signal.get("entry_price") not in (None, entry):
@@ -529,7 +527,7 @@ class TelegramConfirmationBot:
                 size += f" · {int(float(spec['leverage']))}x"
             if spec.get("required_margin_usd") is not None:
                 size += f" · margin ${float(spec['required_margin_usd']):,.2f}"
-            lines.extend(["", "💼 " + size])
+            lines.extend(["", "💼 <b>Size</b> · " + size])
             if scalp and spec.get("contract_value"):
                 risk = qty * float(spec["contract_value"]) * abs(entry-sl)
             mult = float(spec.get("conviction_multiplier") or 1)
@@ -541,10 +539,10 @@ class TelegramConfirmationBot:
 
         if owner and risk is not None:
             label = "Added risk" if adding else "Risk"
-            lines.append(f"{label} <b>${float(risk):,.2f}</b>" + (" before costs" if scalp else " estimated"))
+            lines.append(f"💵 <b>{label}</b> <b>${float(risk):,.2f}</b>" + (" before costs" if scalp else " estimated"))
             if spec.get("contract_value") and qty:
                 gross = qty * float(spec["contract_value"]) * abs(tp-entry)
-                lines.append(f"Gross reward <b>${gross:,.2f}</b>")
+                lines.append(f"💰 <b>Gross reward</b> <b>${gross:,.2f}</b>")
         if owner or scalp:
             lines.append("")
         if scalp:
@@ -581,7 +579,7 @@ class TelegramConfirmationBot:
                               "if protection fails or 29 minutes elapse from the fill minute."])
         zones = self._zone_lines(spec)
         if zones:
-            lines.extend(["", "🗺 <b>Market zones</b>", *zones])
+            lines.extend([divider, "🗺 <b>Market zones</b>", *zones])
         sentiment = spec.get("sentiment_report") or {}
         if owner and sentiment:
             lines.extend(["", "🧭 <b>Sentiment</b>"])
@@ -598,7 +596,7 @@ class TelegramConfirmationBot:
                     text += f"\n{asset} Sentiment: {safe(local['sentiment'])}"
                 lines.append(text)
 
-        lines.extend(["", section(spec, scalp=scalp), ""])
+        lines.extend([divider, section(spec, scalp=scalp), divider])
         if owner:
             if spec.get("trade_id"):
                 lines.append("ID · <code>"+safe(spec["trade_id"],40)+"</code>")

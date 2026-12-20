@@ -9,7 +9,7 @@ high-conviction trade setups using deterministic Smart Money Concepts (SMC):
 - 1M Optional Execution Refinement
 - Asset-Specific Calibration (BTC, ETH, SOL, XRP, XAU)
 - 100-Point Normalized Confluence Scoring with Mandatory Hard Vetoes
-- Asymmetric Risk-to-Reward (Net R:R >= 2.2:1) & Technical Invalidation Stop Loss.
+- Risk-to-reward targets and technical invalidation stops.
 """
 
 import json
@@ -749,11 +749,11 @@ class StrategyAgent:
         target_rr = max(self.target_rr_ratio, cfg["target_rr_ratio"])
         sign = 1 if side == "buy" else -1
         min_tp_dist = target_rr * stop_distance
-        max_tp_dist = max(min_tp_dist, min(2.40 * atr_15m, entry * 0.015))
         if tp > 0 and sign * (tp - entry) <= 0:
             self._record_rejection(symbol, f"Target outside viable range for {target_rr:g}R", "INSUFFICIENT_RR_VETO")
             return None
-        distance = min(max_tp_dist, max(min_tp_dist, sign * (tp - entry) if tp > 0 else 0))
+        # Use the configured target multiple consistently for regular proposals.
+        distance = min_tp_dist
         tp = entry + sign * distance
         planned_rr = distance / stop_distance
 

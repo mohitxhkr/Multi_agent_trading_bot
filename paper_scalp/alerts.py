@@ -34,8 +34,14 @@ class Gate:
     def __init__(self, bot):
         self.bot = bot
         self.owner = str(bot.chat_id or "").strip()
-        require(bot.is_configured and self.owner.isdecimal() and int(self.owner)>0,
-                "private chat required")
+        # A subscriber list is never an approval identity.
+        if not self.owner:
+            if os.getenv("TELEGRAM_CHAT_IDS", "").strip():
+                raise Blocked("owner missing: rename TELEGRAM_CHAT_IDS to TELEGRAM_CHAT_ID")
+            raise Blocked("owner missing: set TELEGRAM_CHAT_ID")
+        require(self.owner.isascii() and self.owner.isdecimal() and self.owner[0] != "0",
+                "TELEGRAM_CHAT_ID must be one positive private owner ID")
+        require(bot.is_configured, "Telegram unavailable: check TELEGRAM_BOT_TOKEN")
         self.pending = {}
         self.lock = threading.Lock()
 

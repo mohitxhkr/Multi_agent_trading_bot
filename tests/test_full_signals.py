@@ -99,3 +99,21 @@ def test_render_secret_signal_delivery(monkeypatch, tmp_path, raw):
     assert ids() == ["123"]
     monkeypatch.delenv("RENDER_GIT_COMMIT")
     assert ids() == []
+
+
+@pytest.mark.parametrize("owner,plural,reason", [
+    ("", "123", "rename TELEGRAM_CHAT_IDS"),
+    ("", "", "set TELEGRAM_CHAT_ID"),
+    ("123,456", "", "one positive private"),
+    ("-123", "", "one positive private"),
+    ("0", "", "one positive private"),
+    ("123", "", "TELEGRAM_BOT_TOKEN"),
+])
+def test_scalp_config_diagnostics(monkeypatch, owner, plural, reason):
+    monkeypatch.setenv("TELEGRAM_CHAT_IDS", plural)
+    monkeypatch.setenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", "456")
+    with pytest.raises(scalp.Blocked, match=reason):
+        alerts.Gate(SimpleNamespace(chat_id=owner, is_configured=False))
+    gate = alerts.Gate(SimpleNamespace(chat_id="123", is_configured=True))
+    assert gate.callback({"data":"sc29:yes:sample","from":{"id":456},
+                          "message":{"chat":{"id":456}}}) == "Unauthorized"

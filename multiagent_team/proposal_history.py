@@ -31,11 +31,11 @@ def regular_feed(symbol, end, step, count):
 
 def snapshot(symbol, scalp, end):
     if not scalp:
-        return (regular_feed(symbol,end,900,180*96+400),
-                regular_feed(symbol,end,3600,180*24+200))
+        return (regular_feed(symbol,end,900,90*96+400),
+                regular_feed(symbol,end,3600,90*24+200))
     # A single replay preserves pending trade and cooldown state across API pages.
     data = {k: [] for k in "tohlcv"}
-    for start in range(end-180*DAY-185*60, end, 2000*60):
+    for start in range(end-90*DAY-185*60, end, 2000*60):
         part = candles(symbol,start,min(end,start+2000*60))
         for k in data:
             data[k].extend(part[k])
@@ -67,12 +67,13 @@ def start():
     threading.Thread(target=warm,daemon=True,name="advisory-history").start()
 
 
-def summarize(observations,end):
+def summarize(observations,end,periods=(90,180)):
     from multiagent_team.monte_carlo import simulate_sequences
     windows = {}
-    for days in (90,180):
+    for days in periods:
         values = [r for stamp,r in observations if end-days*DAY <= stamp < end]
         stats = metrics([{"net_r":r} for r in values])
+        stats.update(wins=sum(r > 0 for r in values), losses=sum(r < 0 for r in values))
         stats["mc"] = simulate_sequences(values,risk_fraction=.01,drawdown_limit=.1,
                                          ruin_loss=.5,seed=29,minimum=12)
         windows[days] = stats
@@ -91,41 +92,45 @@ def report(symbol,scalp,end,sideways,strategy,side,entry,sl,tp):
         setup = dict(symbol=symbol,strategy_name=strategy,side=side,entry_price=entry,
                      stop_loss_price=sl,take_profit_price=tp)
         observations = TimeMachineAgent().simulate_setup(setup,*data,advisory_end=end)["observations"]
-    return summarize(observations,end)
+    return summarize(observations,end,periods=(90,))
 
 
 def section(trade,scalp=False):
-    heading = "<b>90/180 days · advisory only</b>"
+    heading = "📊 <b>Backtest Result · 90 Days</b>"
+    mc_heading = "🎲 <b>Monte Carlo</b>"
     try:
         symbol = trade["symbol"]
-        end,_ = _snapshots[symbol,scalp]
+        end, _ = _snapshots[symbol, scalp]
         signal = trade.get("market_signal") or trade
-        windows = report(symbol,scalp,end,trade.get("sideways"),
-                         trade.get("strategy") or trade.get("strategy_name"),trade["side"],
-                         signal["entry_price"],signal["stop_loss_price"],signal["take_profit_price"])
+        stats = report(symbol, scalp, end, trade.get("sideways"),
+                       trade.get("strategy") or trade.get("strategy_name"), trade["side"],
+                       signal["entry_price"], signal["stop_loss_price"], signal["take_profit_price"])[90]
+        n = stats["trades"]
+        lines = [heading]
+        if n:
+            flat = n - stats["wins"] - stats["losses"]
+            lines.append(f"🟢 Wins <b>{stats['wins']}</b>   ·   🔴 Losses <b>{stats['losses']}</b>"
+                         + (f"   ·   ⚪ {flat} flat" if flat else ""))
+            lines.append(f"🏆 Win rate <b>{stats['win_rate_pct']:.1f}%</b> · {n} trades")
+        else:
+            lines.append("No completed matches")
         model = "SC29 base" if scalp else "15m strategy proxy"
-        lines = [heading, f"{model} · standard costs · {time.strftime('%Y-%m-%d',time.gmtime(end))} UTC"]
-        simulations = ["","<b>Monte Carlo</b> · 1% risk per trade"]
-        for days,s in windows.items():
-            n = s["trades"]
-            text = f"{days}d · {n} trades"
-            if n:
-                text += f" · {s['win_rate_pct']:.1f}% wins\nEV {s['ev_r']:+.2f}R"
-                if s["profit_factor"] is not None:
-                    text += f" · PF {s['profit_factor']:.2f}"
-                text += f" · drawdown {s['max_drawdown_r']:.1f}R"
-            lines.append(text)
-            mc = s["mc"]
-            if mc["simulations"]:
-                simulations.extend([
-                    f"{days}d · {mc['simulations']} paths · profit {mc['probability_profit']:.1%}",
-                    f"Median {mc['median_final_equity']-1:+.1%} · 5th percentile {mc['final_equity']['p5']-1:+.1%}",
-                    f"DD &gt;10% {mc['probability_drawdown_exceeded']:.1%} · ruin {mc['risk_of_ruin']:.1%}"])
-            else:
-                simulations.append(f"{days}d · "+("fewer than 12 trades" if n<12 else "unavailable"))
-        return "\n".join(lines+simulations+["<i>Ruin = equity falls 50% from start.</i>"])+"\n"
+        lines.append(f"<i>{model} · after costs · {time.strftime('%d %b %Y', time.gmtime(end))} UTC</i>")
+        mc = stats["mc"]
+        lines.extend(["", mc_heading])
+        if mc["simulations"]:
+            lines.extend([
+                f"{mc['simulations']:,} simulations · {mc['risk_fraction']:.0%} risk per trade",
+                f"📈 Profit probability <b>{mc['probability_profit']:.1%}</b> · Loss <b>{mc['probability_loss']:.1%}</b>",
+                f"💰 Median return <b>{mc['median_final_equity']-1:+.1%}</b>",
+                f"📉 5th percentile return {mc['final_equity']['p5']-1:+.1%}",
+                f"🛡️ Chance of drawdown &gt;{mc['drawdown_limit']:.0%} · {mc['probability_drawdown_exceeded']:.1%}",
+            ])
+        else:
+            lines.append("Need at least 12 completed trades" if n < 12 else "Simulation unavailable")
+        return "\n".join(lines)
     except KeyError:
-        return heading+" · Monte Carlo / history unavailable or loading\n"
+        return f"{heading}\nHistory unavailable or loading\n\n{mc_heading}\nWaiting for history"
     except Exception:
-        log.exception("Advisory report unavailable")
-        return heading+" · Monte Carlo / history unavailable\n"
+        log.exception("Proposal history unavailable")
+        return f"{heading}\nHistory unavailable\n\n{mc_heading}\nSimulation unavailable"

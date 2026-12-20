@@ -253,7 +253,7 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
         called_args_blocked = bot.edit_message_text.call_args[0]
         self.assertIn("EXECUTION BLOCKED BY SAFETY GATE", called_args_blocked[1])
 
-    def test_proposal_card_shows_backtest_data_for_all_samples(self):
+    def test_proposal_card_does_not_substitute_recent_samples_for_90_days(self):
         bot = TelegramConfirmationBot.__new__(TelegramConfirmationBot)
         
         # Test case 1: 4 samples (previously suppressed because sample_size < 6)
@@ -280,12 +280,9 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             }
         }
         card_text = bot.format_trade_proposal_card(spec_4_samples)
-        self.assertIn("Time Machine · recent", card_text)
-        self.assertIn("75.0% wins", card_text)
-        self.assertIn("4 trades", card_text)
-        self.assertIn("EV +1.25R", card_text)
-        self.assertIn("PF 2.50", card_text)
-        self.assertNotIn("Market Edge: Multi-Timeframe SMC Confluence Aligned", card_text)
+        self.assertIn("Backtest Result · 90 Days", card_text)
+        self.assertNotIn("Time Machine", card_text)
+        self.assertNotIn("EV +1.25R", card_text)
 
         # Test case 2: top-level win_rate_pct without nested dict
         spec_top_level = {
@@ -302,8 +299,8 @@ class TestPaxgAndExecutionReliability(unittest.TestCase):
             "strategy": "FVG_Sweep"
         }
         card_text_top = bot.format_trade_proposal_card(spec_top_level)
-        self.assertIn("Time Machine · recent", card_text_top)
-        self.assertIn("68.0% wins", card_text_top)
+        self.assertIn("Monte Carlo", card_text_top)
+        self.assertNotIn("68.0% wins", card_text_top)
 
     def test_time_machine_breakeven_friction_does_not_artificially_veto_high_win_rate_trades(self):
         from multiagent_team.time_machine_agent import TimeMachineAgent

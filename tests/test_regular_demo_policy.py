@@ -115,8 +115,8 @@ def test_card_and_advisory_isolation(monkeypatch):
     card = bot.format_trade_proposal_card(trade)
     assert "96.34/100" in card and "142/100" not in card and len(card)<4000
     for text in (card,history.section(trade,True)):
-        assert "90d · 90 trades" in text and "180d · 100 trades" in text
-        assert "Monte Carlo" in text and "1000 paths" in text
+        assert "Wins <b>0</b>" in text and "Losses <b>90</b>" in text and "180" not in text
+        assert "Monte Carlo" in text and "1,000 simulations" in text
     assert trade==proposal()
 
 
@@ -135,7 +135,7 @@ def test_new_card_keeps_live_zones_and_owner_privacy(monkeypatch):
         assert "142pts" not in card and "96.34/100" in card
         assert "15m · nearest demand" in card and "$97.00 – $98.00" in card
         assert "1h · retest bearish" in card and "$104.00 – $106.00" in card
-        assert "400 × 15m" in card and "No completed matches" in card
+        assert "400 × 15m" not in card and "Backtest Result · 90 Days" in card
         assert "0.0% wins" not in card
     for private in ("id-A","$72.00","$4.00","25x","3 contracts","Tap below","90s"):
         assert private in owner and private not in public
@@ -223,3 +223,12 @@ def test_trail_reports_only_successful_edits_to_subscribers(tmp_path):
     client.get_open_orders.return_value["result"][0]["stop_price"] = 102.5
     assert manager.check_and_update_trailing_stops() == []
     assert client.edit_order.call_count == 3
+
+def test_card_counts_flat_separately_and_skips_small_simulation(monkeypatch):
+    end = 200 * history.DAY
+    monkeypatch.setattr(history, "_snapshots", {("ETHUSD",False):(end,None)})
+    rows = [(end-i*history.DAY,r) for i,r in enumerate([1,-1,0,1],1)]
+    monkeypatch.setattr(history, "report", lambda *args: history.summarize(rows,end))
+    card = history.section(proposal())
+    assert "Wins <b>2</b>" in card and "Losses <b>1</b>" in card and "1 flat" in card
+    assert "50.0%" in card and "Need at least 12" in card

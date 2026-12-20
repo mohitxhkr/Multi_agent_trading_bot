@@ -205,7 +205,7 @@ def test_listener_to_bracket(case,monkeypatch):
         time.sleep(.01)
     card = bot.send_message.call_args.args[0]
     for label in ("🎯 <b>[NEW TRADE PROPOSAL]", "29-minute scalp", "Execution · Delta India testnet", "🔴 SHORT", "📍", "🛑", "💼",
-                  "29 minutes", "Time Machine", "90/180 days", "Approve before"):
+                  "29 minutes", "Monte Carlo", "Backtest Result · 90 Days", "Approve before"):
         assert label in card
     assert "QUALITY SCORE" not in card
     assert "DEMO ONLY" not in card and "Experimental" not in card

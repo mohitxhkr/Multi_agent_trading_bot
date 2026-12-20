@@ -585,26 +585,7 @@ class TelegramConfirmationBot:
         zones = self._zone_lines(spec)
         if zones:
             lines.extend([divider,"🌐 <b>Live market zones</b>",*zones])
-        tm = spec.get("scalp_history") or spec.get("time_machine") or spec.get("backtest") or spec.get("backtest_data") or {}
-        if not isinstance(tm,dict):
-            tm = {}
-        n = tm.get("sample_size") or tm.get("total_matches") or (tm.get("wins") or 0)+(tm.get("losses") or 0)
-        wr = tm.get("win_rate_pct",tm.get("win_rate",spec.get("win_rate_pct",spec.get("win_rate"))))
-        lines.extend([divider,"📊 <b>Time Machine · recent</b>"])
-        if scalp:
-            lines.append(f"29m base · standard fees · {safe(spec['posture'])} · {safe(tm['status'])}")
-        if tm.get("candles"):
-            lines.append(f"{int(tm['candles'])} × 15m · "+safe(tm.get("verdict","").replace("_"," ").lower()))
-        stats = [f"{int(n)} trades"] if n else []
-        for value,fmt in ((wr,"{:.1f}% wins"),(tm.get("expected_value_r"),"EV {:+.2f}R"),
-                          (tm.get("profit_factor"),"PF {:.2f}")):
-            if value is not None:
-                try:
-                    stats.append(fmt.format(float(value)))
-                except (TypeError, ValueError):
-                    continue
-        lines.append(" · ".join(stats) if stats else "No completed matches")
-        lines.extend([divider, "📈 " + section(spec, scalp=scalp).rstrip(), divider])
+        lines.extend([divider, section(spec, scalp=scalp), divider])
         if owner:
             if spec.get("trade_id"):
                 lines.append("<code>"+safe(spec["trade_id"],40)+"</code>")

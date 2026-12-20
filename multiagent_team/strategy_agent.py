@@ -1385,19 +1385,21 @@ class StrategyAgent:
         from paper_scalp.worker import signal
         sym = trade["symbol"]
         setup = signal(sym,trade["signal_end"])
-        if (not isinstance(setup,dict) or setup.get("kind")!="regime_short"
-                or setup.get("sign")!=-1 or setup["sideways"]!=trade["sideways"]
-                or trade["side"]!="sell"):
+        if (not isinstance(setup,dict) or setup["sideways"]!=trade["sideways"]
+                or (trade["side"],setup.get("kind"),setup.get("sign")) not in
+                (("buy","regime_long",1),("sell","regime_short",-1))):
             return "SCALP_SIGNAL_CHANGED"
         if analysis.get("news_blocked"):
             return "NEWS_VETO"
         if float(analysis.get("spread_pct") or 0)>get_asset_config(sym)["max_spread_pct"]:
             return "SPREAD_VETO"
         liq = analysis.get("liquidity") or {}
-        if liq.get("bear_trap_detected") or liq.get("sweep_type")=="BULLISH_SSL_SWEEP":
+        if trade["side"]=="buy" and (liq.get("bull_trap_detected") or liq.get("sweep_type")=="BEARISH_BSL_SWEEP"):
+            return "BULL_TRAP_VETO"
+        if trade["side"]=="sell" and (liq.get("bear_trap_detected") or liq.get("sweep_type")=="BULLISH_SSL_SWEEP"):
             return "BEAR_TRAP_VETO"
         check = self.adaptive_learner.get_pattern_adjustment(
-            symbol=sym,side="sell",strategy=trade["strategy_name"],
+            symbol=sym,side=trade["side"],strategy=trade["strategy_name"],
             confluence={k:(analysis.get(k) or {}).get("regime","NEUTRAL")
                         for k in ("macro_4h","macro_daily")})
         if not check.get("can_trade",True):

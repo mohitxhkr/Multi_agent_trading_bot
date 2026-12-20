@@ -103,9 +103,9 @@ def quality(trade, history, records=(), *, scalp=False, spread=None, product=Non
     # A rank, not a probability. Weak evidence cannot add points.
     raw = trade.get("score")
     if scalp:
-        # SC29 is short only. Score the observed close within the signal bar.
+        # Score the close in the direction of the signal.
         location = trade.get("close_location")
-        raw = None if location is None else 100*(1-float(location))
+        raw = None if location is None else 100*(float(location) if trade["side"]=="buy" else 1-float(location))
     if raw is None:
         return dict(rank=None, net_rr=round(rr,4), learned_n=n, learned_ev_r=round(edge,4),
                     history_n=history.get("sample_size",0))

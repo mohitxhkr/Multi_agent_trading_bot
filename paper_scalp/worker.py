@@ -133,7 +133,20 @@ def detect(bars,symbol):
     reversal="range_short" if symbol=="BTCUSD" else "fast_rejection"
     if sideways and any(s["kind"]==reversal for s in out):
         add("regime_short",-1)
+    # Mirror the short continuation and each asset's range rejection.
+    if not sideways and fast and b["c"]>b["o"] and loc>.65 and trend>-.1:
+        add("regime_long",1)
+    if sideways and b["c"]>low and (
+            (symbol=="BTCUSD" and b["l"]<low and b["c"]>b["o"]
+             and rv>=1.1 and loc>.6 and b["o"]-b["l"]>=.25*span)
+            or (symbol=="ETHUSD" and fast and b["l"]<=low and loc>.35)):
+        add("regime_long",1)
     return out
+
+
+def scalp_signal(bars,symbol):
+    matches = [s for s in detect(bars,symbol) if s["kind"] in ("regime_short","regime_long")]
+    return matches[0] if len(matches)==1 else None
 
 
 def delayed_limit(symbol,s,close,volume):
@@ -211,7 +224,7 @@ def signal(symbol,end):
           for i in range(0,185,5)]
     if any(b["v"]<=0 for b in bars):
         return "inactive"
-    return next((s for s in detect(bars,symbol) if s["kind"]=="regime_short"),None)
+    return scalp_signal(bars,symbol)
 
 
 def inspect_tape(symbol,p,tape,now):
@@ -373,6 +386,9 @@ def worker(symbol,start):
             continue
         try:
             s=signal(symbol,end)
+            # The standalone frozen experiment models buyer-initiated fills only.
+            if isinstance(s,dict) and s["sign"] != -1:
+                s=None
             if time.time()>end+25:
                 raise ValueError("Signal data late")
             counts["scans"]+=1

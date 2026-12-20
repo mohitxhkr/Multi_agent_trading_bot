@@ -3,7 +3,7 @@ from functools import lru_cache
 import math
 from statistics import mean, stdev
 
-from .worker import TICK, candles, delayed_limit, detect, manage, through, metrics, validate_prices
+from .worker import TICK, candles, delayed_limit, scalp_signal, manage, through, metrics, validate_prices
 
 MIN_SAMPLE = 12
 WINDOW = 400*15  # minutes, equivalent to 400 15m candles
@@ -23,14 +23,14 @@ def replay(symbol, data):
                          l=min(data["l"][i-5:i]),v=sum(data["v"][i-5:i]),end=end))
         if len(bars)<37 or end<busy_until:
             continue
-        setup = next((s for s in detect(bars[-37:],symbol) if s["kind"]=="regime_short"),None)
+        setup = scalp_signal(bars[-37:],symbol)
         if setup is None:
             continue
         price = delayed_limit(symbol,setup,data["c"][i],data["v"][i])
-        if price is None or data["c"][i+1]>=price:
+        if price is None or setup["sign"]*(data["c"][i+1]-price)<=0:
             continue
         for j in range(i+2,i+5):
-            if data["v"][j]>=2 and through(symbol,price,-1,data["h"][j]):
+            if data["v"][j]>=2 and through(symbol,price,setup["sign"],data["l" if setup["sign"]==1 else "h"][j]):
                 row = manage(data,symbol,setup,True,price,j,demo_rr=True)
                 if row is None:
                     return rows
@@ -68,7 +68,7 @@ def assess(rows):
 
 
 @lru_cache(maxsize=4)
-def evidence(symbol,end,sideways):
+def evidence(symbol,end,sideways,side="sell"):
     if symbol not in TICK or end%300:
         raise ValueError("Invalid demo history request")
     data = {k:[] for k in "tohlcv"}
@@ -76,4 +76,4 @@ def evidence(symbol,end,sideways):
         part = candles(symbol,start,min(end,start+2000*60))
         for k in data:
             data[k].extend(part[k])
-    return assess([r for r in replay(symbol,data) if r["sideways"]==sideways])
+    return assess([r for r in replay(symbol,data) if r["sideways"]==sideways and r["sign"]==(1 if side=="buy" else -1)])

@@ -111,6 +111,7 @@ def test_market_scans_continue_but_approval_cannot_cross_missing_account(tmp_pat
     orch._execute_proposal_flow = MagicMock()
     orch.check_and_dispatch_level_breakout_alerts = MagicMock()
     orch._trend_orderflow_rejections = {}
+    orch._filter_posture_candidates.side_effect = lambda candidates, *_: (candidates, {})
     orch.state_manager.save_market_posture = MagicMock()
     result = MultiAgentTradingOrchestrator._run_cycle(orch, ["BTCUSD"])
     assert result["code"] == "POSITIONS_UNAVAILABLE"

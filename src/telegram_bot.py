@@ -500,7 +500,7 @@ class TelegramConfirmationBot:
             icons = {"BULLISH": "↗", "BEARISH": "↘", "NEUTRAL": "→"}
             frames = [f"{tf} {icons.get(trend.get(tf), '—')}" for tf in ("15m", "1h", "4h")]
             if scalp:
-                frames.insert(0, "5m range" if spec.get("sideways") else "5m down")
+                frames.insert(0, "5m range" if spec.get("sideways") else "5m up" if side=="LONG" else "5m down")
             lines.append("📈 " + " · ".join(frames))
         assessment = spec.get("entry_quality")
         if assessment and assessment.get("rank") is not None:
@@ -574,11 +574,11 @@ class TelegramConfirmationBot:
                           "🛡️ Move → SL · 2R → 1R · 3R → 2R · 4R → 3R · 5R → 4R · …"])
         if owner and scalp:
             if spec.get("parent"):
-                lines.extend([f"➕ IOC sell · parent {safe(spec['parent']['cid'])} · taker fee possible",
+                lines.extend([f"➕ IOC {side.lower()} · parent {safe(spec['parent']['cid'])} · taker fee possible",
                               "🛡️ Tighten stop before adding. Tighter stop remains even if unfilled.",
                               f"⏱ Original exit {safe(spec['exit_at'])}. Close if protection fails."])
             else:
-                lines.extend([f"⏱ Post-only sell · cancel unfilled · {safe(spec['cancel_at'])}",
+                lines.extend([f"⏱ Post-only {side.lower()} · cancel unfilled · {safe(spec['cancel_at'])}",
                               "🛡️ Confirm authorizes leverage, bracket entry and reduce-only exit "
                               "if protection fails or 29 minutes elapse from the fill minute."])
         zones = self._zone_lines(spec)

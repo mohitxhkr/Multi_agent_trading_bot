@@ -99,7 +99,7 @@ def portfolio(o, symbol, parent=None):
             dest.append(dict(symbol=name, size=size, side="buy" if size>0 else "sell",
                              dollar_risk=risk))
             if name == symbol:
-                require(size == -1 and float(row["entry_price"]) == parent["price"], "parent changed")
+                require(size == parent["sign"] and float(row["entry_price"]) == parent["price"], "parent changed")
                 dest[-1].update(entry_price=parent["price"])
     if parent:
         require(any(p["symbol"]==symbol for p in active), "parent closed")
@@ -117,14 +117,16 @@ def plan(o, symbol, setup, price):
             and int(product.get("lot_size", 1)) == 1, "invalid demo product")
     tick = float(product["tick_size"])
     risk = distances(symbol, setup, price)[0]
+    sign = setup.get("sign", -1)
+    require((setup["kind"],sign) in (("regime_short",-1),("regime_long",1)), "invalid signal")
     rr = 2.0
-    stop = c.round_to_tick(symbol, price + math.ceil(risk / tick) * tick)
-    target = c.round_to_tick(symbol, price - rr * (stop-price))
-    require(math.isclose(c.round_to_tick(symbol, price), price, abs_tol=1e-8) and 0 < target < price < stop
+    stop = c.round_to_tick(symbol, price - sign * math.ceil(risk / tick) * tick)
+    target = c.round_to_tick(symbol, price + sign * rr * abs(stop-price))
+    require(math.isclose(c.round_to_tick(symbol, price), price, abs_tol=1e-8) and min(target,stop)>0 and sign*target > sign*price > sign*stop
             and (price-target)/(stop-price) >= rr-1e-8, "invalid ticks")
     price = c.round_to_tick(symbol,price)
     from src.config import DEMO_LEVERAGE
-    return dict(symbol=symbol, side="sell", contracts=1, leverage=DEMO_LEVERAGE,
+    return dict(symbol=symbol, side="buy" if sign==1 else "sell", contracts=1, leverage=DEMO_LEVERAGE,
                 signal_end=setup["signal"],sideways=setup["sideways"],
                 close_location=setup.get("close_location"),
                 entry_price=price, stop_loss_price=stop, take_profit_price=target,
@@ -147,9 +149,12 @@ def validate(o, trade, confirmed=False):
     require(len(active)+len(pending)+int(not parent)<=trade["allowed_positions"],"posture limit")
     wallet = result(c.get_wallet_balances())
     equity = max((float(b["balance"]) for b in wallet if b["asset_symbol"] in ("USD","USDT")), default=0)
-    risk = (trade["stop_loss_price"] - entry + .002 * entry) * trade["contract_value"]
+    sign = 1 if trade["side"]=="buy" else -1
+    require(trade["side"] in ("buy","sell") and sign*trade["stop_loss_price"] < sign*entry < sign*trade["take_profit_price"], "invalid direction")
+    require(not parent or sign==parent["sign"], "opposite add")
+    risk = (sign*(entry-trade["stop_loss_price"]) + .002 * entry) * trade["contract_value"]
     if parent:
-        risk += (max(0,trade["stop_loss_price"]-parent["price"]) + .002*parent["price"])*trade["contract_value"]
+        risk += (max(0,sign*(parent["price"]-trade["stop_loss_price"])) + .002*parent["price"])*trade["contract_value"]
     multiplier = trade["risk_multiplier"]
     require(math.isfinite(multiplier) and math.isfinite(equity) and 0 < risk <= min(1,multiplier)*
             min(o.risk_manager.max_dollar_risk_per_trade, equity*o.risk_manager.max_risk_per_trade_pct),
@@ -164,9 +169,11 @@ def validate(o, trade, confirmed=False):
     mark = float(result(c.get_ticker(symbol, use_execution_venue=True))["mark_price"])
     drift = min(.15, o.telegram_bot.max_price_drift_pct)
     if parent:
-        require(max(mark,ask,quote["ask"]) < min(parent["price"],trade["stop_loss_price"])
-                and bid>=entry and time.time()<parent["deadline"]-60, "add stale")
-    require(0 < bid < ask and (parent or max(bid,quote["bid"]) < entry) and min(buys,sells)>0
+        winning = (min(mark,bid,quote["bid"]) > max(parent["price"],trade["stop_loss_price"]) and ask<=entry
+                   if sign==1 else max(mark,ask,quote["ask"]) < min(parent["price"],trade["stop_loss_price"]) and bid>=entry)
+        require(winning and time.time()<parent["deadline"]-60, "add stale")
+    passive = entry < min(ask,quote["ask"]) if sign==1 else max(bid,quote["bid"]) < entry
+    require(0 < bid < ask and (parent or passive) and min(buys,sells)>0
             and all(abs(x-entry)*100/entry <= drift for x in (bid,ask,mark,quote["bid"],quote["ask"])),
             "price drift or marketable")
     stamp = min(quote["asof"],book["last_updated_at"])/1e6
@@ -248,7 +255,7 @@ def submit(o, trade, deadline):
         vars(o).setdefault("_scalp_intents", {})[trade["symbol"]] = dict(
             cid=trade["client_order_id"], strategy=trade["strategy_name"],
             entry_order_ids=[str(order["result"]["id"])], opened_contracts=1,
-            side="sell", last_seen=time.time(),
+            side=trade["side"], last_seen=time.time(),
             contract_value=trade["contract_value"], initial_sl=trade["stop_loss_price"],
             initial_tp=trade["take_profit_price"], rank=trade["entry_quality"]["rank"])
     if parent:
@@ -258,7 +265,9 @@ def submit(o, trade, deadline):
 
 def owned_position(c, pos, symbol, active):
     """Prove ownership using entry fills and exchange client IDs, including on restart."""
-    qty = -float(pos["size"])
+    sign = 1 if float(pos["size"])>0 else -1
+    side, close_side = ("buy","sell") if sign==1 else ("sell","buy")
+    qty = abs(float(pos["size"]))
     if qty not in (1,2):
         return None
     fills = sorted(result(c.get_fills(symbol)),key=lambda x:(x["created_at"],int(x["id"])),reverse=True)
@@ -271,7 +280,7 @@ def owned_position(c, pos, symbol, active):
         return row
 
     last = fills[0]
-    if last["side"]!="sell" or float(last["size"])!=1:
+    if last["side"]!=side or float(last["size"])!=1:
         return None
     latest = match(last)
     tag = latest.get("client_order_id") or ""
@@ -279,21 +288,21 @@ def owned_position(c, pos, symbol, active):
         return None
     add = tag.startswith("ad29")
     cid = "sc29"+tag[4:]
-    require(pid and latest["product_id"]==pid and latest["side"]=="sell"
+    require(pid and latest["product_id"]==pid and latest["side"]==side
             and float(latest["size"])==1, "entry changed")
     if add and qty==1:
         require(float(pos["entry_price"])==float(last["price"]), "position changed")
-        return dict(cid=cid,qty=1,protected=False,deadline=0)
+        return dict(cid=cid,sign=sign,side=side,qty=1,protected=False,deadline=0)
     require(qty==1+int(add) and len(fills)>=qty, "unexpected size")
     original = fills[int(add)]
     row = match(original)
-    require(row["client_order_id"]==cid and original["side"]=="sell" and float(original["size"])==1
-            and row["product_id"]==pid and row["side"]=="sell" and float(row["size"])==1,
+    require(row["client_order_id"]==cid and original["side"]==side and float(original["size"])==1
+            and row["product_id"]==pid and row["side"]==side and float(row["size"])==1,
             "parent mismatch")
     price = float(original["price"])
     require(math.isclose(float(pos["entry_price"]),(price+float(last["price"]))/2,abs_tol=1e-6),
             "position changed")
-    children = [r for r in active if r["product_id"]==pid and r["side"]=="buy"
+    children = [r for r in active if r["product_id"]==pid and r["side"]==close_side
                 and (r.get("reduce_only") is True or r.get("bracket_order") is True)
                 and float(r.get("size") or 0)>=qty]
     sl = next((r for r in children if r.get("stop_order_type")=="stop_loss_order"),{})
@@ -303,18 +312,18 @@ def owned_position(c, pos, symbol, active):
     original_tp = float(row.get("bracket_take_profit_price") or -1)
     initial_stop = float(row.get("bracket_stop_loss_price") or 0)
     entry = float(pos["entry_price"])
-    risk = initial_stop - price
+    risk = sign*(price-initial_stop)
     valid_target = target == original_tp
-    if risk > 0 and 0 < target < original_tp:
-        rung = round((entry-target)/risk)
-        valid_target = (rung >= 3 and c.round_to_tick(symbol,entry-rung*risk)==target
-                        and entry-stop+1e-8 >= (.4 if rung==3 else rung-3)*risk)
-    protected = 0 < target < stop <= initial_stop and valid_target
+    if risk > 0 and target>0 and sign*(target-original_tp)>0:
+        rung = round(sign*(target-entry)/risk)
+        valid_target = (rung >= 3 and c.round_to_tick(symbol,entry+sign*rung*risk)==target
+                        and sign*(stop-entry)+1e-8 >= (.4 if rung==3 else rung-3)*risk)
+    protected = min(stop,target,initial_stop,original_tp)>0 and sign*target > sign*stop >= sign*initial_stop and valid_target
     if add:
         add_floor = float(latest.get("limit_price") or last["price"])
-        protected = protected and stop <= add_floor+(add_floor-original_tp)/2+1e-8
+        protected = protected and sign*(stop-add_floor) >= -abs(add_floor-original_tp)/2-1e-8
     filled = datetime.fromisoformat(original["created_at"].replace("Z","+00:00")).timestamp()
-    return dict(cid=cid,price=price,qty=qty,protected=protected,stop=stop,target=target,
+    return dict(cid=cid,sign=sign,side=side,price=price,qty=qty,protected=protected,stop=stop,target=target,
                 entry_order_ids=[str(f["order_id"]) for f in fills[:int(qty)]],
                 initial_stop=float(row.get("bracket_stop_loss_price") or 0),
                 sl_id=sl.get("id"),tp_id=tp.get("id"),deadline=(int(filled)//60+29)*60,filled=filled,
@@ -340,11 +349,13 @@ def add_plan(c, trade, end):
     book = result(c._request("GET","/v2/l2orderbook/"+s,params={"depth":10},authenticated=False))
     tick = float(c.get_product_info(s)["tick_size"])
     target = parent["target"]
-    # Marketable sell floor. Use an even number of ticks to preserve exact 2R.
-    steps = math.floor((float(book["buy"][0]["price"])-target)/(2*tick))
-    entry = c.round_to_tick(s,target+2*steps*tick)
-    stop = c.round_to_tick(s,entry+steps*tick)
-    require(0<target<entry<parent["price"] and entry<stop<parent["stop"], "not a winning add")
+    require(trade["side"]==parent["side"], "opposite add")
+    sign = parent["sign"]
+    # Round the marketable IOC limit toward the book while preserving exactly 2R.
+    steps = math.floor(sign*(target-float(book["sell" if sign==1 else "buy"][0]["price"]))/(2*tick))
+    entry = c.round_to_tick(s,target-sign*2*steps*tick)
+    stop = c.round_to_tick(s,entry-sign*steps*tick)
+    require(min(target,stop)>0 and sign*target>sign*entry>sign*parent["price"] and sign*entry>sign*stop>sign*parent["stop"], "not a winning add")
     return dict(trade,parent=parent,is_scale_in=True,client_order_id="ad29"+parent["cid"][4:],
                 entry_price=entry,stop_loss_price=stop,take_profit_price=target)
 
@@ -352,7 +363,7 @@ def add_plan(c, trade, end):
 def verify_parent(c,trade,edited):
     parent = trade["parent"]
     actual = parent_info(c,trade["symbol"])
-    require(actual and all(actual[k]==parent[k] for k in ("cid","price","target","deadline","sl_id"))
+    require(actual and all(actual[k]==parent[k] for k in ("cid","price","target","deadline","sl_id","side"))
             and actual["stop"]==(trade["stop_loss_price"] if edited else parent["stop"]),
             "protection changed")
 
@@ -369,17 +380,19 @@ def _trail_scalp(c, manager, symbol, pos, info):
             return
         mark = quote["mark_price"]
     # Keep the original fill's risk unit through stop moves and a confirmed add.
-    risk = info["initial_stop"] - info["price"]
-    if not (info["sl_id"] and math.isfinite(risk) and risk > 0 and info["target"] < mark < entry):
+    sign = info.get("sign",-1)
+    close_side = "sell" if sign==1 else "buy"
+    risk = sign*(info["price"]-info["initial_stop"])
+    if not (info["sl_id"] and math.isfinite(risk) and risk > 0 and sign*info["target"] > sign*mark > sign*entry):
         return
-    progress = (entry-mark)/risk
+    progress = sign*(mark-entry)/risk
     if progress < 1.2:
         return
     volatile = manager._is_market_highly_volatile({"symbol": symbol})
     _, lock, _ = trailing_levels(progress, 0, entry, risk, volatile)
-    stop = c.round_to_tick(symbol, entry-lock*risk)
-    tighten = mark < stop < info["stop"]
-    target = next_target(entry, risk, -1, mark, info["stop"], info["target"])
+    stop = c.round_to_tick(symbol, entry+sign*lock*risk)
+    tighten = sign*mark > sign*stop > sign*info["stop"]
+    target = next_target(entry, risk, sign, mark, info["stop"], info["target"])
     if not tighten and (target is None or not info.get("tp_id")):
         return
     if not ENTRY_LOCK.acquire(blocking=False):
@@ -389,7 +402,7 @@ def _trail_scalp(c, manager, symbol, pos, info):
         children = orders(c)
         child = next((r for r in children if r.get("id")==info["sl_id"]
                       and r.get("product_id")==c.get_product_id(symbol)), None)
-        if (not child or child.get("side")!="buy" or child.get("stop_order_type")!="stop_loss_order"
+        if (not child or child.get("side")!=close_side or child.get("stop_order_type")!="stop_loss_order"
                 or not (child.get("reduce_only") is True or child.get("bracket_order") is True)
                 or float(child.get("size") or 0) != info["qty"]
                 or float(child.get("stop_price") or 0)!=info["stop"]
@@ -398,13 +411,13 @@ def _trail_scalp(c, manager, symbol, pos, info):
         if not tighten:
             tp = next((r for r in children if r.get("id")==info["tp_id"]
                        and r.get("product_id")==child["product_id"]), None)
-            if (not tp or tp.get("side")!="buy" or tp.get("stop_order_type")!="take_profit_order"
+            if (not tp or tp.get("side")!=close_side or tp.get("stop_order_type")!="take_profit_order"
                     or not (tp.get("reduce_only") is True or tp.get("bracket_order") is True)
                     or float(tp.get("size") or 0)!=info["qty"]
                     or float(tp.get("stop_price") or 0)!=info["target"]):
                 return
             new_tp = c.round_to_tick(symbol, target)
-            if not 0 < new_tp < info["target"]:
+            if new_tp <= 0 or sign*(new_tp-info["target"])<=0:
                 return
             params = dict(order_id=info["tp_id"],symbol=symbol,stop_price=new_tp)
             if tp.get("order_type")=="limit_order":
@@ -425,14 +438,15 @@ def _scalp_levels(manager, symbol, pos, info):
     previous = seen.get(symbol)
     if previous == key:
         return
+    direction = "🟢 LONG" if info["sign"]==1 else "🔴 SHORT"
     if previous and previous[:2] == key[:2]:
         text = (f"🛡️ <b>{symbol} · SC29 trailing SL &amp; TP</b>\n"
-                f"🔴 SHORT · Stop ${previous[2]:,.2f} → <b>${info['stop']:,.2f}</b>\n"
+                f"{direction} · Stop ${previous[2]:,.2f} → <b>${info['stop']:,.2f}</b>\n"
                 f"🎯 TP <code>${info['target']:,.2f}</code>")
         manager.owner_alert(manager.telegram.send_message, text)
         manager._send_levels(text + "\n<i>Execution venue · read only</i>")
     else:
-        manager.notify_filled_levels(symbol, "sell", float(pos["entry_price"]),
+        manager.notify_filled_levels(symbol, info["side"], float(pos["entry_price"]),
                                      info["stop"], info["target"], "Automatic trailing · progressive TP")
     seen[symbol] = key
 
@@ -446,7 +460,7 @@ def reconcile(o, only_symbol=None):
     for row in active:
         cid = row.get("client_order_id") or ""
         match = re.fullmatch(r"sc29(BTCUSD|ETHUSD)([0-9]{10})",cid)
-        if (match and only_symbol in (None,match[1]) and row["side"]=="sell"
+        if (match and only_symbol in (None,match[1]) and row["side"] in ("buy","sell")
                 and row["product_id"]==c.get_product_id(match[1])):
             if now >= int(match[2])+300 or o.emergency_controller.is_halted()[0]:
                 require(c.cancel_order(match[1],row["id"]).get("success"),"cancel unverified")
@@ -454,7 +468,7 @@ def reconcile(o, only_symbol=None):
             return cid+" resting"
     for pos in positions(c):
         symbol = pos.get("product_symbol") or pos.get("symbol") or (pos.get("product") or {}).get("symbol")
-        if symbol not in TICK or only_symbol not in (None,symbol) or float(pos["size"]) not in (-1,-2):
+        if symbol not in TICK or only_symbol not in (None,symbol) or abs(float(pos["size"])) not in (1,2):
             continue
         info = owned_position(c,pos,symbol,active)
         if not info:
@@ -463,20 +477,20 @@ def reconcile(o, only_symbol=None):
         intent = getattr(o, "_scalp_intents", {}).get(symbol)
         if intent and intent["cid"] == cid and info.get("entry_order_ids"):
             intent.update(entry_order_ids=info["entry_order_ids"], opened_contracts=int(info["qty"]),
-                          side="sell", last_seen=now, sl_id=info.get("sl_id"), tp_id=info.get("tp_id"))
+                          side=info["side"], last_seen=now, sl_id=info.get("sl_id"), tp_id=info.get("tp_id"))
         pid = c.get_product_id(symbol)
         protected = info["protected"]
         if not protected or now >= info["deadline"]:
             require(any(
-                p.get("product_id")==pid and float(p["size"])==-info["qty"] and p["entry_price"]==pos["entry_price"]
+                p.get("product_id")==pid and float(p["size"])==info["sign"]*info["qty"] and p["entry_price"]==pos["entry_price"]
                 for p in positions(c)), "position changed")
             response = c._request("POST","/v2/orders",single_attempt=True,payload=dict(
-                product_id=pid,size=int(info["qty"]),side="buy",order_type="market_order",
+                product_id=pid,size=int(info["qty"]),side="sell" if info["sign"]==1 else "buy",order_type="market_order",
                 reduce_only=True,client_order_id="x"+cid))
             result(response)
             return cid+(" timeout exit requested" if protected else "protection unverified, exit requested")
         if hasattr(o,"trailing_stop_manager"):
-            o.trailing_stop_manager.demo_brackets[symbol] = (float(pos["entry_price"]),time.monotonic())
+            o.trailing_stop_manager.demo_brackets[symbol] = (float(pos["entry_price"]),time.monotonic(),info["sign"])
             manager = o.trailing_stop_manager
             try:
                 _scalp_levels(manager, symbol, pos, info)
@@ -505,7 +519,7 @@ def learn_closed_scalp(o, symbol):
     if result is None:
         return
     # Entry and exit are actual fills, so do not deduct modeled slippage again.
-    record = dict(result, trade_id=intent["cid"], symbol=symbol, side="sell",
+    record = dict(result, trade_id=intent["cid"], symbol=symbol, side=intent["side"],
                   strategy=intent["strategy"], contract_value=intent["contract_value"],
                   initial_sl=intent["initial_sl"], initial_tp=intent["initial_tp"],
                   confluence_score=intent["rank"], exit_reason="SC29_CLOSED")

@@ -784,10 +784,10 @@ class TimeMachineAgent:
         self._history_cache[cache_key] = (now, merged)
         return merged
 
-    def simulate_demo_scalp(self, symbol, end, sideways):
+    def simulate_demo_scalp(self, symbol, end, sideways, side="sell"):
         """Separate execution horizon for the 1:2 India demo experiment."""
         from paper_scalp.history import evidence
-        return dict(evidence(symbol, end, sideways))
+        return dict(evidence(symbol, end, sideways, side))
 
     def simulate_setup(
         self,

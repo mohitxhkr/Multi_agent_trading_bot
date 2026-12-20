@@ -586,7 +586,7 @@ class TrailingStopManager:
             # The demo monitor owns SC29 trailing only while it verifies both
             # exchange children. Resume normal protection if that heartbeat stops.
             fixed = getattr(self, "demo_brackets", {}).get(symbol)
-            if (fixed and size in (-1,-2) and entry_price == fixed[0]
+            if (fixed and abs(size) in (1,2) and (fixed[2] if len(fixed)>2 else -1)*size>0 and entry_price == fixed[0]
                     and time.monotonic() - fixed[1] < 20 and sl_order and tp_order):
                 continue
             pos_state = self.state.get(symbol)

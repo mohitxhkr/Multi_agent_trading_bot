@@ -40,7 +40,7 @@ def snapshot(symbol, scalp, end):
         for k in data:
             data[k].extend(part[k])
         time.sleep(.35)
-    return [(r["entry"],r["normal_r"],r["sideways"]) for r in replay(symbol,data)]
+    return [(r["entry"],r["normal_r"],r["sideways"],r["sign"]) for r in replay(symbol,data)]
 
 
 def warm():
@@ -86,7 +86,7 @@ def report(symbol,scalp,end,sideways,strategy,side,entry,sl,tp):
     if stamp != end:
         raise ValueError("History changed")
     if scalp:
-        observations = [(t,r) for t,r,regime in data if regime == sideways]
+        observations = [(t,r) for t,r,regime,sign in data if regime == sideways and sign == (1 if side=="buy" else -1)]
     else:
         from multiagent_team.time_machine_agent import TimeMachineAgent
         setup = dict(symbol=symbol,strategy_name=strategy,side=side,entry_price=entry,

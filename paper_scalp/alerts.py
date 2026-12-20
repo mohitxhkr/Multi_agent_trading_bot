@@ -12,8 +12,7 @@ from .demo import Blocked, DemoSafety, add_plan, demo, plan, reconcile, require,
 from .workflow import qualify
 
 LOG = logging.getLogger("demo-scalps")
-END = int(datetime(2027,1,19,4,0,tzinfo=IST).timestamp())
-STATUS = {"state":"starting", "end_utc":utc(END), "rr":2}
+STATUS = {"state":"starting", "continuous":True, "rr":2}
 LOCK = threading.Lock()
 
 
@@ -95,7 +94,7 @@ def candidate(o, symbol, end):
     setup = signal(symbol,end)
     if not isinstance(setup,dict):
         return None
-    require(setup["kind"]=="regime_short" and setup["sign"]==-1 and setup["signal"]==end,
+    require((setup["kind"],setup["sign"]) in (("regime_short",-1),("regime_long",1)) and setup["signal"]==end,
             "invalid signal")
     d = candles(symbol,end,end+60)
     price = delayed_limit(symbol,setup,d["c"][0],d["v"][0])
@@ -151,8 +150,6 @@ def monitor(o, gate, wake, symbol):
             if status!="flat" or previous:
                 gate.send("🧪 Demo monitor · "+symbol+" · "+status)
             previous = status
-        if status=="flat" and time.time()>END+3600:
-            return
         if wake.wait(5 if status!="flat" or time.time()<fast_until else 60):
             wake.clear()
             fast_until = time.time()+300
@@ -161,12 +158,10 @@ def monitor(o, gate, wake, symbol):
 def run(o, gate, wake):
     today = datetime.now(IST).date()
     proposals = errors = checked = 0
-    update(state="active",workflow="SC29-v3")
-    while time.time()<END:
+    update(state="active",workflow="SC29-v4")
+    while True:
         end = (int(time.time())//300+1)*300
-        time.sleep(max(0,min(END,end+63)-time.time()))
-        if time.time()>=END:
-            break
+        time.sleep(max(0,end+63-time.time()))
         date = datetime.now(IST).date()
         if date!=today:
             gate.send(f"🧪 Demo scalp review · {today} IST\nSince midnight or restart, "
@@ -195,8 +190,7 @@ def run(o, gate, wake):
                 LOG.warning("Demo scan failed (%s)",type(exc).__name__)
             checked += 1
             update(**{symbol:status},last_close=utc(end),proposals=proposals,checked=checked,failed=errors)
-    update(state="finished")
-    gate.send("🧪 Demo scalp test finished. Export SC29 demo orders, fills and transaction history for review.")
+
 
 
 def start(o):
@@ -210,9 +204,6 @@ def start(o):
     wake = {symbol:threading.Event() for symbol in TICK}
     for symbol in TICK:
         threading.Thread(target=monitor,args=(o,gate,wake[symbol],symbol),daemon=True).start()
-    if time.time()>=END:
-        update(state="finished")
-        return
     if os.getenv("PAPER_SCALP_ALERTS","true").strip().lower() not in ("1","true","yes"):
         update(state="disabled")
         return

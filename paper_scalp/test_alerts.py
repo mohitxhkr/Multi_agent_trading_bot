@@ -525,3 +525,124 @@ def test_scalp_advances_tp_and_verifies_stop_ladder(parent):
         assert f"${children[0]['stop_price']:,.2f}" in manager._send_levels.call_args.args[0]
     assert o.client.edit_order.call_count == 9
     assert d.owned_position(o.client,pos,"BTCUSD",children)["deadline"] == trade["parent"]["deadline"]
+
+@pytest.mark.parametrize("symbol,entry,tick,value,atr", [
+    ("BTCUSD",46990,.1,.001,100), ("ETHUSD",1999,.05,.01,5)])
+def test_long_approval_bracket_and_recovery(case, monkeypatch, symbol,entry,tick,value,atr):
+    from tests.candle_fixtures import trend_snapshot
+    from multiagent_team.strategy_agent import StrategyAgent
+    o,old=case
+    c=o.client
+    now=time.time()
+    pid=84 if symbol=="BTCUSD" else 1699
+    c._products_cache[symbol]=dict(symbol=symbol,id=pid,tick_size=tick,contract_value=value,
+        ui_config={"leverage_slider_values":[1,2,5,10,25,50,100]})
+    c._product_id_map[symbol]=pid
+    bid=entry+tick
+    ask=entry+2*tick
+    c.get_ticker.return_value=ok(dict(mark_price=bid))
+    book=dict(buy=[dict(price=bid,size=5)],sell=[dict(price=ask,size=5)],last_updated_at=now*1e6)
+    def request(method,path,**kwargs):
+        if method=="POST":
+            return ok({"id":45})
+        return ok(book if "book" in path else [])
+    c._request.side_effect=request
+    monkeypatch.setattr(d,"market",lambda s:(dict(bid=bid,ask=ask,asof=now*1e6),[]))
+    raw=o.regime_analyst.scan_universe.return_value["symbols_data"][symbol]
+    raw["trend_snapshot"]=trend_snapshot("BULLISH")
+    raw["_raw_candles_5m"]=dict(t=[old["signal_end"]-i*300 for i in range(13,0,-1)],
+        o=[entry]*13,h=[entry+1]*13,l=[entry-1]*13,c=[entry+.5]*13,v=[100]*13)
+    setup=dict(kind="regime_long",sign=1,signal=old["signal_end"],sideways=False,atr=atr,close_location=.9)
+    monkeypatch.setattr("paper_scalp.worker.signal",lambda *args:setup)
+    learner=Mock()
+    learner.get_pattern_adjustment.return_value={"can_trade":True}
+    o.strategy_agent=StrategyAgent(adaptive_learner=learner,demo_costs=True)
+    t=d.plan(o,symbol,setup,entry)
+    assert t["side"]=="buy"
+    assert t["take_profit_price"]-entry==pytest.approx(2*(entry-t["stop_loss_price"]))
+    a.qualify(o,t)
+    o.time_machine.simulate_demo_scalp.assert_called_with(symbol,setup["signal"],False,"buy")
+    d.validate(o,t)
+    assert not c.set_leverage.called
+    d.submit(o,t,now+60)
+    posts=[x.kwargs["payload"] for x in c._request.call_args_list if x.args[0]=="POST"]
+    assert len(posts)==1 and posts[0]["side"]=="buy" and posts[0]["post_only"]
+    assert float(posts[0]["bracket_stop_loss_price"])==t["stop_loss_price"]
+    assert float(posts[0]["bracket_take_profit_price"])==t["take_profit_price"]
+    assert o._scalp_intents[symbol]["side"]=="buy"
+    pos=dict(product_symbol=symbol,product_id=pid,size=1,entry_price=entry)
+    c.get_positions.return_value=ok([pos])
+    fill=dict(id=10,side="buy",size=1,order_id=45,price=entry,
+              created_at=d.datetime.fromtimestamp(now-90).astimezone().isoformat())
+    c.get_fills=Mock(return_value=ok([fill]))
+    c.get_order_history=Mock(return_value=ok([dict(posts[0],id=45)]))
+    children=[dict(id=i,product_id=pid,side="sell",reduce_only=True,stop_order_type=k,
+                   stop_price=v,size=1) for i,(k,v) in enumerate(
+                   (("stop_loss_order",t["stop_loss_price"]),("take_profit_order",t["take_profit_price"])),1)]
+    monkeypatch.setattr(d,"orders",lambda c:children)
+    manager=o.trailing_stop_manager=Mock(demo_brackets={})
+    manager._is_market_highly_volatile.return_value=False
+    def edit(**kw):
+        children[kw["order_id"]-1]["stop_price"]=kw["stop_price"]
+        return ok({})
+    c.edit_order=Mock(side_effect=edit)
+    risk=entry-t["stop_loss_price"]
+    for r in (1.65,1.9,2.05,2.9,3.05,3.1):
+        pos["mark_price"]=entry+r*risk
+        assert "protected" in d.reconcile(o,symbol)
+    assert children[0]["stop_price"]==pytest.approx(entry+2*risk)
+    assert children[1]["stop_price"]==pytest.approx(entry+4*risk)
+    assert "LONG" in manager._send_levels.call_args.args[0]
+    fill["created_at"]=d.datetime.fromtimestamp(now-1900).astimezone().isoformat()
+    assert "timeout exit" in d.reconcile(o,symbol)
+    payload=c._request.call_args.kwargs["payload"]
+    assert payload["side"]=="sell" and payload["reduce_only"]
+
+
+@pytest.mark.parametrize("symbol",["BTCUSD","ETHUSD"])
+def test_detector_mirrors_long_and_short(symbol):
+    from .worker import scalp_signal
+    bars=[dict(o=100+i,h=101+i,l=99+i,c=100+i,v=10,end=i*300) for i in range(36)]
+    bars.append(dict(o=136,h=142,l=135,c=141,v=40,end=10800))
+    assert scalp_signal(bars,symbol)["sign"]==1
+    reflected=[dict(b,o=300-b["o"],h=300-b["l"],l=300-b["h"],c=300-b["c"]) for b in bars]
+    assert scalp_signal(reflected,symbol)["sign"]==-1
+
+
+def test_continuous_scanner_after_old_cutoff(case,monkeypatch):
+    o,_=case
+    o.telegram_bot.chat_id="123"
+    o.telegram_bot.is_configured=True
+    monkeypatch.setattr(a.time,"time",lambda:1900000000)
+    monkeypatch.setenv("PAPER_SCALP_ALERTS","true")
+    threads=Mock()
+    monkeypatch.setattr(a.threading,"Thread",threads)
+    o.trailing_stop_manager=Mock()
+    o.state_manager=Mock()
+    a.start(o)
+    assert threads.call_count==3 and threads.call_args.kwargs["target"]==a.run
+
+def test_long_add_requires_same_side_and_tightens_stop(parent):
+    from tests.candle_fixtures import trend_snapshot
+    o,old,children,pos=parent
+    c=o.client
+    pos.update(size=1,entry_price=46900)
+    c.get_fills.return_value["result"][0].update(side="buy",price=46900)
+    c.get_order_history.return_value["result"][0].update(
+        side="buy",bracket_stop_loss_price=46700,bracket_take_profit_price=47300)
+    for row,price in zip(children,(46700,47300)):
+        row.update(side="sell",stop_price=price)
+    o.regime_analyst.scan_universe.return_value["symbols_data"]["BTCUSD"]["trend_snapshot"]=trend_snapshot("BULLISH")
+    now=int(time.time())
+    base=d.plan(o,"BTCUSD",dict(kind="regime_long",sign=1,signal=old["signal_end"],
+                               sideways=True,atr=100,close_location=.9),46990)
+    with pytest.raises(d.Blocked,match="opposite add"):
+        d.add_plan(c,dict(base,side="sell"),now)
+    trade=d.add_plan(c,base,now)
+    a.qualify(o,trade)
+    d.validate(o,trade)
+    d.submit(o,trade,time.time()+60)
+    c.set_leverage.assert_not_called()
+    posts=[x.kwargs["payload"] for x in c._request.call_args_list if x.args[0]=="POST"]
+    assert len(posts)==1 and posts[0]["side"]=="buy" and posts[0]["time_in_force"]=="ioc"
+    assert children[0]["stop_price"]==trade["stop_loss_price"]>46700

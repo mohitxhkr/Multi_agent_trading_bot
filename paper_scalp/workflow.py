@@ -47,12 +47,12 @@ def qualify(o, trade):
     posture = o.exposure_coach.evaluate_market_posture(
         scan_results=scan, active_positions_count=portfolio["active_count"], sentiment_report=news)
     require(posture and posture.get("cash_priority") is False, "CASH_PRIORITY")
-    veto = o._check_exposure_posture_gate(posture,symbol=symbol,side="sell")
+    veto = o._check_exposure_posture_gate(posture,symbol=symbol,side=trade["side"])
     if veto:
         raise Blocked(veto[0])
-    require(posture.get("direction_bias") in ("BOTH","SHORTS_ONLY"), "DIRECTION_BIAS_VETO")
+    require(posture.get("direction_bias") in ("BOTH","LONGS_ONLY" if trade["side"]=="buy" else "SHORTS_ONLY"), "DIRECTION_BIAS_VETO")
     if trade.get("parent"):
-        require(not o._is_counter_trend_direction("sell",raw), "COUNTER_TREND_VETO")
+        require(not o._is_counter_trend_direction(trade["side"],raw), "COUNTER_TREND_VETO")
     strategy_veto = o.strategy_agent.evaluate_demo_scalp(raw,trade)
     if strategy_veto:
         raise Blocked(strategy_veto)
@@ -60,9 +60,9 @@ def qualify(o, trade):
     from .worker import TAKER, PROFILES
     costs = 2*(TAKER+PROFILES[symbol][3])
     entry = trade["entry_price"]
-    require((entry-trade["take_profit_price"])/entry>costs, "COST_VETO")
+    require(abs(entry-trade["take_profit_price"])/entry>costs, "COST_VETO")
     try:
-        tm = o.time_machine.simulate_demo_scalp(symbol,trade["signal_end"],trade["sideways"])
+        tm = o.time_machine.simulate_demo_scalp(symbol,trade["signal_end"],trade["sideways"],trade["side"])
     except Exception as exc:
         raise Blocked("TIME_MACHINE_ERROR") from exc
     if not isinstance(tm,dict) or tm.get("passed") is not True:

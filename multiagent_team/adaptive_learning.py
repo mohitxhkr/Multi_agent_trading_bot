@@ -218,7 +218,7 @@ class AdaptiveLearningEngine:
     # -------------------------------------------------------------------------
     # Verified Trade Ingestion Pipeline (Section 2)
     # -------------------------------------------------------------------------
-    def ingest_trade_record(self, raw_trade: Dict[str, Any]) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    def ingest_trade_record(self, raw_trade: Dict[str, Any], *, update_patterns=True) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Validates, normalizes, and appends a verified completed trade to the learning dataset.
         Enforces strict rules:
@@ -273,8 +273,9 @@ class AdaptiveLearningEngine:
             initial_risk = 2.0  # Safe minimum fallback risk floor
 
         # 6. Gross PnL, Fees, Slippage & Funding
-        gross_pnl = float(raw_trade.get("gross_pnl") or raw_trade.get("realized_pnl") or 0.0)
-        if gross_pnl == 0.0:
+        gross = raw_trade.get("gross_pnl")
+        gross_pnl = float(gross if gross is not None else raw_trade.get("realized_pnl") or 0.0)
+        if gross is None and gross_pnl == 0.0:
             if side == "BUY":
                 gross_pnl = (exit_price - entry_price) * contracts * c_val
             else:
@@ -350,7 +351,8 @@ class AdaptiveLearningEngine:
             logger.error(f"Error persisting verified trade record: {e}")
 
         # Update pattern learning and scorecard memory
-        self._update_learning_from_trade(verified_record)
+        if update_patterns:
+            self._update_learning_from_trade(verified_record)
 
         return True, "SUCCESS: Trade verified and ingested.", verified_record
 
@@ -887,7 +889,9 @@ class AdaptiveLearningEngine:
         dir_tag = (side or "BUY").upper()
         strat = (strategy or "").upper()
 
-        if "SSL" in strat or "SELL_SIDE" in strat:
+        if strat.startswith("SC29"):
+            pattern_type = "SC29_RANGE" if "RANGE" in strat else "SC29_TREND"
+        elif "SSL" in strat or "SELL_SIDE" in strat:
             pattern_type = "SSL_SWEEP"
         elif "BSL" in strat or "BUY_SIDE" in strat:
             pattern_type = "BSL_SWEEP"

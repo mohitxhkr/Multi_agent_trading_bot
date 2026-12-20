@@ -139,6 +139,12 @@ def monitor(o, gate, wake, symbol):
             status = "reconciliation unavailable, check Delta demo immediately"
         if not status.endswith(", protected"):
             o.trailing_stop_manager.demo_brackets.pop(symbol,None)
+        if status == "flat":
+            try:
+                from .demo import learn_closed_scalp
+                learn_closed_scalp(o, symbol)
+            except Exception:
+                LOG.warning("SC29 learning unavailable for %s", symbol, exc_info=True)
         if status != previous:
             update(**{"monitor_"+symbol:status.partition(" ")[2] if status.startswith("sc29") else status})
             if status!="flat" or previous:

@@ -258,9 +258,8 @@ class ExposureCoachAgent:
             risk_mult = min(risk_mult, 0.70)
             max_positions = 1
             rationale += f" [Extreme ATR Volatility ({avg_atr_pct:.1f}%): Risk unit clamped to 0.70x, max 1 open position for whipsaw defense]."
-        elif btc_vol_state == "EXPANSION" and not cash_priority:
-            risk_mult = max(0.90, risk_mult)
-            rationale += f" [High Volatility Expansion (ATR {avg_atr_pct:.1f}%): Pro Momentum Scalp Mode active with dynamic ATR stops]."
+        elif btc_vol_state in ("HIGH_VOLATILITY", "EXPANSION") and not cash_priority:
+            rationale += f" [BTC volatility elevated (ATR {avg_atr_pct:.1f}%). Existing risk limits retained.]"
         elif vol_temp == "CALM_COMPRESSION":
             rationale += f" [Volatility Compression (ATR {avg_atr_pct:.1f}%): Tight consolidation, explosive expansion anticipated]."
 
@@ -298,6 +297,9 @@ class ExposureCoachAgent:
             "bearish_breadth_pct": round(bearish_breadth_pct, 1),
             "btc_macro_regime": btc_h4,
             "btc_volatility_state": btc_vol_state,
+            "volatility_by_symbol": {s: d.get("volatility_state") for s, d in symbols_data.items()
+                                     if isinstance(d, dict)},
+            "observed_at": time.time(),
             "avg_funding_rate": round(avg_funding, 6),
             "alt_relative_strength": round(avg_alt_rs, 2),
             "exposure_ceiling_pct": exposure_ceiling_pct,

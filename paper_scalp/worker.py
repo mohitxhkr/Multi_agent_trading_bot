@@ -108,7 +108,7 @@ def detect(bars,symbol):
     out=[]
     def add(name,side):
         out.append(dict(kind=name,sign=side,anchor=b["c"],atr=atr,sideways=sideways,
-                        volume_ratio=rv,expansion=span/atr,signal=b["end"]))
+                        volume_ratio=rv,expansion=span/atr,close_location=loc,signal=b["end"]))
     # High participation alone, used as a control.
     if fast and b["c"]<b["o"]:
         add("raw_short",-1)

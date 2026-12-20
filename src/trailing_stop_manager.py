@@ -186,10 +186,9 @@ class TrailingStopManager:
             if os.path.exists(POSTURE_STATE_FILE):
                 with open(POSTURE_STATE_FILE, "r", encoding="utf-8") as f:
                     posture_data = json.load(f)
-                    if posture_data.get("btc_volatility_state") == "EXPANSION":
-                        return True
-                    if "VOLATILITY_EXPANSION" in posture_data.get("posture", ""):
-                        return True
+                    if 0 <= time.time() - float(posture_data.get("observed_at", 0)) < 900:
+                        return (posture_data.get("volatility_by_symbol") or {}).get(
+                            pos_state.get("symbol")) == "HIGH_VOLATILITY"
         except Exception:
             pass
         return False

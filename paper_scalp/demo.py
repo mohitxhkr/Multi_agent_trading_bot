@@ -100,6 +100,7 @@ def plan(o, symbol, setup, price):
     from src.config import DEMO_LEVERAGE
     return dict(symbol=symbol, side="sell", contracts=1, leverage=DEMO_LEVERAGE,
                 signal_end=setup["signal"],sideways=setup["sideways"],
+                close_location=setup.get("close_location"),
                 entry_price=price, stop_loss_price=stop, take_profit_price=target,
                 contract_value=float(product["contract_value"]), atr_14=setup["atr"],
                 strategy_name="SC29 range" if setup["sideways"] else "SC29 trend",
@@ -146,6 +147,15 @@ def validate(o, trade, confirmed=False):
     spread = max(ask-bid,quote["ask"]-quote["bid"])*100/entry
     from multiagent_team.strategy_agent import get_asset_config
     require(spread<=get_asset_config(symbol)["max_spread_pct"], "SPREAD_VETO")
+    from src.entry_quality import quality
+    try:
+        trade["entry_quality"] = quality(
+            trade, trade["scalp_history"],
+            getattr(getattr(o, "adaptive_learner", None), "verified_trades", ()),
+            scalp=True, spread=spread, product=c.get_product_info(symbol))
+    except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        raise Blocked("Invalid setup or costs") from exc
+    require(trade["entry_quality"]["net_rr"] > 0, "COST_VETO")
     flow = {"order_book_imbalance":{"obi_ratio":(buys-sells)/(buys+sells)}}
     gate = o.risk_gatekeeper
     if parent:
@@ -207,6 +217,12 @@ def submit(o, trade, deadline):
     require(order.get("success") and order.get("result",{}).get("id"),
             "submission unverified, check Delta demo")
     o.risk_gatekeeper.register_execution(trade["symbol"])
+    if not parent:
+        # Record intent only. Wait for proof of ownership and reconciled closing fills.
+        vars(o).setdefault("_scalp_intents", {})[trade["symbol"]] = dict(
+            cid=trade["client_order_id"], strategy=trade["strategy_name"],
+            contract_value=trade["contract_value"], initial_sl=trade["stop_loss_price"],
+            initial_tp=trade["take_profit_price"], rank=trade["entry_quality"]["rank"])
     if parent:
         return "add submitted, verifying combined protection"
     return "submitted, awaiting exchange verification"
@@ -263,6 +279,7 @@ def owned_position(c, pos, symbol, active):
         protected = protected and stop <= add_floor+(add_floor-target)/2+1e-8
     filled = datetime.fromisoformat(original["created_at"].replace("Z","+00:00")).timestamp()
     return dict(cid=cid,price=price,qty=qty,protected=protected,stop=stop,target=target,
+                entry_order_ids=[str(f["order_id"]) for f in fills[:int(qty)]],
                 sl_id=sl.get("id"),deadline=(int(filled)//60+29)*60,filled=filled,
                 attempted=any(r.get("client_order_id")=="ad29"+cid[4:] for r in history))
 
@@ -326,6 +343,10 @@ def reconcile(o, only_symbol=None):
         if not info:
             continue
         cid = info["cid"]
+        intent = getattr(o, "_scalp_intents", {}).get(symbol)
+        if intent and intent["cid"] == cid and info.get("entry_order_ids"):
+            intent.update(entry_order_ids=info["entry_order_ids"], opened_contracts=int(info["qty"]),
+                          side="sell", last_seen=now)
         pid = c.get_product_id(symbol)
         protected = info["protected"]
         if not protected or now >= info["deadline"]:
@@ -350,3 +371,22 @@ def reconcile(o, only_symbol=None):
                     logging.getLogger("demo-workflow").warning("Scalp subscriber update failed", exc_info=True)
         return cid+(" scaled, protected" if info["qty"]==2 else " filled, protected")
     return "flat"
+
+def learn_closed_scalp(o, symbol):
+    """Only use fully reconciled, observed positions for ranking, never sizing or vetoes."""
+    from src.fill_reconciliation import reconcile_exit
+    intents = getattr(o, "_scalp_intents", {})
+    intent = intents.get(symbol)
+    if not intent or not intent.get("entry_order_ids") or time.time()-intent["last_seen"] > 3600:
+        return
+    result = reconcile_exit(o.client, symbol, intent)
+    if result is None:
+        return
+    # Entry and exit are actual fills, so do not deduct modeled slippage again.
+    record = dict(result, trade_id=intent["cid"], symbol=symbol, side="sell",
+                  strategy=intent["strategy"], contract_value=intent["contract_value"],
+                  initial_sl=intent["initial_sl"], initial_tp=intent["initial_tp"],
+                  confluence_score=intent["rank"], exit_reason="SC29_CLOSED")
+    o.adaptive_learner.ingest_trade_record(record, update_patterns=False)
+    if intents.get(symbol) is intent:
+        intents.pop(symbol, None)

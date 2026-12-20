@@ -25,6 +25,11 @@ def qualify(o, trade):
     require(all(assets.get(s,{}).get("status") in ("CONFIRMED","PROVISIONAL")
                 and not assets[s].get("error") for s in ("BTCUSD","ETHUSD")), "REGIME_VETO")
     raw = assets[symbol]
+    from src.entry_quality import price_action
+    issue = price_action(raw.get("_raw_candles_5m"), trade["side"], trade["strategy_name"], symbol,
+                         scalp=True, sideways=trade["sideways"])
+    if issue:
+        raise Blocked(issue)
     snapshot = raw.get("trend_snapshot")
     warning = trend_warning(snapshot, trade["side"], time.time(), scalp=True,
                             sideways=trade.get("sideways") is True, adding=bool(trade.get("parent")))

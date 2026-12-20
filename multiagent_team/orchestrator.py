@@ -902,7 +902,13 @@ class MultiAgentTradingOrchestrator:
 
     @staticmethod
     def _attach_zones(candidate, analysis):
+        from src.entry_quality import price_action
+        candidate["entry_warning"] = price_action(
+            (analysis or {}).get("_raw_candles_5m"), candidate.get("side"),
+            candidate.get("strategy_name") or "", candidate["symbol"])
         # Level alerts and scale-ins do not pass through the regular detector.
+        if (analysis or {}).get("volatility_state"):
+            candidate["is_high_volatility"] = analysis["volatility_state"] == "HIGH_VOLATILITY"
         if (analysis or {}).get("trend_snapshot"):
             candidate["trend_snapshot"] = analysis["trend_snapshot"]
         intraday = (analysis or {}).get("macro_15m") or {}
@@ -912,6 +918,8 @@ class MultiAgentTradingOrchestrator:
                 candidate[dest] = dict(profile,timeframe="15m" if intraday.get(key) else "1h")
 
     def _evaluate_risk(self, candidate, posture):
+        if candidate.get("entry_warning"):
+            return {"gate_decision": "REJECTED", "reason": candidate["entry_warning"]}
         # Keep internal position records out of Telegram and the journal.
         tracked = getattr(self.trailing_stop_manager, "state", {})
         if tracked.get(candidate["symbol"], {}).get("pending_exit"):
@@ -928,11 +936,20 @@ class MultiAgentTradingOrchestrator:
                 return {"gate_decision": "REJECTED", "reason": f"Testnet pricing failed: {exc}"}
             except Exception as exc:
                 return {"gate_decision": "REJECTED", "reason": f"Testnet quote unavailable ({type(exc).__name__})"}
+        from src.entry_quality import quality
+        try:
+            assessment = quality(candidate, candidate.get("time_machine") or {},
+                                 getattr(getattr(self, "adaptive_learner", None), "verified_trades", ()))
+        except (KeyError, ValueError, ArithmeticError, TypeError):
+            return {"gate_decision": "REJECTED", "reason": "Invalid cost or bracket data"}
+        if assessment["net_rr"] <= 0:
+            return {"gate_decision": "REJECTED", "reason": "Target cannot cover execution costs"}
         decision = self.risk_gatekeeper.evaluate_candidate({
             **candidate, "exposure_posture": posture or {},
             "tracked_positions": tracked,
         })
 
+        decision["entry_quality"] = assessment
         if candidate.get("regular_trend_gate"):
             decision["regular_trend_gate"] = True
         if candidate.get("trend_snapshot"):
@@ -985,6 +1002,11 @@ class MultiAgentTradingOrchestrator:
                         or analysis.get("status") not in ("CONFIRMED", "PROVISIONAL")
                         or analysis.get("symbol") != symbol or analysis.get("news_blocked")):
                     return veto("Unable to reconfirm market conditions")
+                from src.entry_quality import price_action
+                issue = price_action(analysis.get("_raw_candles_5m"), side,
+                                     trade.get("strategy_name") or "", symbol)
+                if issue:
+                    return veto(issue)
                 fresh = analysis.get("trend_snapshot")
                 warning = trend_warning(fresh, side, time.time())
                 if warning:
@@ -1045,6 +1067,11 @@ class MultiAgentTradingOrchestrator:
             if "risk_cost_rate" in trade:
                 current_costs = execution_costs(symbol, quote["spread_pct"], self.client.get_product_info(symbol))
                 reserve = max(reserve, current_costs.risk_rate(price, trade["stop_loss_price"]))
+            if trade.get("entry_quality"):
+                from src.entry_quality import net_reward
+                executable = dict(trade, entry_price=price, risk_cost_rate=reserve)
+                if net_reward(executable, spread=quote["spread_pct"]) <= 0:
+                    return veto("Executable target no longer covers costs")
             risk = trade["contracts"] * trade["contract_value"] * (distance + price * reserve)
             pct = min(system_config.max_risk_per_trade_pct, self.risk_manager.max_risk_per_trade_pct,
                       trade.get("risk_fraction_limit", 1.0))
@@ -1535,13 +1562,12 @@ class MultiAgentTradingOrchestrator:
             first_reason = reject_reasons[0] if reject_reasons else "Risk limits or capital allocation exceeded."
             return {"status": "REJECTED", "code": "RISK_GATE_REJECTED", "reason": first_reason}
 
-        # Sort approved trades by Asymmetric Edge: Minimum Risk & Maximum Profit
-        # Prioritize: Tier-1 Primary assets, Highest Reward-to-Risk, Highest Time Machine EV, Highest Quality Score
+        # Use cost-adjusted rank for ordering only. Risk sizing retains the original confluence.
         approved_trades.sort(
             key=lambda t: (
                 1 if any(p in t.get("symbol", "").upper() for p in ["BTC", "ETH", "XAU"]) else 0,
-                float(t.get("reward_to_risk_ratio", 2.0)),
-                float(t.get("time_machine", {}).get("expected_value_r") or 0.0),
+                float((t.get("entry_quality") or {}).get("rank") or 0),
+                float((t.get("entry_quality") or {}).get("net_rr", 0)),
                 float(t.get("score", 75))
             ),
             reverse=True
@@ -1736,11 +1762,7 @@ class MultiAgentTradingOrchestrator:
                         )
                 
                 # Register into TrailingStopManager with Volatility Buffer
-                is_high_vol = (
-                    posture_data.get("btc_volatility_state") == "EXPANSION"
-                    or "EXPANSION" in posture_data.get("posture", "")
-                    or trade.get("is_high_volatility", False)
-                )
+                is_high_vol = bool(trade.get("is_high_volatility"))
                 trade_atr = trade.get("atr_profile", {}).get("atr_14") or trade.get("atr_14") or 0.0
                 if exec_res.get("is_scale_in"):
                     self.trailing_stop_manager.scale_in_trade(

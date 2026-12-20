@@ -499,7 +499,10 @@ class TelegramConfirmationBot:
                 frames.insert(0, "5m range" if spec.get("sideways") else "5m down")
             lines.append("📈 " + " · ".join(frames))
         quality = ""
-        if score is not None:
+        assessment = spec.get("entry_quality")
+        if assessment and assessment.get("rank") is not None:
+            quality = f"  ·  ⭐ Rank {assessment['rank']:g}/100"
+        elif score is not None:
             score = float(score)
             score = confluence_score(score) if not 0 <= score <= 100 else score
             quality = f"  ·  ⭐ Score {score:g}/100"
@@ -511,6 +514,8 @@ class TelegramConfirmationBot:
                       f"📍 Entry <code>${entry:,.2f}</code>",
                       f"🛑 Stop <code>${sl:,.2f}</code>",
                       f"🎯 TP <code>${tp:,.2f}</code>"])
+        if owner and assessment:
+            lines.append(f"<i>Est. net R:R 1:{assessment['net_rr']:.2f} · before funding</i>")
         if owner and signal and signal.get("entry_price") not in (None, entry):
             lines.append(f"<i>Live signal ${signal['entry_price']:,.2f}</i>")
         risk = spec.get("dollar_risk_usd")
@@ -550,9 +555,7 @@ class TelegramConfirmationBot:
                 lines.append("Valid until " + safe(spec.get("approve_by", "expiry")) + " · proposal only")
         elif owner and not spec.get("is_scale_in") and entry > 0 and abs(entry-sl) > 0:
             from src.trade_policy import trailing_levels, reserved_cost
-            posture = spec.get("exposure_posture") or {}
-            volatile = bool(spec.get("is_high_volatility") or posture.get("btc_volatility_state") == "EXPANSION"
-                            or "EXPANSION" in str(posture.get("posture", "")))
+            volatile = bool(spec.get("is_high_volatility"))
             if rr > 1.2:
                 lines.append("🛡️ <b>Planned trailing SL</b> · " + ("volatile" if volatile else "normal"))
             unit = abs(entry-sl)

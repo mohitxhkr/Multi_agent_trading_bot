@@ -56,7 +56,13 @@ def assess(rows):
     status = ("RECENT_LOSS_STREAK" if streak else "INSUFFICIENT_DATA" if upper is None else "NEGATIVE_EDGE" if negative
               else "CAUTION" if mean(standard)<=0 else "POSITIVE_SAMPLE")
     stats = metrics([dict(net_r=x) for x in standard])
+    # Shrink towards zero for ranking only. Preserve measured EV and the existing veto.
+    adjusted = sum(standard)/(n+MIN_SAMPLE) if n else None
+    if n < MIN_SAMPLE and adjusted is not None:
+        adjusted = min(0.0, adjusted)
     return dict(passed=not negative,status=status,sample_size=n,win_rate_pct=stats["win_rate_pct"],
+                shrunk_ev_r=round(adjusted,5) if adjusted is not None else None,
+                sample_weight=round(n/(n+MIN_SAMPLE),4),
                 expected_value_r=stats["ev_r"],profit_factor=stats["profit_factor"],
                 waived_ev_r=mean(waived) if waived else None,upper_r=upper)
 

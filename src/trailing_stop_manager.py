@@ -539,7 +539,7 @@ class TrailingStopManager:
                             tp_order = ord
 
             # Retrieve or initialize state
-            # The demo monitor owns fixed 1:2 brackets only while it verifies both
+            # The demo monitor owns SC29 trailing only while it verifies both
             # exchange children. Resume normal protection if that heartbeat stops.
             fixed = getattr(self, "demo_brackets", {}).get(symbol)
             if (fixed and size in (-1,-2) and entry_price == fixed[0]

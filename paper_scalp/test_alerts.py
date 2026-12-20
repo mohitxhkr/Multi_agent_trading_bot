@@ -438,3 +438,67 @@ def test_add_trend_reversal_blocks_before_stop_edit(parent):
     with pytest.raises(d.Blocked, match="HIGHER_TIMEFRAME_CONFLICT"):
         d.submit(o, trade, time.time()+60)
     o.client.edit_order.assert_not_called()
+
+
+@pytest.mark.parametrize("volatile,first,second", [(False,47030,46980),(True,47130,47020)])
+def test_scalp_trailing_confirmed_levels(parent, volatile, first, second):
+    o, trade, children, pos = parent
+    c = o.client
+    manager = o.trailing_stop_manager = Mock(demo_brackets={})
+    manager._is_market_highly_volatile.return_value = volatile
+    pos["mark_price"] = 46900
+    d.reconcile(o)
+    manager.notify_filled_levels.assert_called_once()
+    c.edit_order.assert_not_called()
+    pos["mark_price"] = 46850
+    d.reconcile(o)
+    manager._send_levels.assert_not_called()
+    expected = first
+    assert children[0]["stop_price"] == expected
+    d.reconcile(o)
+    manager._send_levels.assert_called_once()
+    assert f"${expected:,.2f}" in manager._send_levels.call_args.args[0]
+    assert "read only" in manager._send_levels.call_args.args[0]
+    pos["mark_price"] = 46770
+    d.reconcile(o)
+    d.reconcile(o)
+    assert children[0]["stop_price"] == second
+    assert children[1]["stop_price"] == 46700
+    assert manager._send_levels.call_count == manager.owner_alert.call_count == 2
+    pos["mark_price"] = 46850
+    d.reconcile(o)
+    assert c.edit_order.call_count == 2
+    assert d.owned_position(c,pos,"BTCUSD",children)["deadline"] == trade["parent"]["deadline"]
+
+
+def test_failed_scalp_edit_never_broadcasts(parent):
+    o, trade, children, pos = parent
+    pos["mark_price"] = 46850
+    manager = o.trailing_stop_manager = Mock(demo_brackets={})
+    manager._is_market_highly_volatile.return_value = False
+    o.client.edit_order.side_effect = None
+    o.client.edit_order.return_value = {"success":False}
+    d.reconcile(o)
+    d.reconcile(o)
+    manager._send_levels.assert_not_called()
+    manager.owner_alert.assert_called_once()
+    assert children[0]["stop_price"] == 47300
+
+
+def test_eth_scalp_protects_combined_fill(monkeypatch):
+    c = Mock()
+    c.get_product_id.return_value = 9
+    c.round_to_tick.side_effect = lambda symbol, price: round(price,2)
+    manager = Mock()
+    manager._is_market_highly_volatile.return_value = False
+    info = dict(price=2010,initial_stop=2030,stop=2015,target=1970,qty=2,sl_id=7,deadline=time.time()+60)
+    child = dict(id=7,product_id=9,side="buy",stop_order_type="stop_loss_order",reduce_only=True,
+                 size=2,stop_price=2015)
+    monkeypatch.setattr(d,"orders",lambda client:[child])
+    c.edit_order.return_value=ok({})
+    pos = dict(entry_price=2005,mark_price=1972)
+    d._trail_scalp(c,manager,"ETHUSD",pos,info)
+    c.edit_order.assert_called_once_with(order_id=7,symbol="ETHUSD",stop_price=1993)
+    child["stop_price"] = 1990
+    d._trail_scalp(c,manager,"ETHUSD",pos,info)
+    assert c.edit_order.call_count == 1

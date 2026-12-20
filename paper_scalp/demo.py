@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from multiagent_team.deterministic_safety_controller import DeterministicSafetyController
 from .worker import market, TICK
-from src.trade_policy import current_trend
+from src.trade_policy import ENTRY_LOCK, current_trend, trailing_levels
 
 
 class Blocked(Exception):
@@ -308,6 +308,7 @@ def owned_position(c, pos, symbol, active):
     filled = datetime.fromisoformat(original["created_at"].replace("Z","+00:00")).timestamp()
     return dict(cid=cid,price=price,qty=qty,protected=protected,stop=stop,target=target,
                 entry_order_ids=[str(f["order_id"]) for f in fills[:int(qty)]],
+                initial_stop=float(row.get("bracket_stop_loss_price") or 0),
                 sl_id=sl.get("id"),tp_id=tp.get("id"),deadline=(int(filled)//60+29)*60,filled=filled,
                 attempted=any(r.get("client_order_id")=="ad29"+cid[4:] for r in history))
 
@@ -346,6 +347,66 @@ def verify_parent(c,trade,edited):
     require(actual and all(actual[k]==parent[k] for k in ("cid","price","target","deadline","sl_id"))
             and actual["stop"]==(trade["stop_loss_price"] if edited else parent["stop"]),
             "protection changed")
+
+
+def _trail_scalp(c, manager, symbol, pos, info):
+    """Tighten the verified short stop only. The next exchange poll confirms changes."""
+    entry = float(pos["entry_price"])
+    mark = float(pos.get("mark_price") or 0)
+    if not math.isfinite(mark) or mark <= 0:
+        from multiagent_team.data_validator import normalize_quote
+        tick = result(c.get_ticker(symbol, use_execution_venue=True))
+        quote = normalize_quote(tick, time.time()) if tick.get("timestamp") else None
+        if not quote:
+            return
+        mark = quote["mark_price"]
+    # Keep the original fill's risk unit through stop moves and a confirmed add.
+    risk = info["initial_stop"] - info["price"]
+    if not (info["sl_id"] and math.isfinite(risk) and risk > 0 and info["target"] < mark < entry):
+        return
+    progress = (entry-mark)/risk
+    if progress < 1.2:
+        return
+    volatile = manager._is_market_highly_volatile({"symbol": symbol})
+    _, lock, _ = trailing_levels(progress, 0, entry, risk, volatile)
+    stop = c.round_to_tick(symbol, entry-lock*risk)
+    if not mark < stop < info["stop"] or not ENTRY_LOCK.acquire(blocking=False):
+        return
+    try:
+        # A Telegram-approved add may have tightened this child since the snapshot.
+        children = orders(c)
+        child = next((r for r in children if r.get("id")==info["sl_id"]
+                      and r.get("product_id")==c.get_product_id(symbol)), None)
+        if (not child or child.get("side")!="buy" or child.get("stop_order_type")!="stop_loss_order"
+                or not (child.get("reduce_only") is True or child.get("bracket_order") is True)
+                or float(child.get("size") or 0) != info["qty"]
+                or float(child.get("stop_price") or 0)!=info["stop"]
+                or time.time() >= info["deadline"]):
+            return
+        params = dict(order_id=info["sl_id"],symbol=symbol,stop_price=stop)
+        if child.get("order_type") == "limit_order":
+            params["limit_price"] = stop
+        require(c.edit_order(**params).get("success") is True, "scalp stop edit unconfirmed")
+    finally:
+        ENTRY_LOCK.release()
+
+
+def _scalp_levels(manager, symbol, pos, info):
+    key = (info["cid"], info["qty"], info["stop"])
+    seen = vars(manager).setdefault("_scalp_levels", {})
+    previous = seen.get(symbol)
+    if previous == key:
+        return
+    if previous and previous[:2] == key[:2]:
+        text = (f"🛡️ <b>{symbol} · SC29 trailing SL</b>\n"
+                f"🔴 SHORT · Stop ${previous[2]:,.2f} → <b>${info['stop']:,.2f}</b>\n"
+                f"🎯 TP <code>${info['target']:,.2f}</code>")
+        manager.owner_alert(manager.telegram.send_message, text)
+        manager._send_levels(text + "\n<i>Execution venue · read only</i>")
+    else:
+        manager.notify_filled_levels(symbol, "sell", float(pos["entry_price"]),
+                                     info["stop"], info["target"], "Automatic trailing · fixed TP")
+    seen[symbol] = key
 
 
 def reconcile(o, only_symbol=None):
@@ -389,14 +450,19 @@ def reconcile(o, only_symbol=None):
         if hasattr(o,"trailing_stop_manager"):
             o.trailing_stop_manager.demo_brackets[symbol] = (float(pos["entry_price"]),time.monotonic())
             manager = o.trailing_stop_manager
-            key = (cid, info["qty"], info["stop"])
-            if getattr(manager, "_scalp_levels", {}).get(symbol) != key:
-                try:
-                    manager.notify_filled_levels(symbol, "sell", float(pos["entry_price"]),
-                                                 info["stop"], info["target"], "Fixed bracket · no trailing")
-                    manager._scalp_levels = {**getattr(manager, "_scalp_levels", {}), symbol: key}
-                except Exception:
-                    logging.getLogger("demo-workflow").warning("Scalp subscriber update failed", exc_info=True)
+            try:
+                _scalp_levels(manager, symbol, pos, info)
+            except Exception:
+                logging.getLogger("demo-workflow").warning("SC29 level alert failed", exc_info=True)
+            try:
+                _trail_scalp(c, manager, symbol, pos, info)
+            except Exception:
+                logging.getLogger("demo-workflow").warning("SC29 trailing check failed", exc_info=True)
+                failures = vars(manager).setdefault("_scalp_warnings", set())
+                if cid not in failures:
+                    failures.add(cid)
+                    manager.owner_alert(manager.telegram.send_message,
+                        f"⚠️ {symbol} SC29 trailing check failed. Verify the stop on Delta.")
         return cid+(" scaled, protected" if info["qty"]==2 else " filled, protected")
     return "flat"
 

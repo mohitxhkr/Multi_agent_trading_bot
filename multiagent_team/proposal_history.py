@@ -114,7 +114,7 @@ def section(trade,scalp=False):
             lines.append(f"Win rate <b>{stats['win_rate_pct']:.1f}%</b> · {n} trades")
         else:
             lines.append("No completed matches")
-        model = "SC29 base" if scalp else "15m strategy proxy"
+        model = "SC29 base · excludes automatic trailing" if scalp else "15m strategy proxy"
         lines.append(f"<i>{model} · after costs · {time.strftime('%d %b %Y', time.gmtime(end))} UTC</i>")
         mc = stats["mc"]
         lines.extend(["", mc_heading])

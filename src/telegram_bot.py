@@ -547,7 +547,7 @@ class TelegramConfirmationBot:
         if owner or scalp:
             lines.append("")
         if scalp:
-            lines.append("🛡️ <b>Fixed bracket</b> · no trailing")
+            lines.append("🛡️ <b>Automatic trailing</b> · starts at +1.2R · fixed TP")
             if not owner:
                 lines.append("Exit 29 minutes from original fill")
                 lines.append("➕ Scale-in · original deadline applies" if spec.get("parent") else "⏱ Post-only limit")
@@ -1599,7 +1599,7 @@ class TelegramConfirmationBot:
                         lines.append(f"  ↳ Unrealized PnL: <b>{pnl_badge}</b>")
                         lines.append("")
                     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
-                    lines.append("🛡️ <i>Regular trailing starts at +1.2R. SC29 uses a fixed bracket.</i>")
+                    lines.append("🛡️ <i>Regular and SC29 trailing start at +1.2R.</i>")
                     reply("\n".join(lines))
             except Exception as e:
                 reply("Could not verify positions. Check Delta directly.")

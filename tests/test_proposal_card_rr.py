@@ -44,4 +44,4 @@ def test_scalp_plan_and_cards_show_two_r(symbol, entry, tick):
     bot = TelegramConfirmationBot.__new__(TelegramConfirmationBot)
     for card in (bot.format_trade_proposal_card(trade), bot.format_subscriber_trade_proposal_card(trade)):
         assert "<b>Risk to Reward Ratio:</b> <b>1 : 2.00</b>" in card
-        assert "<b>PROFILE:</b> 29-minute scalp" in card and "Fixed bracket" in card
+        assert "<b>PROFILE:</b> 29-minute scalp" in card and "Automatic trailing" in card

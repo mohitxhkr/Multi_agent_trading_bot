@@ -560,6 +560,13 @@ def learn_closed_scalp(o, symbol):
         return
     result = reconcile_exit(o.client, symbol, intent)
     if result is None:
+        manager = getattr(o, "trailing_stop_manager", None)
+        if manager and not intent.get("pending_exit_notified"):
+            intent["pending_exit_notified"] = True
+            manager.owner_alert(
+                manager.telegram.send_message,
+                f"⏳ <b>{symbol} SC29</b> closed on Delta demo. Waiting for verified fills/funding before reporting final net P&amp;L and learning."
+            )
         return
     # Entry and exit are actual fills, so do not deduct modeled slippage again.
     record = dict(result, trade_id=intent["cid"], symbol=symbol, side=intent["side"],

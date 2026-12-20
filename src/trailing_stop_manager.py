@@ -376,9 +376,12 @@ class TrailingStopManager:
             if not settled:
                 if not pos_state.get("pending_exit"):
                     pos_state["pending_exit"] = True
-                    if pos_state.get("fill_notified"):
-                        self.owner_alert(self.telegram.send_message,
-                            f"⏳ {sym} no longer appears in open positions. Waiting for verified fills and costs before reporting P&amp;L and learning.")
+                    if pos_state.get("fill_notified") or pos_state.get("entry_order_ids") or pos_state.get("sl_order_id") or pos_state.get("tp_order_id"):
+                        self.owner_alert(
+                            self.telegram.send_message,
+                            f"⏳ <b>{sym}</b> closed on exchange (no longer in open positions). "
+                            "Waiting for verified fills/funding before reporting final net P&amp;L and learning."
+                        )
                     logger.warning("Pending exit for %s. Awaiting matching fills and costs.", sym)
                     self._save_state()
                 continue

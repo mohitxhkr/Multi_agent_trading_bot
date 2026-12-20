@@ -129,6 +129,8 @@ def review(o, gate, trade, end, wake):
 
 
 READ_RETRY_DELAYS = (2, 4)
+UNAVAILABLE_STATUS = "Exchange checks unavailable after 3 attempts. Verify orders and positions on Delta demo."
+UNAVAILABLE_ALERT_COOLDOWN = 1800
 
 
 def notify_owner(o, gate, message):
@@ -147,6 +149,7 @@ def monitor(o, gate, wake, symbol):
     fast_until = 0
     failures = 0
     alarm = False
+    last_unavailable_alert = 0.0
 
     def unprotected(reason):
         nonlocal alarm, unsafe
@@ -175,7 +178,7 @@ def monitor(o, gate, wake, symbol):
                     wake.clear()
                     fast_until = time.time()+300
                 continue
-            status = "Exchange checks unavailable after 3 attempts. Verify orders and positions on Delta demo."
+            status = UNAVAILABLE_STATUS
         else:
             failures = 0
             if unsafe and status == "flat":
@@ -193,11 +196,22 @@ def monitor(o, gate, wake, symbol):
                 LOG.warning("SC29 learning unavailable for %s", symbol, exc_info=True)
         update(**{"monitor_"+symbol:status.partition(" ")[2] if status.startswith("sc29") else status})
         if status != previous:
-            if status != "stop protection unverified" and (status!="flat" or previous):
+            if status == UNAVAILABLE_STATUS:
+                now_ts = time.time()
+                if now_ts - last_unavailable_alert >= UNAVAILABLE_ALERT_COOLDOWN:
+                    notify_owner(o, gate, "🧪 Demo monitor · "+symbol+" · "+status)
+                    last_unavailable_alert = now_ts
+            elif status == "flat" and previous == UNAVAILABLE_STATUS:
+                pass
+            elif status != "stop protection unverified" and (status!="flat" or previous):
                 text = status if status != "flat" else "Checks complete. No active SC29 scalp."
                 notify_owner(o, gate, "🧪 Demo monitor · "+symbol+" · "+text)
             previous = status
-        if wake.wait(5 if status!="flat" or time.time()<fast_until else 60):
+        if status == UNAVAILABLE_STATUS:
+            wait_sec = 60 if failures >= 5 else 30
+        else:
+            wait_sec = 5 if status!="flat" or time.time()<fast_until else 60
+        if wake.wait(wait_sec):
             wake.clear()
             fast_until = time.time()+300
 

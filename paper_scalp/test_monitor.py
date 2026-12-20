@@ -36,12 +36,19 @@ def test_recovered_reads_are_silent_and_reset_counter(monitor_case):
     assert sent == [] and a.snapshot()["monitor_"+symbol] == "flat"
 
 
-def test_outage_warns_once_then_recovers(monitor_case):
+def test_outage_warns_once_with_backoff_and_no_recovery_spam(monitor_case):
     symbol, c, sent, run = monitor_case
-    c._request.side_effect = [TimeoutError()]*4 + [dict(success=True, result=[])]
-    assert run(5) == [2, 4, 5, 5, 60]
-    assert len(sent) == 2 and all(symbol in m for m in sent)
-    assert "3 attempts" in sent[0] and "Checks complete" in sent[1]
+    c._request.side_effect = [TimeoutError()]*5 + [dict(success=True, result=[])]
+    assert run(6) == [2, 4, 30, 30, 60, 60]
+    assert len(sent) == 1 and symbol in sent[0] and "3 attempts" in sent[0]
+
+
+def test_flapping_outage_respects_cooldown(monitor_case):
+    symbol, c, sent, run = monitor_case
+    good = dict(success=True, result=[])
+    c._request.side_effect = [TimeoutError()]*3 + [good] + [TimeoutError()]*3 + [good]
+    assert run(8) == [2, 4, 30, 60, 2, 4, 30, 60]
+    assert len(sent) == 1 and "3 attempts" in sent[0]
 
 
 @pytest.mark.parametrize("size", [-17, 17])

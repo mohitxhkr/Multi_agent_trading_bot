@@ -74,3 +74,28 @@ def test_full_scalp_no_approval(case,monkeypatch):
     with pytest.raises(scalp.Blocked,match="TIME_MACHINE_VETO"):
         alerts.candidate(o,"BTCUSD",end)
     o.telegram_bot.portfolio_signal.assert_called_once()
+
+
+@pytest.mark.parametrize("raw", ["456", "TELEGRAM_SUBSCRIBER_CHAT_IDS=456", '["456","456"]'])
+def test_render_secret_signal_delivery(monkeypatch, tmp_path, raw):
+    from src import telegram_subscriber_manager as subs
+    path = tmp_path / "TELEGRAM_SUBSCRIBER_CHAT_IDS"
+    path.write_text(raw, encoding="utf-8-sig")
+    monkeypatch.setattr(subs, "SUBSCRIBER_SECRET", path)
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "test")
+    monkeypatch.delenv("TELEGRAM_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", raising=False)
+    mgr = TelegramSubscriberManager(str(tmp_path/"subs.json"))
+    mgr._use_env_subscribers = True
+    def ids():
+        return [r["chat_id"] for r in mgr.get_active_subscribers(topic="levels")]
+    assert ids() == ["456"]
+    monkeypatch.setenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", "789")
+    assert ids() == ["789"]
+    monkeypatch.delenv("TELEGRAM_SUBSCRIBER_CHAT_IDS")
+    assert mgr.unregister_subscriber("456")
+    assert ids() == []
+    path.write_text("123", encoding="utf8")
+    assert ids() == ["123"]
+    monkeypatch.delenv("RENDER_GIT_COMMIT")
+    assert ids() == []

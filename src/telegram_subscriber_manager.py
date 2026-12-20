@@ -9,6 +9,7 @@ Distinguishes between Administrator (live trading permitted) and Guests (market 
 """
 
 import os
+from pathlib import Path
 import json
 import time
 import logging
@@ -19,6 +20,28 @@ logger = logging.getLogger("telegram-subscribers")
 
 STATE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state")
 SUBSCRIBERS_FILE = os.path.join(STATE_DIR, "telegram_subscribers.json")
+
+
+SUBSCRIBER_SECRET = Path("/etc/secrets/TELEGRAM_SUBSCRIBER_CHAT_IDS")
+
+
+def subscriber_setting():
+    """Prefer explicit configuration. A mounted Render secret is a fallback."""
+    key = "TELEGRAM_SUBSCRIBER_CHAT_IDS"
+    if key in os.environ:
+        return os.environ[key].strip(), "environment"
+    if os.getenv("RENDER_GIT_COMMIT"):
+        try:
+            raw = SUBSCRIBER_SECRET.read_text(encoding="utf-8-sig").strip()
+        except FileNotFoundError:
+            return "", "empty"
+        except (OSError, UnicodeError):
+            logger.warning("Subscriber secret unavailable")
+            return "", "unavailable"
+        if raw.startswith(key+"="):
+            raw = raw.split("=", 1)[1].strip()
+        return raw, "Render secret file"
+    return "", "empty"
 
 
 def _get_current_ist_str() -> str:
@@ -147,7 +170,7 @@ class TelegramSubscriberManager:
         # Also include any subscriber/channel chat IDs configured via environment variables (production/default instance only)
         if getattr(self, "_use_env_subscribers", True):
             extra_raw = ",".join(
-                filter(None, [os.getenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", ""), os.getenv("TELEGRAM_CHANNEL_ID", "")])
+                filter(None, [subscriber_setting()[0], os.getenv("TELEGRAM_CHANNEL_ID", "")])
             )
             import re
             for raw_id in re.split(r"[,;\s]+", extra_raw.strip("[]")):

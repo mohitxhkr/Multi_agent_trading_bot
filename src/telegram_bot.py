@@ -2356,7 +2356,9 @@ class TelegramConfirmationBot:
             recipients = {str(row["chat_id"]).strip() for row in
                           self.subscriber_manager.get_active_subscribers(topic="levels")} - {str(self.chat_id), ""}
             delivery = getattr(self, "_last_signal_delivery", "No signal broadcast since restart")
-            env_enabled = "configured" if os.getenv("TELEGRAM_SUBSCRIBER_CHAT_IDS", "").strip() else "empty"
+            from src.telegram_subscriber_manager import subscriber_setting
+            raw, source = subscriber_setting()
+            env_enabled = source if raw or source == "unavailable" else "empty"
             subs = self.subscriber_manager.load_subscribers()
             lines = [
                 "👥 <b>[DELTA AI SUBSCRIBER ANALYTICS]</b>",

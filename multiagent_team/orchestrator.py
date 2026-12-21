@@ -34,7 +34,7 @@ from multiagent_team.venue_pricing import align_bracket, demo_quote, demo_execut
 from multiagent_team.regime_analyst import RegimeAnalystAgent
 from multiagent_team.exposure_coach import ExposureCoachAgent
 from multiagent_team.news_sentiment_agent import NewsSentimentAgent
-from multiagent_team.strategy_agent import StrategyAgent, confluence_score
+from multiagent_team.strategy_agent import StrategyAgent, confluence_score, REGULAR_FLOORS, reversal_trap
 from multiagent_team.time_machine_agent import TimeMachineAgent
 from multiagent_team.risk_gatekeeper import RiskGatekeeperAgent
 from multiagent_team.execution_agent import ExecutionAgent
@@ -131,6 +131,55 @@ class MultiAgentTradingOrchestrator:
         return (opposite not in bias and (expected in bias or move in regime),
                 expected in macd and opposite not in macd)
 
+    @staticmethod
+    def _regular_warning(trade, snapshot):
+        from src.trade_policy import trend_warning
+        warning = trend_warning(snapshot, trade["side"], time.time())
+        if (warning == "HIGHER_TIMEFRAME_CONFLICT" and trade.get("regular_trend_gate")
+                and trade.get("regular_profile") == "sweep" and not trade.get("is_scale_in")):
+            expected = "BULLISH" if trade["side"] == "buy" else "BEARISH"
+            opposite = "BEARISH" if expected == "BULLISH" else "BULLISH"
+            if snapshot["15m"] == expected and (snapshot["1h"], snapshot["4h"]).count(opposite) == 1:
+                return None
+        return warning
+
+    def _profile_alignment(self, side, analysis, profile):
+        """Use the same closed-bar confirmation at selection and owner approval."""
+        htf, macd = self._regular_alignment(side, analysis)
+        expected, opposite = ("BULLISH", "BEARISH") if side == "buy" else ("BEARISH", "BULLISH")
+        snap = analysis.get("trend_snapshot") or {}
+        intraday = analysis.get("macro_15m") or {}
+        fp = intraday.get("candlestick_footprints") or analysis.get("candlestick_footprints") or {}
+        if profile == "sweep":
+            bars = analysis.get("_raw_candles_15m") or {}
+            if not self._confirmed_sweep_for_side(analysis, side) or not all(bars.get(k) for k in "ohlc"):
+                return False, False
+            try:
+                candle = [float(bars[k][-1]) for k in "ohlc"]
+            except (TypeError, ValueError, IndexError, KeyError):
+                return False, False
+            op, high, low, close = candle
+            if (not all(math.isfinite(x) and x > 0 for x in candle)
+                    or not low <= min(op,close) <= max(op,close) <= high
+                    or high == low or reversal_trap(side, *candle)):
+                return False, False
+            return (snap.get("15m") == expected and fp.get("bias") == expected,
+                    macd or (intraday.get("macd") or {}).get("bias") == "NEUTRAL")
+        if profile in ("pullback", "retest", "continuation"):
+            if profile == "retest":
+                fvg = intraday.get("fvg") or {}
+                if not fvg.get("retest_active"):
+                    fvg = analysis.get("fvg") or {}
+                if fvg.get("retest_type") != expected + "_FVG_RETEST":
+                    return False, False
+            if (analysis.get("directional_bias") == "NEUTRAL" and snap.get("1h") == expected
+                    and snap.get("15m") == expected and snap.get("4h") != opposite):
+                htf = True
+            if (profile in ("pullback", "retest") and snap.get("1h") == expected
+                    and fp.get("bias") == expected and (intraday.get("macd") or {}).get("bias") == "NEUTRAL"):
+                macd = True
+        return htf, macd
+
     def _apply_trend_orderflow_gate(
         self,
         candidates: List[Dict[str, Any]],
@@ -138,9 +187,8 @@ class MultiAgentTradingOrchestrator:
         allow_scale_in: bool = True,
     ) -> List[Dict[str, Any]]:
         """
-        Shared Multi-Timeframe Trend & Order-Flow Quality Gate used by BOTH the automatic scanner
-        and the Telegram /trade scan to ensure setups align with combined bias and 4H trend, 15m MACD,
-        candlestick footprint order flow, volume (>= 0.90x), and raw confluence points (>= 93).
+        Apply the detector's regular profile to the scanner and Telegram /trade.
+        Legacy candidates without a profile retain strict 93/95-point thresholds.
         - Explicitly preserves scale-in candidates when allow_scale_in=True.
         - Rejects individual candidates missing footprint data instead of bypassing the batch.
         - Never coerces a 0.0 vol_ratio to 1.0.
@@ -184,6 +232,10 @@ class MultiAgentTradingOrchestrator:
                 sc_c = float(raw_score) if raw_score is not None else 0.0
                 # Agent 4 compresses display scores above 90. Compare the original
                 # thresholds in points, and never trust inconsistent metadata.
+                profile = c.get("regular_profile")
+                if profile is not None and (profile not in REGULAR_FLOORS
+                        or not math.isfinite(float(c.get("regular_floor")))):
+                    raise ValueError("invalid regular profile")
                 points = sc_c
                 breakdown = c.get("confluence_breakdown")
                 if isinstance(breakdown, dict) and "raw_score" in breakdown:
@@ -212,10 +264,9 @@ class MultiAgentTradingOrchestrator:
             macd15_c = str(((sym_scan.get("macro_15m") or {}).get("macd") or {}).get("bias") or "").upper()
             is_tier1 = sym_c in ("BTCUSD", "ETHUSD")
             strat_upper_c = str(c.get("strategy_name") or "").upper()
-            is_sweep_c = "SWEEP" in strat_upper_c
             is_impulse_c = "IMPULSE_SCALP" in strat_upper_c
             is_fvg_c = "FVG" in strat_upper_c
-            htf_ok, macd_ok = self._regular_alignment(sd_c, sym_scan)
+            htf_ok, macd_ok = self._profile_alignment(sd_c, sym_scan, profile)
             h4_ok = (
                 h4_reg_c in ("MACRO_NEUTRAL", "NEUTRAL")
                 or (sd_c == "buy" and ("BULLISH" in h4_reg_c or "UP" in h4_reg_c))
@@ -226,7 +277,15 @@ class MultiAgentTradingOrchestrator:
                 or (sd_c == "sell" and fp_bias_c in ("BEARISH", "NEUTRAL"))
             )
             min_sc_ed = 95 if (is_impulse_c or is_fvg_c) else 93
-            min_vol_ed = 1.50 if is_impulse_c else 0.90
+            if profile in REGULAR_FLOORS:
+                min_sc_ed = max(REGULAR_FLOORS[profile], float(c["regular_floor"]))
+                if profile == "sweep":
+                    snap = sym_scan.get("trend_snapshot") or {}
+                    opposite = "BEARISH" if sd_c == "buy" else "BULLISH"
+                    h4_ok = (snap.get("4h") in ("NEUTRAL", "BULLISH", "BEARISH")
+                             and (snap.get("1h"), snap.get("4h")).count(opposite) < 2)
+                    fp_ok = fp_bias_c == ("BULLISH" if sd_c == "buy" else "BEARISH")
+            min_vol_ed = 1.50 if is_impulse_c or profile == "impulse" else 0.90
 
             if is_tier1 and htf_ok and h4_ok and fp_ok and macd_ok and points >= min_sc_ed and fp_vol_c >= min_vol_ed:
                 c["regular_trend_gate"] = True
@@ -235,7 +294,7 @@ class MultiAgentTradingOrchestrator:
                 failures = [
                     detail for ok, detail in (
                         (is_tier1, "outside BTC/ETH"),
-                        (htf_ok, f"Combined bias {h1_dir_c or 'unknown'}"),
+                        (htf_ok, "Sweep confirmation missing" if profile == "sweep" else f"Combined bias {h1_dir_c or 'unknown'}"),
                         (h4_ok, f"4H {h4_reg_c}"),
                         (fp_ok, f"footprint {fp_bias_c}"),
                         (macd_ok, f"15m MACD {macd15_c or 'unknown'}"),
@@ -988,15 +1047,15 @@ class MultiAgentTradingOrchestrator:
         }, reserved_entries=pending)
 
         if decision.get("code") == "PORTFOLIO_FULL" and not candidate.get("is_scale_in"):
-            from src.trade_policy import trend_warning
             if ((candidate.get("time_machine") or {}).get("passed") is True
-                    and not trend_warning(candidate.get("trend_snapshot"), candidate["side"], time.time())):
+                    and not self._regular_warning(candidate, candidate.get("trend_snapshot"))):
                 decision["notified"] = self.telegram_bot.portfolio_signal(
                     dict(candidate, entry_quality=assessment))
                 decision["gate_decision"] = "SIGNAL_ONLY"
         decision["entry_quality"] = assessment
         if candidate.get("regular_trend_gate"):
             decision["regular_trend_gate"] = True
+            decision["regular_profile"] = candidate.get("regular_profile")
         if candidate.get("trend_snapshot"):
             decision["trend_snapshot"] = candidate["trend_snapshot"]
         return decision
@@ -1060,10 +1119,10 @@ class MultiAgentTradingOrchestrator:
             return {"passed": False, "failure_code": "PREFLIGHT_VETO", "reason": reason}
 
         try:
-            from src.trade_policy import current_trend, trend_warning
+            from src.trade_policy import current_trend
             symbol = trade["symbol"]
             side = trade["side"]
-            warning = trend_warning(trade.get("trend_snapshot"), side, time.time())
+            warning = self._regular_warning(trade, trade.get("trend_snapshot"))
             if warning:
                 return veto(warning)
             if approved and approval_expired(trade, time.time()):
@@ -1081,11 +1140,15 @@ class MultiAgentTradingOrchestrator:
                 if issue:
                     return veto(issue)
                 fresh = analysis.get("trend_snapshot")
-                warning = trend_warning(fresh, side, time.time())
+                warning = self._regular_warning(trade, fresh)
                 if warning:
                     return veto(warning)
                 if trade.get("regular_trend_gate"):
-                    if not all(self._regular_alignment(side, analysis)):
+                    if not all(self._profile_alignment(side, analysis, trade.get("regular_profile"))):
+                        if trade.get("regular_profile") == "sweep":
+                            return veto("Sweep, footprint or 15m MACD no longer confirms the reversal")
+                        if trade.get("regular_profile") == "retest":
+                            return veto("FVG retest, trend or 15m MACD no longer confirmed")
                         return veto("Combined bias or 15m MACD no longer confirms the trade")
                 elif self._is_counter_trend_direction(side, analysis):
                     return veto("Counter-trend at confirmation")
@@ -2249,7 +2312,8 @@ class MultiAgentTradingOrchestrator:
                     logger.info(f"Orchestrator: Scale-in {symbol} {side.upper()} recent replay failed: {tm_res.get('reason')}")
             else:
                 # Fresh trade: MUST pass ExposureCoach, StrategyAgent (trend + confluence), and the applicable Time Machine policy
-                if side and self._is_counter_trend_direction(side, analysis):
+                counter_request = side and self._is_counter_trend_direction(side, analysis)
+                if counter_request and not self._confirmed_sweep_for_side(analysis, side):
                     h1_b = str(analysis.get("directional_bias") or analysis.get("regime") or "").upper()
                     h4_r = str((analysis.get("macro_4h") or {}).get("regime") or "").upper()
                     d1_r = str((analysis.get("macro_daily") or {}).get("regime") or "").upper()
@@ -2272,6 +2336,11 @@ class MultiAgentTradingOrchestrator:
                     reason = rej.get("reason") or f"No high-probability trend-aligned setup found on {symbol}."
                     self.notify_telegram_rejection(symbol, reason, code, chat_id=chat_id)
                     return {"status": "REJECTED", "code": code, "reason": reason, "notified": True}
+
+                if counter_request and candidate.get("regular_profile") != "sweep":
+                    reason = "Counter-trend request lacks a confirmed reversal."
+                    self.notify_telegram_rejection(symbol, reason, "COUNTER_TREND_VETO", chat_id=chat_id)
+                    return {"status":"REJECTED", "code":"COUNTER_TREND_VETO", "reason":reason, "notified":True}
 
                 if side and candidate.get("side", "").lower() != side.lower():
                     reason = (

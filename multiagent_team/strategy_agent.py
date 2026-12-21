@@ -337,6 +337,43 @@ def analyze_1h_market_context(
 # STRATEGY AGENT CORE IMPLEMENTATION
 # =============================================================================
 
+def structure_points(structure, side):
+    """Score closed-bar evidence. Missing or opposing structure earns nothing."""
+    direction = "BULLISH" if side == "buy" else "BEARISH"
+    kind = structure.get("structure_type")
+    if kind == "ALIGNED_STRUCTURE":
+        return 10 if structure.get("trend") == direction else 0
+    if not str(kind).startswith(direction + "_"):
+        return 0
+    return 20 + (5 if structure.get("choch_detected") else 4 if structure.get("bos_detected") else 0)
+
+
+def regular_profile(name, side, structure, retest, sweep, reversal):
+    """Only detector-backed candidates can use the specialist rules."""
+    label = name.upper()
+    if "IMPULSE" in label or "MOMENTUM" in label:
+        return "impulse"
+    if "BREAKOUT" in label or "BREAKDOWN" in label:
+        return "breakout"
+    if sweep:
+        return "sweep"
+    if reversal:
+        return "reversal"
+    direction = "BULLISH" if side == "buy" else "BEARISH"
+    if "FVG" in label:
+        return "retest" if retest == direction + "_FVG_RETEST" else "unconfirmed_fvg"
+    if "PULLBACK" in label:
+        return "pullback"
+    if structure.get("bos_detected"):
+        return "breakout"
+    return "continuation"
+
+
+REGULAR_FLOORS = {"impulse": 95, "breakout": 93, "unconfirmed_fvg": 95,
+                  "sweep": 82, "reversal": 93, "retest": 80,
+                  "pullback": 80, "continuation": 75}
+
+
 def confirmed_sweep(liquidity, side):
     expected = "BULLISH_SSL_SWEEP" if side == "buy" else "BEARISH_BSL_SWEEP"
     return liquidity.get("sweep_type") == expected and bool(
@@ -786,16 +823,8 @@ class StrategyAgent:
             score_1h += 3
 
         # Category B: 15M Market Structure & BOS/CHOCH
-        score_15m = 0
         structure_type = smc_15m.get("structure_type", "NORMAL")
-        if (side == "buy" and "BULLISH" in structure_type) or (side == "sell" and "BEARISH" in structure_type):
-            score_15m += 20
-            if smc_15m.get("choch_detected"):
-                score_15m += 5
-            elif smc_15m.get("bos_detected"):
-                score_15m += 4
-        elif structure_type == "NORMAL":
-            score_15m += 10
+        score_15m = structure_points(smc_15m, side)
 
         # Category C: Liquidity Sweep & Anti-Trap Confluence
         liq = analysis.get("liquidity") or {}
@@ -1239,9 +1268,16 @@ class StrategyAgent:
                         min_score = max(min_score, 83)
         except Exception:
             logger.exception("Failed to load exposure coach posture state; proceeding with default min_score")
-        if total_normalized_score < min_score:
-            reason = f"Confluence score ({total_normalized_score}/100) below required {min_score}/100 floor for {priority_tag} asset."
-            self._record_rejection(symbol, reason, "CONFLUENCE_SCORE_VETO", {"score": total_normalized_score, "min_required": min_score})
+        profile = None
+        if symbol in ("BTCUSD", "ETHUSD"):
+            profile = regular_profile(raw_strat, side, smc_15m, retest_type,
+                                      ssl_sweep_mss if side == "buy" else bsl_sweep_mss,
+                                      is_reversal_trade)
+            min_score = max(min_score, REGULAR_FLOORS[profile])
+        # The upper tier is compressed for display only.
+        if not math.isfinite(raw_score) or raw_score < min_score:
+            reason = f"{profile or priority_tag} confluence {raw_score:g} points below {min_score} required."
+            self._record_rejection(symbol, reason, "CONFLUENCE_SCORE_VETO", {"score": total_normalized_score, "raw_score": raw_score, "profile": profile, "min_required": min_score})
             return None
 
         # Build Partial Targets (Easily achievable TP1 @ 1.0R, Runner TP2 @ planned R:R)
@@ -1274,6 +1310,8 @@ class StrategyAgent:
             "symbol": symbol,
             "strategy_name": f"{raw_strat}_{total_normalized_score}pts",
             "strategy_id": raw_strat,
+            "regular_profile": profile,
+            "regular_floor": min_score,
             "pattern_key": pat_check.get("pattern_key"),
             "regime": analysis.get("regime"),
             "is_high_volatility": analysis.get("volatility_state") == "HIGH_VOLATILITY",

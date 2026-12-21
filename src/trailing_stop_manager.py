@@ -10,6 +10,7 @@ import sys
 import json
 import time
 from src.trade_policy import next_target, reserved_cost, target_at_rr, trailing_levels
+from src.stop_verification import stop_issue, verify_edit
 from src.fill_reconciliation import bracket_fill, reconcile_exit
 from src.position_snapshot import original_bracket, positive, position_leverage
 import logging
@@ -354,6 +355,18 @@ class TrailingStopManager:
             finally:
                 self._monitor_lock.release()
 
+    def _stop_warning(self, symbol, issue):
+        warnings = vars(self).setdefault("_stop_warnings", {})
+        if not issue:
+            warnings.pop(symbol, None)
+            return
+        key = issue.split(" at mark")[0]
+        old, when = warnings.get(symbol, (None, 0))
+        if old != key or time.time()-when >= 300:
+            warnings[symbol] = (key, time.time())
+            self.owner_alert(self.telegram.send_message,
+                f"\U0001f6a8 <b>{symbol} stop protection unverified</b>\n{issue}. Check Delta immediately.")
+
     def _monitor_once(self):
         positions_res = self.client.get_positions()
         active_positions = verified_positions(positions_res)
@@ -543,12 +556,19 @@ class TrailingStopManager:
             return []
 
         # Fetch open orders to match bracket SL/TP orders
-        open_orders_res = self.client.get_open_orders(include_pending=True)
+        try:
+            open_orders_res = self.client.get_open_orders(include_pending=True) or {}
+        except Exception:
+            open_orders_res = {}
         if not open_orders_res.get("success") or not isinstance(open_orders_res.get("result"), list):
+            for p in active_positions:
+                self._stop_warning(p.get("product_symbol") or p.get("symbol"), "orders unavailable")
             logger.warning("Order list unavailable. Skipping bracket changes.")
             return []
         open_orders = open_orders_res["result"]
         if (open_orders_res.get("meta") or {}).get("after") or len(open_orders) >= 100:
+            for p in active_positions:
+                self._stop_warning(p.get("product_symbol") or p.get("symbol"), "incomplete orders")
             logger.warning("Incomplete order snapshot. Skipping bracket changes.")
             return []
 
@@ -605,6 +625,12 @@ class TrailingStopManager:
                         elif o_type == "limit_order" and is_reduce and tp_order is None:
                             tp_order = ord
 
+            if symbol in ("BTCUSD", "ETHUSD"):
+                issue = stop_issue(sl_order, symbol, pid, size, mark_price)
+                if issue:
+                    self._stop_warning(symbol, issue)
+                if sl_order and issue:
+                    continue
             # Retrieve or initialize state
             # The demo monitor owns SC29 trailing only while it verifies both
             # exchange children. Resume normal protection if that heartbeat stops.
@@ -717,6 +743,9 @@ class TrailingStopManager:
                 known = positive(pos_state.get("current_sl")) or positive(pos_state.get("initial_sl"))
                 if known and (known < mark_price if side == "buy" else known > mark_price):
                     emer_sl = (max if side == "buy" else min)(emer_sl, known)
+                if (mark_price-emer_sl)*size <= 0 or (known and (mark_price-known)*size <= 0):
+                    self._stop_warning(symbol, "stop level crossed, emergency replacement unsafe")
+                    continue
                 try:
                     placed_sl = self.client.place_protective_stop(
                         symbol=symbol,
@@ -726,6 +755,10 @@ class TrailingStopManager:
                     )
                     if placed_sl.get("success"):
                         emer_id = placed_sl.get("result", {}).get("id")
+                        issue = verify_edit(self.client, symbol, pid, size, entry_price, emer_id, emer_sl)
+                        if issue:
+                            self._stop_warning(symbol, issue)
+                            continue
                         pos_state["sl_order_id"] = emer_id
                         pos_state["current_sl"] = emer_sl
                         self.telegram.send_message(
@@ -870,26 +903,20 @@ class TrailingStopManager:
                     sl_oid_clean = str(sl_order_id).replace("bracket_sl_", "").strip()
                     if sl_oid_clean.isdigit():
                         logger.info(f"Modifying SL order {sl_oid_clean} on Delta Exchange to ${new_sl}...")
-                        sl_is_limit = bool(sl_order and str(sl_order.get("order_type", "")).lower() == "limit_order")
                         edit_res = self.client.edit_order(
-                            order_id=int(sl_oid_clean),
-                            product_id=int(pid),
-                            stop_price=new_sl,
-                            limit_price=new_sl if sl_is_limit else None,
-                        )
-                        if not edit_res.get("success") and sl_is_limit:
-                            edit_res = self.client.edit_order(
-                                order_id=int(sl_oid_clean),
-                                product_id=int(pid),
-                                stop_price=new_sl,
-                            )
+                            order_id=int(sl_oid_clean), product_id=int(pid), stop_price=new_sl)
                     else:
                         edit_res = {"success": False, "error": f"Non-numeric SL order ID: {sl_order_id}"}
                 except Exception as ee:
                     logger.warning(f"Error editing SL order: {ee}")
                     edit_res = {"success": False, "error": str(ee)}
 
-                if edit_res.get("success"):
+                if edit_res.get("success") is True:
+                    issue = verify_edit(self.client, symbol, pid, size, entry_price, sl_oid_clean, new_sl)
+                    if issue:
+                        self._stop_warning(symbol, issue)
+                        continue
+                    self._stop_warning(symbol, None)
                     pos_state.pop("trail_failure_alert", None)
                     pos_state["current_sl"] = new_sl
                     pos_state["stage"] = new_stage

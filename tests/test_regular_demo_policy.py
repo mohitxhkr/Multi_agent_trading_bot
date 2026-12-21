@@ -214,10 +214,15 @@ def test_trail_reports_only_successful_edits_to_subscribers(tmp_path):
     client.get_positions.return_value = dict(success=True, result=[
         dict(product_symbol="BTCUSD",product_id=1,size=1,entry_price=100,mark_price=102.8)])
     client.get_open_orders.return_value = dict(success=True, result=[
-        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=99,side="sell"),
+        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=99,side="sell",size=1,reduce_only=True,state="pending",order_type="market_order",stop_trigger_method="mark_price"),
         dict(product_id=1,id=3,order_type="stop_market_order",stop_order_type="take_profit_order",stop_price=103,side="sell")])
     client.round_to_tick.side_effect = lambda symbol, price: price
-    client.edit_order.side_effect = [dict(success=False),dict(success=True),dict(success=False)]
+    def edit(**kwargs):
+        if client.edit_order.call_count != 2:
+            return dict(success=False)
+        client.get_open_orders.return_value["result"][0]["stop_price"] = kwargs["stop_price"]
+        return dict(success=True)
+    client.edit_order.side_effect = edit
     assert not manager.check_and_update_trailing_stops()
     notifier.send_message.assert_called_once()
     assert "update unconfirmed" in notifier.send_message.call_args.args[0]
@@ -259,10 +264,13 @@ def test_subscriber_levels_follow_fill_and_automated_stop(tmp_path, volatile, ex
     pos = dict(product_symbol="BTCUSD",product_id=1,size=1,entry_price=100,mark_price=100)
     client.get_positions.return_value = dict(success=True,result=[pos])
     client.get_open_orders.return_value = dict(success=True,result=[
-        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=99,side="sell"),
+        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=99,side="sell",size=1,reduce_only=True,state="pending",order_type="market_order",stop_trigger_method="mark_price"),
         dict(product_id=1,id=3,stop_order_type="take_profit_order",stop_price=102,side="sell")])
     client.round_to_tick.side_effect = lambda symbol, price: price
-    client.edit_order.return_value = dict(success=True)
+    def edit(**kwargs):
+        client.get_open_orders.return_value["result"][0]["stop_price"] = kwargs["stop_price"]
+        return dict(success=True)
+    client.edit_order.side_effect = edit
     manager.check_and_update_trailing_stops()
     manager.check_and_update_trailing_stops()
     assert notifier.send_message.call_count == 1

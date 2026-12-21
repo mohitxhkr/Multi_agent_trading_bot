@@ -3,6 +3,7 @@ import logging
 import math
 import re
 import time
+from src.stop_verification import stop_issue, verify_edit
 from src.trade_alert_cards import trailing_cards, target_card, exit_card
 
 from datetime import datetime
@@ -439,6 +440,8 @@ def _trail_scalp(c, manager, symbol, pos, info):
         if child.get("order_type") == "limit_order":
             params["limit_price"] = stop
         require(c.edit_order(**params).get("success") is True, "scalp stop edit unconfirmed")
+        issue = verify_edit(c, symbol, child["product_id"], sign*info["qty"], entry, info["sl_id"], stop)
+        require(not issue, issue or "stop unverified")
         vars(manager).setdefault("_confirmed_trails", {})[symbol] = (info.get("cid"), stop, mark, volatile, stage)
     finally:
         ENTRY_LOCK.release()
@@ -520,6 +523,7 @@ def reconcile(o, only_symbol=None, *, on_unprotected=None):
             continue
         if on_unprotected and not stop_covers(pos, symbol, active):
             on_unprotected("No full-size protective stop found")
+        mark = float(pos.get("mark_price") or 0)
         if resting or abs(float(pos["size"])) not in (1,2):
             continue
         info = owned_position(c,pos,symbol,active)
@@ -550,6 +554,20 @@ def reconcile(o, only_symbol=None, *, on_unprotected=None):
             except Exception as exc:
                 raise ActionUnverified("reduce-only exit unverified") from exc
             return cid+(" timeout exit requested" if protected else "protection unverified, exit requested")
+        if not math.isfinite(mark) or mark <= 0:
+            tick = result(c.get_ticker(symbol, use_execution_venue=True))
+            from multiagent_team.data_validator import normalize_quote
+            quote = normalize_quote(tick, time.time()) if tick.get("timestamp") else None
+            require(quote and quote.get("mark_price"), "execution mark unavailable")
+            mark = quote["mark_price"]
+            pos = dict(pos, mark_price=mark)
+        if mark > 0:
+            child = next((r for r in active if r.get("id") == info.get("sl_id")), None)
+            issue = stop_issue(child, symbol, pid, float(pos["size"]), mark)
+            if issue:
+                if on_unprotected:
+                    on_unprotected(issue)
+                return cid+" stop unverified"
         if hasattr(o,"trailing_stop_manager"):
             o.trailing_stop_manager.demo_brackets[symbol] = (
                 float(pos["entry_price"]), time.monotonic(), info["sign"],
@@ -561,6 +579,7 @@ def reconcile(o, only_symbol=None, *, on_unprotected=None):
                 logging.getLogger("demo-workflow").warning("SC29 level alert failed", exc_info=True)
             try:
                 _trail_scalp(c, manager, symbol, pos, info)
+                vars(manager).setdefault("_scalp_warnings", set()).discard(cid)
             except Exception:
                 logging.getLogger("demo-workflow").warning("SC29 trailing check failed", exc_info=True)
                 failures = vars(manager).setdefault("_scalp_warnings", set())
@@ -568,6 +587,8 @@ def reconcile(o, only_symbol=None, *, on_unprotected=None):
                     failures.add(cid)
                     manager.owner_alert(manager.telegram.send_message,
                         f"⚠️ {symbol} SC29 trailing check failed. Verify the stop on Delta.")
+                manager.demo_brackets.pop(symbol, None)
+                return cid+" trailing stop unverified"
         return cid+(" scaled, protected" if info["qty"]==2 else " filled, protected")
     return resting or "flat"
 

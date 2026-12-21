@@ -710,7 +710,7 @@ class DeltaExchangeClient:
         if stop_loss_price is not None:
             sl_tick = self.round_to_tick(symbol, stop_loss_price)
             payload["bracket_stop_loss_price"] = str(sl_tick)
-            if not post_only:
+            if not post_only and symbol not in ("BTCUSD", "ETHUSD"):
                 payload["bracket_stop_loss_limit_price"] = str(sl_tick)
 
         if take_profit_price is not None:

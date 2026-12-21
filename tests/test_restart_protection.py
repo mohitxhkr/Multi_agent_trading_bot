@@ -32,6 +32,7 @@ def market(request, tmp_path, monkeypatch):
         children=[dict(id=i,product_id=pid,side="sell" if sign>0 else "buy",size=qty,
                        reduce_only=True,stop_order_type=k,stop_price=p)
                   for i,(k,p) in enumerate([("stop_loss_order",stop),("take_profit_order",target)],1)]
+        children[0].update(state="pending",order_type="market_order",stop_trigger_method="mark_price")
         client.get_open_orders.return_value = dict(success=True,result=children)
         fill = dict(id=1,order_id=12,product_id=pid,product_symbol=symbol,side=side,size=qty,price=entry,
                     created_at=demo.datetime.fromtimestamp(time.time()-90).astimezone().isoformat())
@@ -104,6 +105,10 @@ def test_wrong_fill_cannot_redefine_risk_and_late_history_recovers(market):
 def test_scalp_restart_with_exchange_bracket_and_no_local_intent(market,sign,monkeypatch):
     symbol, entry, risk, snapshot=market
     m,pos,children,order=snapshot(sign,1)
+    def edit(**kwargs):
+        children[0]["stop_price"] = kwargs["stop_price"]
+        return dict(success=True)
+    m.client.edit_order.side_effect = edit
     order["client_order_id"]=f"sc29{symbol}{int(time.time())-100}"
     children[0]["stop_price"]=entry+sign*.35*risk
     pos["mark_price"]=entry+sign*1.7*risk

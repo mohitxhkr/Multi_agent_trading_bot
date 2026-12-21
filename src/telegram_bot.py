@@ -1654,6 +1654,8 @@ class TelegramConfirmationBot:
                         # Look up active bracket SL and TP orders
                         pid = p.get("product_id")
                         sl_price = tp_price = "None" if orders_known else "Unknown"
+                        from src.stop_verification import stop_issue
+                        stop_warning = "missing or unknown stop"
                         for o in open_orders:
                             same = (str(o.get("product_id")) == str(pid) if pid and o.get("product_id")
                                     else (o.get("product_symbol") or o.get("symbol")) == sym)
@@ -1664,6 +1666,7 @@ class TelegramConfirmationBot:
                             qty = o.get("size") if qty is None else qty
                             coverage = f" · {abs(float(qty)):g}/{contracts:g}" if qty is not None else ""
                             if s_type == "stop_loss_order" and o.get("stop_price"):
+                                stop_warning = stop_issue(o, sym, pid, raw_size, mark)
                                 sl_price = f"${float(o['stop_price']):,.2f}{coverage}"
                             elif s_type == "take_profit_order" and (o.get("stop_price") or o.get("limit_price")):
                                 tp_price = f"${float(o.get('stop_price') or o['limit_price']):,.2f}{coverage}"
@@ -1678,6 +1681,8 @@ class TelegramConfirmationBot:
                         lines.append(f"  ↳ Entry: <code>${ent:.5f}</code> | Current Mark: <code>${mark:.5f}</code>")
                         lines.append(f"  ↳ Stop Loss: <code>{sl_price}</code> | Take Profit: <code>{tp_price}</code>")
                         lines.append(f"  ↳ Unrealized PnL: <b>{pnl_badge}</b>")
+                        if stop_warning:
+                            lines.append(f"\U0001f6a8 <b>Protection unverified</b> - {stop_warning}. Check Delta now.")
                         lines.append(trailing_summary(getattr(orchestrator, "trailing_stop_manager", None), p))
                         lines.append("")
                     lines.append("━━━━━━━━━━━━━━━━━━━━━━")

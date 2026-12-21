@@ -35,14 +35,18 @@ def test_trail_uses_execution_mark_and_retries_only_alert(tmp_path, symbol, sign
     c.get_ticker.return_value = dict(success=True,result=dict(timestamp=time.time(),
         mark_price=mark,bid=mark-.01,ask=mark+.01))
     c.get_open_orders.return_value = dict(success=True,result=[
-        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=100-sign),
+        dict(product_id=1,id=2,stop_order_type="stop_loss_order",stop_price=100-sign,side="sell" if sign>0 else "buy",size=1,reduce_only=True,state="pending",order_type="market_order",stop_trigger_method="mark_price"),
         dict(product_id=1,id=3,stop_order_type="take_profit_order",stop_price=100+2*sign)])
     c.round_to_tick.side_effect = lambda _,p:p
-    c.edit_order.return_value = dict(success=True)
+    def edit(**kw):
+        c.get_open_orders.return_value["result"][0]["stop_price"] = kw["stop_price"]
+        c.get_positions.return_value["result"][0]["mark_price"] = mark
+        return dict(success=True)
+    c.edit_order.side_effect = edit
     m.telegram.send_message.side_effect = [False,True]
     assert m.check_and_update_trailing_stops()[0]["new_sl"] == pytest.approx(100+.6*sign)
     c.get_ticker.assert_called_once_with(symbol,use_execution_venue=True)
-    c.get_open_orders.assert_called_once_with(include_pending=True)
+    assert c.get_open_orders.call_count == 2
     assert not m.check_and_update_trailing_stops()
     c.edit_order.assert_called_once()
     assert m.telegram.send_message.call_count == 2
@@ -102,6 +106,7 @@ def test_regular_confirmed_progressive_targets(tmp_path,symbol,sign):
     def edit(**kw):
         children[kw["order_id"]-1]["stop_price"]=kw["stop_price"]
         return {"success":True}
+    children[0].update(state="pending",order_type="market_order",stop_trigger_method="mark_price")
     c.edit_order.side_effect=edit
     def poll(r):
         pos["mark_price"]=100+sign*r

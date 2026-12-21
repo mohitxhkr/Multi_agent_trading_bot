@@ -156,7 +156,7 @@ def test_expired_order(case,monkeypatch):
 def test_exit(case,monkeypatch,age,protected,owned):
     o,t=case
     c=o.client
-    pos=dict(product_symbol="BTCUSD",product_id=84,size=-1,entry_price=47010)
+    pos=dict(product_symbol="BTCUSD",product_id=84,size=-1,entry_price=47010,mark_price=47010)
     c.get_positions.return_value=ok([pos])
     stamp=d.datetime.fromtimestamp(time.time()-age,d.datetime.now().astimezone().tzinfo).isoformat()
     c.get_fills=Mock(return_value=ok([dict(id=10,side="sell",size=1,order_id=22,
@@ -166,6 +166,7 @@ def test_exit(case,monkeypatch,age,protected,owned):
     c.get_order_history=Mock(return_value=ok([row]))
     children=[dict(product_id=84,side="buy",reduce_only=True,stop_order_type=k,stop_price=v,size=1)
               for k,v in (("stop_loss_order",47135),("take_profit_order",46760))]
+    children[0].update(id=1,state='pending',order_type='market_order',stop_trigger_method='mark_price')
     monkeypatch.setattr(d,"orders",lambda c:children if protected else [])
     status=d.reconcile(o)
     if owned and (age>1800 or not protected):
@@ -240,6 +241,8 @@ def parent(case,monkeypatch):
     children=[dict(id=i,product_id=84,side="buy",reduce_only=True,stop_order_type=k,
                    stop_price=v,size=1)
               for i,(k,v) in enumerate((("stop_loss_order",47300),("take_profit_order",46700)),1)]
+    children[0].update(state="pending",order_type="market_order",stop_trigger_method="mark_price")
+    c.get_open_orders=Mock(return_value=ok(children))
     monkeypatch.setattr(d,"orders",lambda c:children)
     def edit(**kwargs):
         children[0]["stop_price"]=kwargs["stop_price"]
@@ -260,7 +263,7 @@ def test_add_and_recover(parent):
     c.set_leverage.assert_not_called()
     posts=[x for x in c._request.call_args_list if x.args[0]=="POST"]
     assert len(posts)==1 and posts[0].kwargs["payload"]["time_in_force"]=="ioc"
-    pos.update(size=-2,entry_price=47050)
+    pos.update(size=-2,entry_price=47050,mark_price=47050)
     c.get_fills.return_value["result"].append(dict(id=11,side="sell",size=1,price=47000,
         order_id=23,created_at=d.datetime.now().astimezone().isoformat()))
     c.get_order_history.return_value["result"].append(dict(id=23,side="sell",size=1,
@@ -496,7 +499,11 @@ def test_eth_scalp_protects_combined_fill(monkeypatch):
                  size=2,stop_price=2015)
     monkeypatch.setattr(d,"orders",lambda client:[child])
     c.edit_order.return_value=ok({})
-    pos = dict(entry_price=2005,mark_price=1972)
+    pos = dict(entry_price=2005,mark_price=1972,product_id=9,size=-2)
+    c.get_positions.return_value = ok([pos])
+    child.update(state="pending",order_type="market_order",stop_trigger_method="mark_price")
+    c.get_open_orders.return_value = ok([child])
+    c.edit_order.side_effect = lambda **kw: child.update(stop_price=kw["stop_price"]) or ok({})
     d._trail_scalp(c,manager,"ETHUSD",pos,info)
     c.edit_order.assert_called_once_with(order_id=7,symbol="ETHUSD",stop_price=1993)
     child["stop_price"] = 1990
@@ -579,6 +586,8 @@ def test_long_approval_bracket_and_recovery(case, monkeypatch, symbol,entry,tick
     children=[dict(id=i,product_id=pid,side="sell",reduce_only=True,stop_order_type=k,
                    stop_price=v,size=1) for i,(k,v) in enumerate(
                    (("stop_loss_order",t["stop_loss_price"]),("take_profit_order",t["take_profit_price"])),1)]
+    children[0].update(state="pending",order_type="market_order",stop_trigger_method="mark_price")
+    c.get_open_orders=Mock(return_value=ok(children))
     monkeypatch.setattr(d,"orders",lambda c:children)
     manager=o.trailing_stop_manager=Mock(demo_brackets={})
     manager._is_market_highly_volatile.return_value=False
@@ -646,3 +655,26 @@ def test_long_add_requires_same_side_and_tightens_stop(parent):
     posts=[x.kwargs["payload"] for x in c._request.call_args_list if x.args[0]=="POST"]
     assert len(posts)==1 and posts[0]["side"]=="buy" and posts[0]["time_in_force"]=="ioc"
     assert children[0]["stop_price"]==trade["stop_loss_price"]>46700
+
+
+def test_crossed_scalp_never_announces_protection(parent):
+    o, trade, children, pos = parent
+    pos["mark_price"] = 47301
+    manager = o.trailing_stop_manager = Mock(demo_brackets={})
+    alarm = Mock()
+    assert "unverified" in d.reconcile(o, on_unprotected=alarm)
+    assert "STOP CROSSED" in alarm.call_args.args[0]
+    manager._send_levels.assert_not_called()
+    o.client.edit_order.assert_not_called()
+
+
+def test_scalp_stale_readback_warns_owner(parent):
+    o, trade, children, pos = parent
+    pos["mark_price"] = 46850
+    manager = o.trailing_stop_manager = Mock(demo_brackets={})
+    manager._is_market_highly_volatile.return_value = False
+    o.client.get_open_orders.return_value = ok([dict(row) for row in children])
+    assert "unverified" in d.reconcile(o)
+    manager.owner_alert.assert_called_once()
+    manager._send_levels.assert_not_called()
+    assert not vars(manager).get("_confirmed_trails")

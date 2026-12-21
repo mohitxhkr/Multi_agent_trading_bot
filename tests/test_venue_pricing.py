@@ -168,3 +168,67 @@ def test_demo_mapping_fails_closed(fault):
     client.get_ticker = Mock(side_effect=[live, demo])
     with pytest.raises(ValueError):
         demo_execution_plan(client, signal("buy"), 2.2)
+
+def depth(symbol, bid, ask, buys=10, sells=10):
+    return dict(symbol=symbol, last_updated_at=time.time()*1e6,
+                buy=[dict(price=bid,size=buys)], sell=[dict(price=ask,size=sells)])
+
+
+@pytest.mark.parametrize("symbol", ["BTCUSD","ETHUSD"])
+@pytest.mark.parametrize("side", ["buy","sell"])
+def test_split_books_price_limits_and_keep_production_flow(symbol, side):
+    from multiagent_team.venue_pricing import demo_quote
+    client = venues(symbol)
+    # Production is balanced. Demo is heavily skewed and the ticker lags the book.
+    live = depth(symbol,99.99,100)
+    demo = depth(symbol,100.99,101,90,1)
+    def read(method,path,**kw):
+        assert method=="GET" and path=="/v2/l2orderbook/"+symbol
+        assert not kw["authenticated"] and kw["params"]=={"depth":10}
+        venue = kw["base_url_override"]
+        assert venue in (client.base_url,client.market_data_base_url)
+        return dict(success=True,result=demo if venue==client.base_url else live)
+    client._request.side_effect = read
+    client.get_ticker = Mock(return_value=ticker(101.05 if side=="buy" else 100.94,side))
+    candidate = dict(signal(side),symbol=symbol,planned_rr_ratio=2)
+    plan = demo_execution_plan(client,candidate,2)
+    entry = plan["entry_price"]
+    assert entry == (101 if side=="buy" else 100.99)
+    assert plan["order_flow_profile"]["order_book_imbalance"]["obi_ratio"]==0
+    assert abs(plan["take_profit_price"]-entry)+1e-9 >= 2*abs(entry-plan["stop_loss_price"])
+    demo["buy"][0]["price"] += .01
+    demo["sell"][0]["price"] += .01
+    quote = demo_quote(client,symbol,side,plan["market_signal"])
+    assert quote["bid_price"]==pytest.approx(101)
+    assert quote["ask_price"]==pytest.approx(101.01)
+    assert quote["mark_price"]==client.get_ticker.return_value["result"]["mark_price"]
+    assert plan["entry_price"]==entry
+    client.get_ticker.assert_called_with(symbol,use_execution_venue=True)
+
+
+@pytest.mark.parametrize("fault",["wrong_symbol","crossed","stale","future","zero_size","nan","empty","unsorted"])
+def test_invalid_depth_never_falls_back_to_ticker(fault):
+    from multiagent_team.venue_pricing import fresh_quote
+    client = venues("ETHUSD")
+    client.get_ticker = Mock(return_value=ticker(100,"buy"))
+    book = depth("ETHUSD",99.99,100)
+    if fault=="wrong_symbol":
+        book["symbol"]="BTCUSD"
+    elif fault=="crossed":
+        book["buy"][0]["price"]=101
+    elif fault=="stale":
+        book["last_updated_at"]-=11e6
+    elif fault=="future":
+        book["last_updated_at"]+=10e6
+    elif fault=="zero_size":
+        book["sell"][0]["size"]=0
+    elif fault=="nan":
+        book["sell"][0]["price"]=float("nan")
+    elif fault=="empty":
+        book["buy"]=[]
+    else:
+        book["buy"].append(dict(price=100.01,size=3))
+    client._request.side_effect = None
+    client._request.return_value = dict(success=True,result=book)
+    with pytest.raises(ValueError):
+        fresh_quote(client,"ETHUSD",execution=True)

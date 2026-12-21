@@ -4,6 +4,7 @@ import math
 import re
 import time
 from src.stop_verification import stop_issue, verify_edit
+from src.entry_book import venue_depth
 from src.trade_alert_cards import trailing_cards, target_card, exit_card
 
 from datetime import datetime
@@ -142,12 +143,15 @@ def market_checks(o, trade):
     c = o.client
     symbol, entry, parent = trade["symbol"], trade["entry_price"], trade.get("parent")
     sign = 1 if trade["side"] == "buy" else -1
-    quote, _ = market(symbol)
-    book = result(c._request("GET", "/v2/l2orderbook/"+symbol, params={"depth":10},
-                             authenticated=False))
-    bid, ask = (float(book[k][0]["price"]) for k in ("buy","sell"))
-    buys, sells = (sum(float(x["size"]) for x in book[k]) for k in ("buy","sell"))
-    mark = float(result(c.get_ticker(symbol, use_execution_venue=True))["mark_price"])
+    try:
+        quote, _ = market(symbol)
+        imbalance = float(quote["obi_ratio"])
+        require(-1 <= imbalance <= 1, "invalid production flow")
+        mark = float(result(c.get_ticker(symbol, use_execution_venue=True))["mark_price"])
+        book = venue_depth(c, symbol, execution=True)
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise Blocked("invalid market or execution data") from exc
+    bid, ask = book["bid"], book["ask"]
     drift = min(.15, o.telegram_bot.max_price_drift_pct)
     if parent:
         winning = (min(mark,bid,quote["bid"]) > max(parent["price"],trade["stop_loss_price"]) and ask<=entry
@@ -159,10 +163,9 @@ def market_checks(o, trade):
                 for p in (bid, ask, mark, quote["bid"], quote["ask"])), "outside approved bracket")
     require(sign*(trade["take_profit_price"]-entry)+1e-9 >= 2*sign*(entry-trade["stop_loss_price"]),
             "limit below 2R")
-    require(0 < bid < ask and min(buys,sells)>0
-            and all(abs(x-entry)*100/entry <= drift for x in (bid,ask,mark,quote["bid"],quote["ask"])),
+    require(all(abs(x-entry)*100/entry <= drift for x in (bid,ask,mark,quote["bid"],quote["ask"])),
             "price drift")
-    stamp = min(quote["asof"],book["last_updated_at"])/1e6
+    stamp = min(quote["asof"],book["asof"])/1e6
     spread = max(ask-bid,quote["ask"]-quote["bid"])*100/entry
     from multiagent_team.strategy_agent import get_asset_config
     require(spread<=get_asset_config(symbol)["max_spread_pct"], "SPREAD_VETO")
@@ -175,7 +178,7 @@ def market_checks(o, trade):
     except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
         raise Blocked("Invalid setup or costs") from exc
     require(trade["entry_quality"]["net_rr"] > 0, "COST_VETO")
-    flow = {"order_book_imbalance":{"obi_ratio":(buys-sells)/(buys+sells)}}
+    flow = {"order_book_imbalance":{"obi_ratio":imbalance}}
     require(abs(time.time()-stamp)<10, "stale quote")
     require(sign*flow["order_book_imbalance"]["obi_ratio"] > -.50, "ORDER_FLOW_VETO")
     return spread, flow, mark, stamp
@@ -365,13 +368,13 @@ def add_plan(c, trade, end):
         return trade
     require(end>parent["filled"],"need new signal")
     s = trade["symbol"]
-    book = result(c._request("GET","/v2/l2orderbook/"+s,params={"depth":10},authenticated=False))
+    book = venue_depth(c, s, execution=True)
     tick = float(c.get_product_info(s)["tick_size"])
     target = parent["target"]
     require(trade["side"]==parent["side"], "opposite add")
     sign = parent["sign"]
     # Round the marketable IOC limit toward the book while preserving exactly 2R.
-    steps = math.floor(sign*(target-float(book["sell" if sign==1 else "buy"][0]["price"]))/(2*tick))
+    steps = math.floor(sign*(target-book["ask" if sign==1 else "bid"])/(2*tick))
     entry = c.round_to_tick(s,target-sign*2*steps*tick)
     stop = c.round_to_tick(s,entry-sign*steps*tick)
     require(min(target,stop)>0 and sign*target>sign*entry>sign*parent["price"] and sign*entry>sign*stop>sign*parent["stop"], "not a winning add")

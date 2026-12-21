@@ -55,14 +55,13 @@ def public(path):
 
 
 def market(symbol):
+    from src.entry_book import read_depth
     book=public("l2orderbook/"+symbol+"?depth=10")
     tape=public("trades/"+symbol)
-    bid,ask=float(book["buy"][0]["price"]),float(book["sell"][0]["price"])
-    now=time.time()
-    if not (0<bid<ask and abs(now-book["last_updated_at"]/1e6)<10 and tape
-            and abs(now-max(x["timestamp"] for x in tape)/1e6)<30):
-        raise ValueError("Stale or crossed market")
-    return dict(bid=bid,ask=ask,asof=book["last_updated_at"],prints=len(tape)),tape
+    quote=read_depth(book, symbol)
+    if not tape or not abs(time.time()-max(x["timestamp"] for x in tape)/1e6)<30:
+        raise ValueError("Stale market trades")
+    return dict(quote,prints=len(tape)),tape
 
 
 def utc(t):

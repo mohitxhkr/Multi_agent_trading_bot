@@ -36,7 +36,7 @@ def case(monkeypatch,tmp_path):
             return ok({"id":45})
         return ok(book if "book" in path else [])
     c._request = Mock(side_effect=request)
-    monkeypatch.setattr(d,"market",lambda s: (dict(bid=47000,ask=47001,asof=now*1e6),[]))
+    monkeypatch.setattr(d,"market",lambda s: (dict(bid=47000,ask=47001,asof=now*1e6,obi_ratio=0),[]))
     state = Mock()
     state.is_client_order_id_used.return_value = False
     rm = RiskManager(min_reward_to_risk=2)
@@ -554,7 +554,7 @@ def test_long_approval_bracket_and_recovery(case, monkeypatch, symbol,entry,tick
             return ok({"id":45})
         return ok(book if "book" in path else [])
     c._request.side_effect=request
-    monkeypatch.setattr(d,"market",lambda s:(dict(bid=bid,ask=ask,asof=now*1e6),[]))
+    monkeypatch.setattr(d,"market",lambda s:(dict(bid=bid,ask=ask,asof=now*1e6,obi_ratio=0),[]))
     raw=o.regime_analyst.scan_universe.return_value["symbols_data"][symbol]
     raw["trend_snapshot"]=trend_snapshot("BULLISH")
     raw["_raw_candles_5m"]=dict(t=[old["signal_end"]-i*300 for i in range(13,0,-1)],
@@ -700,7 +700,7 @@ def test_marketable_scalp_limit(case, monkeypatch, symbol, entry, tick, value, a
             return ok(dict(kwargs["payload"],id=45,state="closed",unfilled_size=0,average_fill_price=entry))
         return ok(book if "book" in path else [])
     c._request.side_effect = request
-    monkeypatch.setattr(d,"market",lambda s:(dict(bid=bid,ask=ask,asof=now*1e6),[]))
+    monkeypatch.setattr(d,"market",lambda s:(dict(bid=bid,ask=ask,asof=now*1e6,obi_ratio=0),[]))
     raw = o.regime_analyst.scan_universe.return_value["symbols_data"][symbol]
     raw["trend_snapshot"] = trend_snapshot("BULLISH" if sign==1 else "BEARISH")
     raw["_raw_candles_5m"] = dict(t=[old["signal_end"]-i*300 for i in range(13,0,-1)],
@@ -715,3 +715,28 @@ def test_marketable_scalp_limit(case, monkeypatch, symbol, entry, tick, value, a
     assert float(post["bracket_take_profit_price"])-entry == pytest.approx(
         2*(entry-float(post["bracket_stop_loss_price"])))
     assert "bracket_stop_loss_limit_price" not in post
+
+@pytest.mark.parametrize("symbol,entry", [("BTCUSD",47000),("ETHUSD",1500)])
+@pytest.mark.parametrize("sign",[-1,1])
+def test_flow_veto_uses_live_depth_only(case,monkeypatch,symbol,entry,sign):
+    from . import worker
+    o,old=case
+    now=time.time()*1e6
+    def book(buy,sell):
+        return dict(symbol=symbol,last_updated_at=now,buy=[dict(price=entry-.05,size=buy)],
+                    sell=[dict(price=entry+.05,size=sell)])
+    live=book(5,5)
+    adverse=book(1,9) if sign==1 else book(9,1)
+    monkeypatch.setattr(worker,"public",lambda path: live if "book" in path else [dict(timestamp=now)])
+    monkeypatch.setattr(d,"market",worker.market)
+    o.client.get_ticker.return_value=ok(dict(mark_price=entry))
+    o.client.get_product_info=Mock(return_value=dict(taker_commission_rate=.0005))
+    o.client._request.side_effect=lambda *a,**kw:ok(adverse)
+    trade=dict(old,symbol=symbol,side="buy" if sign==1 else "sell",entry_price=entry,
+               stop_loss_price=entry*(1-sign*.005),take_profit_price=entry*(1+sign*.01))
+    _,flow,_,_=d.market_checks(o,trade)
+    assert flow["order_book_imbalance"]["obi_ratio"]==0
+    live=adverse
+    o.client._request.side_effect=lambda *a,**kw:ok(book(5,5))
+    with pytest.raises(d.Blocked,match="ORDER_FLOW_VETO"):
+        d.market_checks(o,trade)

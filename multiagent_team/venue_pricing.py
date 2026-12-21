@@ -7,6 +7,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from multiagent_team.data_validator import normalize_quote
 from multiagent_team.strategy_agent import get_asset_config
 from src.config import system_config
+from src.entry_book import venue_depth
 from src.trade_policy import DEFAULT_REWARD_RISK, execution_costs
 
 
@@ -41,8 +42,20 @@ def align_bracket(plan, product, min_rr):
 
 
 def fresh_quote(client, symbol, *, execution):
+    # The ticker supplies the mark, never the executable bid/ask on India demo.
+    split = client.india_demo_with_live_data is True and symbol in ("BTCUSD", "ETHUSD")
+    if split and not execution:
+        book = venue_depth(client, symbol, execution=False)
+        spread = (book["ask"]-book["bid"])*100/book["bid"]
+        if spread > get_asset_config(symbol)["max_spread_pct"]:
+            raise ValueError("Wide production spread")
+        return dict(bid_price=book["bid"], ask_price=book["ask"], spread_pct=spread,
+                    data_timestamp=book["asof"]/1e6, obi_ratio=book["obi_ratio"])
     response = client.get_ticker(symbol, use_execution_venue=execution)
     tick = response.get("result") if response and response.get("success") else None
+    if split and isinstance(tick, dict):
+        book = venue_depth(client, symbol, execution=True)
+        tick = dict(tick, quotes={"best_bid":book["bid"], "best_ask":book["ask"]})
     now = time.time()
     quote = normalize_quote(tick, now) if isinstance(tick, dict) else None
     if (not quote or now - quote["data_timestamp"] > system_config.data_freshness_max_seconds
@@ -64,13 +77,17 @@ def check_market_signal(client, symbol, side, signal):
     if (abs(price - original) * 100 > original * system_config.max_price_drift_pct
             or not (stop < price < target if side == "buy" else target < price < stop)):
         raise ValueError("Live signal has moved outside its price limits")
-    return price
+    return price, quote
 
 
 def demo_quote(client, symbol, side, signal):
-    live_price = check_market_signal(client, symbol, side, signal)
+    live_price, live_quote = check_market_signal(client, symbol, side, signal)
     quote = fresh_quote(client, symbol, execution=True)
     price = quote["ask_price" if side == "buy" else "bid_price"]
+    if "obi_ratio" in live_quote:
+        if time.time() - live_quote["data_timestamp"] >= 10:
+            raise ValueError("Production book expired during execution checks")
+        quote["live_obi"] = live_quote["obi_ratio"]
     # Reject a grossly dislocated demo book even when both quotes are fresh.
     if abs(price - live_price) > live_price * 0.05:
         raise ValueError("Testnet and live prices differ by more than 5%")
@@ -95,6 +112,10 @@ def demo_execution_plan(client, candidate, min_rr):
                 stop_loss_price=float(signal["stop_loss_price"]) * scale,
                 take_profit_price=float(signal["take_profit_price"]) * scale,
                 atr_14=float(candidate.get("atr_14") or 0) * scale)
+    if "live_obi" in quote:
+        flow = dict(candidate.get("order_flow_profile") or {})
+        flow["order_book_imbalance"] = {"obi_ratio": quote["live_obi"]}
+        plan["order_flow_profile"] = flow
     align_bracket(plan, product, min_rr)
     costs = execution_costs(symbol, quote["spread_pct"], product)
     plan["risk_cost_rate"] = costs.risk_rate(entry, plan["stop_loss_price"])

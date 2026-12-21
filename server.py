@@ -151,6 +151,47 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def do_POST(self):
+        import hmac
+        from src.fill_reconciliation import _timestamp
+        import datetime as dt
+        if (self.path != "/eth-audit" or not _active_orchestrator or
+                not india_demo(_active_orchestrator.client) or time.time() > 1797829300):
+            return self._send_json(404, {})
+        bot = _active_orchestrator.telegram_bot
+        if not bot.bot_token or not bot.chat_id:
+            return self._send_json(403, {})
+        message = ("eth-audit-dec21-0315-" + str(bot.chat_id)).encode()
+        expected = hmac.digest(bot.bot_token.encode(), message, "sha256").hex()
+        if not hmac.compare_digest(expected, self.headers.get("X-Proof","")):
+            return self._send_json(403, {})
+        data = {}
+        client = _active_orchestrator.client
+        for name, path in (("orders","/v2/orders/history"),("fills","/v2/fills")):
+            res = client._request("GET", path, params={"page_size":100}, single_attempt=True)
+            data[name] = []
+            data[name+"_ok"] = res.get("success") is True
+            for row in res.get("result") or []:
+                if (row.get("product_symbol") or (row.get("product") or {}).get("symbol")) != "ETHUSD":
+                    continue
+                t = dt.datetime.fromtimestamp(_timestamp(row["created_at"]),dt.timezone.utc)
+                if not "2026-12-20" <= t.isoformat() < "2026-12-21T04:40":
+                    continue
+                if not 0 < float(row.get("size") or 0) <= 31:
+                    continue
+                fields = ("id order_id side created_at updated_at size unfilled_size state stop_order_type "
+                          "stop_price limit_price order_type stop_trigger_method price average_fill_price "
+                          "reason fill_type bracket_stop_loss_price bracket_stop_loss_limit_price "
+                          "bracket_take_profit_price reduce_only bracket_order").split()
+                item = {k:row[k] for k in fields if row.get(k) is not None}
+                meta = row.get("meta_data") or {}
+                item["meta"] = {k:meta[k] for k in ("reason","cancel_reason","stop_trigger_time",
+                    "stop_trigger_price","total_liquidation_fee_in_settling_asset","liquidation","order_type")
+                    if k in meta}
+                item["keys"] = list(meta.keys())
+                data[name].append(item)
+        return self._send_json(200, data)
+
     def do_HEAD(self):
         clean_path, _ = self._parse_request()
         if clean_path in _HEALTH_PATHS:

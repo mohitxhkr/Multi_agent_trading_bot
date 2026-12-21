@@ -7,6 +7,7 @@ verification, and automated emergency protection protocols.
 
 from typing import Dict, Any, Optional
 import logging
+import math
 import uuid
 import time
 from src.delta_client import DeltaExchangeClient
@@ -27,6 +28,40 @@ class ExecutionAgent:
         self.client = client
         self.state_manager = state_manager or StateManager()
         self.telegram = telegram or TelegramNotifier()
+
+    def _ioc_fill(self, response, trade, cid):
+        """Resolve a single submission by client ID. Never resubmit on ambiguity."""
+        row = response.get("result") if response.get("success") else None
+        for attempt in range(4):
+            if isinstance(row, dict) and row.get("state") in ("closed", "cancelled", "canceled"):
+                try:
+                    size = float(row["size"])
+                    left = float(row["unfilled_size"])
+                    sign = 1 if trade["side"] == "buy" else -1
+                    if (not row.get("id") or row.get("client_order_id") != cid
+                            or row.get("product_symbol", trade["symbol"]) != trade["symbol"]
+                            or row.get("side") != trade["side"] or size != trade["contracts"]
+                            or not left.is_integer() or not 0 <= left <= size):
+                        break
+                    if left == size:
+                        return dict(success=False, status="UNFILLED",
+                                    error="Limit unfilled. No contracts entered.")
+                    price = float(row.get("average_fill_price") or row.get("avg_fill_price"))
+                    if (math.isfinite(price) and sign*(price-trade["entry_price"]) <= 1e-9
+                            and sign*(price-trade["stop_loss_price"]) > 0):
+                        return dict(success=True, result=row, filled=int(size-left))
+                except (KeyError, ValueError, TypeError, OverflowError):
+                    pass
+            if attempt < 3:
+                time.sleep(0.4)
+                try:
+                    check = self.client.get_order_by_client_id(cid, symbol=trade["symbol"])
+                    row = check.get("result") if check.get("success") else None
+                except Exception:
+                    row = None
+        logger.critical("IOC fill unverified for %s %s", trade["symbol"], cid)
+        return dict(success=False, status="UNKNOWN",
+                    error="Limit fill unverified. Check Delta position and protection immediately before retrying.")
 
     def submit_demo_scalp(self, trade, token, controller, deadline):
         """One confirmed contract. Adds are IOC to avoid orphan resting orders."""
@@ -66,7 +101,10 @@ class ExecutionAgent:
             result = client.place_bracket_order(
                 symbol=symbol, size=1, side=trade["side"], order_type="limit_order",
                 limit_price=trade["entry_price"], stop_loss_price=trade["stop_loss_price"],
-                take_profit_price=trade["take_profit_price"], client_order_id=cid, post_only=True)
+                take_profit_price=trade["take_profit_price"], client_order_id=cid,
+                post_only=not trade.get("marketable_limit"), ioc=bool(trade.get("marketable_limit")))
+            if trade.get("marketable_limit"):
+                result = self._ioc_fill(result, trade, cid)
         if result.get("success"):
             self.state_manager.record_order(str(result["result"]["id"]), symbol, trade["side"],
                                             "limit_order", trade["entry_price"], 1, cid)
@@ -154,6 +192,14 @@ class ExecutionAgent:
                 "error": "Execution denied: Sized contracts must be >= 1."
             }
 
+        ioc = order_type == "limit_order"
+        if ioc:
+            sign = 1 if side == "buy" else -1
+            if (side not in ("buy", "sell") or self.client.round_to_tick(symbol, entry_price) != entry_price
+                    or not sign * stop_loss < sign * entry_price < sign * take_profit
+                    or sign*(take_profit-entry_price)+1e-9 < 2*sign*(entry_price-stop_loss)):
+                return dict(success=False, error="Invalid entry tick or limit below 2R")
+
         # Idempotency token (unique client_order_id)
         client_order_id = decision.get("client_order_id") or f"cl_{symbol}_{side}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
         if self.state_manager.is_client_order_id_used(client_order_id):
@@ -184,10 +230,12 @@ class ExecutionAgent:
         trade_uid = f"trade_{uuid.uuid4().hex[:8]}"
         is_scale_in = bool(decision.get("is_scale_in", False))
 
+        if ioc:
+            max_retries = 1  # reconciliation only after submission
         if is_scale_in:
             logger.info(
                 f"ExecutionAgent: 🔥 SCALE-IN OPPORTUNITY DETECTED for {symbol} {side.upper()}! "
-                f"Placing market order for +{contracts} contracts to expand winning position..."
+                f"Placing {order_type} for +{contracts} contracts to expand winning position..."
             )
             order_res: Dict[str, Any] = {}
             last_error = ""
@@ -209,7 +257,8 @@ class ExecutionAgent:
                         symbol=symbol,
                         size=contracts,
                         side=side,
-                        order_type="market_order",
+                        order_type=order_type,
+                        **({"limit_price": entry_price, "time_in_force": "ioc"} if ioc else {}),
                         client_order_id=client_order_id
                     )
                     if order_res.get("success"):
@@ -221,8 +270,14 @@ class ExecutionAgent:
                     last_error = str(e)
                     logger.error(f"ExecutionAgent network exception on scale-in attempt {attempt + 1}: {e}")
 
-                time.sleep(1.0 * (2 ** attempt))
+                if not ioc:
+                    time.sleep(1.0 * (2 ** attempt))
 
+            if ioc:
+                order_res = self._ioc_fill(order_res, decision, client_order_id)
+                if not order_res["success"]:
+                    return order_res
+                contracts = order_res["filled"]
             if not order_res.get("success"):
                 return {
                     "success": False,
@@ -258,14 +313,16 @@ class ExecutionAgent:
             sl_order_id = None
             tp_order_id = None
             try:
-                open_orders_res = self.client.get_open_orders(symbol=symbol)
+                open_orders_res = self.client.get_open_orders(symbol=symbol, include_pending=True)
                 if open_orders_res.get("success"):
                     expected_sl_side = "sell" if side == "buy" else "buy"
                     for o in open_orders_res.get("result", []):
                         o_type = str(o.get("order_type", "")).lower()
                         o_side = str(o.get("side", "")).lower()
                         o_stop_type = str(o.get("stop_order_type", "")).lower()
-                        is_stop = "stop" in o_type or "stop" in o_stop_type or bool(o.get("stop_price")) or (o.get("bracket_order") and o_side == expected_sl_side)
+                        is_stop = o_stop_type != "take_profit_order" and (
+                            "stop" in o_type or "stop" in o_stop_type or bool(o.get("stop_price"))
+                            or (o.get("bracket_order") and o_side == expected_sl_side))
                         is_tp = (o_side == expected_sl_side and not is_stop and bool(o.get("reduce_only"))) or ("take_profit" in o_stop_type)
                         if is_stop and o_side == expected_sl_side and not sl_updated:
                             sl_order_id = int(o.get("id"))
@@ -322,7 +379,7 @@ class ExecutionAgent:
                 client_order_id=client_order_id,
                 symbol=symbol,
                 side=side,
-                order_type="market_order",
+                order_type=order_type,
                 price=entry_price,
                 size=contracts,
                 status="filled"
@@ -393,6 +450,7 @@ class ExecutionAgent:
                     limit_price=entry_price if order_type == "limit_order" else None,
                     stop_loss_price=stop_loss,
                     take_profit_price=take_profit,
+                    ioc=ioc,
                     client_order_id=client_order_id
                 )
                 if order_res.get("success"):
@@ -412,7 +470,14 @@ class ExecutionAgent:
                 last_error = str(e)
                 logger.error(f"ExecutionAgent network exception on attempt {attempt + 1}: {e}")
 
-            time.sleep(1.0 * (2 ** attempt))
+            if not ioc:
+                time.sleep(1.0 * (2 ** attempt))
+
+        if ioc:
+            order_res = self._ioc_fill(order_res, decision, client_order_id)
+            if not order_res["success"]:
+                return order_res
+            contracts = order_res["filled"]
 
         # Final reconciliation check if all retries timed out/failed
         if not order_res.get("success"):
@@ -534,13 +599,13 @@ class ExecutionAgent:
                 break
             time.sleep(0.6)
             try:
-                open_orders_res = self.client.get_open_orders(symbol=symbol)
+                open_orders_res = self.client.get_open_orders(symbol=symbol, include_pending=True)
                 if open_orders_res.get("success"):
                     for o in open_orders_res.get("result", []):
                         o_type = str(o.get("order_type", "")).lower()
                         o_side = str(o.get("side", "")).lower()
                         o_stop_type = str(o.get("stop_order_type", "")).lower()
-                        is_stop = (
+                        is_stop = o_stop_type != "take_profit_order" and (
                             o_stop_type == "stop_loss_order"
                             or "stop" in o_type
                             or bool(o.get("stop_price"))

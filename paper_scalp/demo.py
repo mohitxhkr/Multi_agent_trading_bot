@@ -153,10 +153,15 @@ def market_checks(o, trade):
         winning = (min(mark,bid,quote["bid"]) > max(parent["price"],trade["stop_loss_price"]) and ask<=entry
                    if sign==1 else max(mark,ask,quote["ask"]) < min(parent["price"],trade["stop_loss_price"]) and bid>=entry)
         require(winning and time.time()<parent["deadline"]-60, "add stale")
-    passive = entry < min(ask,quote["ask"]) if sign==1 else max(bid,quote["bid"]) < entry
-    require(0 < bid < ask and (parent or passive) and min(buys,sells)>0
+    passive = entry < ask if sign==1 else bid < entry
+    trade["marketable_limit"] = not passive
+    require(all(sign*trade["stop_loss_price"] < sign*p < sign*trade["take_profit_price"]
+                for p in (bid, ask, mark, quote["bid"], quote["ask"])), "outside approved bracket")
+    require(sign*(trade["take_profit_price"]-entry)+1e-9 >= 2*sign*(entry-trade["stop_loss_price"]),
+            "limit below 2R")
+    require(0 < bid < ask and min(buys,sells)>0
             and all(abs(x-entry)*100/entry <= drift for x in (bid,ask,mark,quote["bid"],quote["ask"])),
-            "price drift or marketable")
+            "price drift")
     stamp = min(quote["asof"],book["last_updated_at"])/1e6
     spread = max(ask-bid,quote["ask"]-quote["bid"])*100/entry
     from multiagent_team.strategy_agent import get_asset_config
@@ -259,6 +264,8 @@ def submit(o, trade, deadline):
     order = o.execution_agent.submit_demo_scalp(
         dict(trade,gate_decision="APPROVED",owner_confirmed=True), token,
         o.demo_safety,deadline)
+    if order.get("status") == "UNFILLED":
+        return "Limit unfilled. No contracts entered."
     require(order.get("success") and order.get("result",{}).get("id"),
             "submission unverified, check Delta demo")
     o.risk_gatekeeper.register_execution(trade["symbol"])
@@ -282,7 +289,7 @@ def owned_position(c, pos, symbol, active):
     qty = abs(float(pos["size"]))
     if qty not in (1,2):
         return None
-    fills = sorted(result(c.get_fills(symbol)),key=lambda x:(x["created_at"],int(x["id"])),reverse=True)
+    fills = sorted(result(c.get_fills(symbol)),key=lambda x:(x["created_at"],str(x["id"])),reverse=True)
     require(fills, "fills unavailable")
     history = result(c.get_order_history(symbol, page_size=50))
     pid = c.get_product_id(symbol)

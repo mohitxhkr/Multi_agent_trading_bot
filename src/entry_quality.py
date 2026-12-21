@@ -91,7 +91,7 @@ def net_reward(trade, *, scalp=False, spread=None, product=None):
     if scalp:
         from paper_scalp.worker import MAKER, PROFILES
         closing = costs.taker*1.18 + PROFILES[s][3] + costs.spread/2
-        opening = closing if trade.get("parent") else MAKER
+        opening = closing if trade.get("parent") or trade.get("marketable_limit") else MAKER
     loss = abs(entry-stop) + opening*entry + closing*stop
     reward = sign*(target-entry) - opening*entry - closing*target
     return reward/loss

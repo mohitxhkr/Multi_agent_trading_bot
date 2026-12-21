@@ -671,7 +671,8 @@ class DeltaExchangeClient:
         if stop_price is not None:
             payload["stop_price"] = str(stop_price)
 
-        return self._request("POST", "/v2/orders", payload=payload, authenticated=True)
+        return self._request("POST", "/v2/orders", payload=payload, authenticated=True,
+                             single_attempt=time_in_force.lower() == "ioc")
 
     def place_bracket_order(
         self,
@@ -684,6 +685,7 @@ class DeltaExchangeClient:
         take_profit_price: Optional[float] = None,
         client_order_id: Optional[str] = None,
         post_only: bool = False,
+        ioc: bool = False,
     ) -> Dict[str, Any]:
         """
         Place order with attached protective bracket Stop-Loss and Take-Profit.
@@ -698,7 +700,7 @@ class DeltaExchangeClient:
             "size": int(size),
             "side": side.lower(),
             "order_type": order_type.lower(),
-            "time_in_force": "gtc"
+            "time_in_force": "ioc" if ioc else "gtc"
         }
 
         if client_order_id:
@@ -722,6 +724,7 @@ class DeltaExchangeClient:
         payload["bracket_stop_trigger_method"] = "mark_price"
         if post_only:
             payload["post_only"] = True
+        if post_only or ioc:
             return self._request("POST", "/v2/orders", payload=payload, authenticated=True, single_attempt=True)
 
         return self._request("POST", "/v2/orders", payload=payload, authenticated=True)

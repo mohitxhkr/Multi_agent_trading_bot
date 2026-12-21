@@ -376,7 +376,7 @@ class TestSharedEDGateAndCooldown(unittest.TestCase):
             "estimated_liquidation_price": 1500.0,
             "exposure_posture": {"exposure_ceiling_pct": 80.0},
         }
-        with patch("multiagent_team.orchestrator.fresh_quote", return_value={"ask_price": 2000.0, "bid_price": 1999.0, "spread_pct": 0.05}):
+        with patch("multiagent_team.orchestrator.fresh_quote", return_value={"mark_price": 2000.0, "ask_price": 2000.0, "bid_price": 1999.0, "spread_pct": 0.05}):
             from tests.candle_fixtures import attach_trend
             attach_trend(orch, trade)
             res = orch._fresh_safety(trade)

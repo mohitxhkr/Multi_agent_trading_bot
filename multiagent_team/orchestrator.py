@@ -1028,14 +1028,30 @@ class MultiAgentTradingOrchestrator:
         return result
 
     def _submit_confirmed(self, trade):
-        # Never hold the entry lock while waiting for owner confirmation.
-        with ENTRY_LOCK:
-            safety = self._fresh_safety(trade, approved=True) or {}
-            if not safety.get("passed"):
-                return safety, None
-            result = self.execution_agent.execute_approved_trade(
-                trade, order_type="market_order", execution_token=safety.get("token"))
-            return safety, result or {}
+        # Keep the limit local until marketable. No resting regular order can
+        # survive a restart, expiry or halt. Recheck the full gate after waiting.
+        deadline = time.monotonic() + 20
+        for attempt in range(4):
+            with ENTRY_LOCK:
+                if attempt and (time.monotonic() >= deadline or approval_expired(trade, time.time())):
+                    break
+                safety = self._fresh_safety(trade, approved=True) or {}
+                if safety.get("passed"):
+                    if attempt and time.monotonic() >= deadline:
+                        break
+                    result = self.execution_agent.execute_approved_trade(
+                        trade, order_type="limit_order", execution_token=safety.get("token"))
+                    if result and result.get("success") and result.get("contracts"):
+                        # IOC can partially fill. Monitor and report only the filled quantity.
+                        trade["contracts"] = result["contracts"]
+                    return safety, result or {}
+                if safety.get("failure_code") != "LIMIT_WAIT":
+                    return safety, None
+            if attempt == 3 or time.monotonic() + 2 >= deadline:
+                break
+            time.sleep(2)
+        return dict(passed=False, failure_code="LIMIT_NOT_REACHED",
+                    reason="Approved limit unavailable within confirmation window. No order sent."), None
 
     def _fresh_safety(self, trade, approved=False):
         """Re-read account and venue quote on both sides of the human confirmation."""
@@ -1120,12 +1136,18 @@ class MultiAgentTradingOrchestrator:
             sign = 1 if trade["side"] == "buy" else -1
             price = quote["ask_price"] if sign == 1 else quote["bid_price"]
             entry = float(trade["entry_price"])
+            # Validate both the current market and the worst permissible fill.
+            if any(not sign * trade["stop_loss_price"] < sign * px < sign * trade["take_profit_price"]
+                   for px in (price, quote["mark_price"])):
+                return veto("Price outside approved bracket")
+            live_price = price
+            price = entry
             distance = sign * (price - trade["stop_loss_price"])
             reward = sign * (trade["take_profit_price"] - price)
-            if abs(price - entry) * 100 > entry * system_config.max_price_drift_pct:
+            if abs(live_price - entry) * 100 > entry * system_config.max_price_drift_pct:
                 return veto("Execution venue price changed. Re-scan required.")
-            if distance <= 0 or reward + 1e-9 < distance * self.risk_manager.min_reward_to_risk:
-                return veto("Executable price no longer meets the approved reward/risk")
+            if distance <= 0 or reward + 1e-9 < distance * max(2.0, self.risk_manager.min_reward_to_risk):
+                return veto("Approved limit does not meet minimum reward/risk")
             reserve = reserved_cost(trade)
             if "risk_cost_rate" in trade:
                 current_costs = execution_costs(symbol, quote["spread_pct"], self.client.get_product_info(symbol))
@@ -1146,6 +1168,8 @@ class MultiAgentTradingOrchestrator:
                 return veto("Trend candle rolled over. Request a fresh proposal.")
             if approved and approval_expired(trade, time.time()):
                 return veto("Proposal expired during confirmation checks")
+            if approved and sign * (live_price - entry) > 0:
+                return dict(passed=False, failure_code="LIMIT_WAIT", reason="Waiting for approved price")
             return self.safety_controller.validate_and_issue_token(
                 trade_setup=trade, account_equity=equity, active_positions=positions, market_data=quote,
                 telegram_approval={"approved": True, "expired": False} if approved else None)

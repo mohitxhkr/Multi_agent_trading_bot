@@ -549,7 +549,7 @@ class TelegramConfirmationBot:
         tp_pct = (abs(tp - entry) / entry * 100.0) if (entry > 0 and tp > 0) else 0.0
         sl_pct_str = f" ({sl_pct:.2f}%)" if sl_pct > 0 else ""
         tp_pct_str = f" ({tp_pct:.2f}%)" if tp_pct > 0 else ""
-        order_lines = [f"📍 <b>Entry:</b> <code>${entry:,.2f}</code>",
+        order_lines = [f"📍 <b>Entry:</b> <code>${entry:,.2f}</code> · Limit or better",
                        f"🛑 <b>Stop Loss:</b> <code>${sl:,.2f}</code>{sl_pct_str}",
                        f"🎯 <b>Take Profit:</b> <code>${tp:,.2f}</code>{tp_pct_str}"]
         if owner and assessment:

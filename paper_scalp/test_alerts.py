@@ -579,7 +579,7 @@ def test_long_approval_bracket_and_recovery(case, monkeypatch, symbol,entry,tick
     assert o._scalp_intents[symbol]["side"]=="buy"
     pos=dict(product_symbol=symbol,product_id=pid,size=1,entry_price=entry)
     c.get_positions.return_value=ok([pos])
-    fill=dict(id=10,side="buy",size=1,order_id=45,price=entry,
+    fill=dict(id="a21931cf68244eed",side="buy",size=1,order_id=45,price=entry,
               created_at=d.datetime.fromtimestamp(now-90).astimezone().isoformat())
     c.get_fills=Mock(return_value=ok([fill]))
     c.get_order_history=Mock(return_value=ok([dict(posts[0],id=45)]))
@@ -678,3 +678,40 @@ def test_scalp_stale_readback_warns_owner(parent):
     manager.owner_alert.assert_called_once()
     manager._send_levels.assert_not_called()
     assert not vars(manager).get("_confirmed_trails")
+
+@pytest.mark.parametrize("symbol,entry,tick,value,atr", [
+    ("BTCUSD",47000,.1,.001,100), ("ETHUSD",2000,.05,.01,5)])
+@pytest.mark.parametrize("sign", [-1,1])
+def test_marketable_scalp_limit(case, monkeypatch, symbol, entry, tick, value, atr, sign):
+    from tests.candle_fixtures import trend_snapshot
+    o, old = case
+    c = o.client
+    pid = 84 if symbol == "BTCUSD" else 1699
+    c._products_cache[symbol] = dict(symbol=symbol,id=pid,tick_size=tick,contract_value=value,
+                                     ui_config={"leverage_slider_values":[1,2,5,10,25,50,100]})
+    c._product_id_map[symbol] = pid
+    now = time.time()
+    bid = entry-tick if sign == 1 else entry
+    ask = bid+tick
+    c.get_ticker.return_value = ok(dict(mark_price=entry))
+    book = dict(buy=[dict(price=bid,size=5)],sell=[dict(price=ask,size=5)],last_updated_at=now*1e6)
+    def request(method,path,**kwargs):
+        if method=="POST":
+            return ok(dict(kwargs["payload"],id=45,state="closed",unfilled_size=0,average_fill_price=entry))
+        return ok(book if "book" in path else [])
+    c._request.side_effect = request
+    monkeypatch.setattr(d,"market",lambda s:(dict(bid=bid,ask=ask,asof=now*1e6),[]))
+    raw = o.regime_analyst.scan_universe.return_value["symbols_data"][symbol]
+    raw["trend_snapshot"] = trend_snapshot("BULLISH" if sign==1 else "BEARISH")
+    raw["_raw_candles_5m"] = dict(t=[old["signal_end"]-i*300 for i in range(13,0,-1)],
+        o=[entry]*13,h=[entry+1]*13,l=[entry-1]*13,c=[entry+sign*.5]*13,v=[100]*13)
+    setup = dict(kind="regime_long" if sign==1 else "regime_short",sign=sign,
+                 signal=old["signal_end"],sideways=False,atr=atr)
+    t = d.plan(o,symbol,setup,entry)
+    d.submit(o,t,now+60)
+    post, = [x.kwargs["payload"] for x in c._request.call_args_list if x.args[0]=="POST"]
+    assert post["order_type"]=="limit_order" and post["time_in_force"]=="ioc"
+    assert not post.get("post_only") and float(post["limit_price"])==entry
+    assert float(post["bracket_take_profit_price"])-entry == pytest.approx(
+        2*(entry-float(post["bracket_stop_loss_price"])))
+    assert "bracket_stop_loss_limit_price" not in post

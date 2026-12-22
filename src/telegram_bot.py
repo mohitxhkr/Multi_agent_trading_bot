@@ -590,6 +590,7 @@ class TelegramConfirmationBot:
         conf = spec.get("confluence") or {}
         if isinstance(conf, dict):
             extra = [
+                ("⚡ <b>1m Scalp:</b> ", conf.get("micro_1m_detail")),
                 ("🕳️ <b>FVG:</b> ", conf.get("fvg_detail")),
                 ("🌊 <b>Order Flow:</b> ", conf.get("order_flow_detail")),
                 ("🕒 <b>Session:</b> ", conf.get("session_detail")),

@@ -1410,8 +1410,22 @@ class StrategyAgent:
                 "box_theory_detail": box_data.get("narrative") or f"Box: {box_state}",
                 "footprint_detail": fp_data.get("narrative") or f"Footprint: {fp_signal} ({fp_bias})",
                 "session_detail": f"{session_name} (+{session_boost}pts)" if session_boost > 0 else session_name,
-                "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})"
+                "order_flow_detail": f"VP POC: ${float(active_vp.get('poc') or 0):,.2f} | CVD: {cvd_trend} ({cvd_div}) | OBI: {obi_status} ({obi_ratio:+.2f})",
+                "micro_1m_detail": (
+                    f"{(analysis.get('macro_1m') or {}).get('fast_scalp_signal')} "
+                    f"(Bias: {(analysis.get('macro_1m') or {}).get('bias')} | "
+                    f"Vol: {float((analysis.get('macro_1m') or {}).get('volume_ratio') or 0):.2f}x)"
+                    if (analysis.get("macro_1m") or {}).get("available")
+                    and (analysis.get("macro_1m") or {}).get("fast_scalp_signal") != "NONE"
+                    else (
+                        f"{(analysis.get('macro_1m') or {}).get('bias', 'NEUTRAL')} "
+                        f"(Vol: {float((analysis.get('macro_1m') or {}).get('volume_ratio') or 0):.2f}x)"
+                        if (analysis.get("macro_1m") or {}).get("available")
+                        else None
+                    )
+                ),
             },
+            "micro_1m": analysis.get("macro_1m") or {"available": False, "bias": "NEUTRAL", "fast_scalp_signal": "NONE"},
             "order_block_profile": dict(ob_data,timeframe="15m" if ob_data is ob_15m else "1h"),
             "area_of_interest_profile": dict(aoi_data,timeframe="15m" if aoi_data is aoi_15m else "1h"),
             "box_theory_profile": box_data,

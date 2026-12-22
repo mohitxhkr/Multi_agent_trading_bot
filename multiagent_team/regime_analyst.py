@@ -650,6 +650,72 @@ def classify_market_regime(
 # REGIME ANALYST AGENT CLASS
 # =============================================================================
 
+def _ema(values, period):
+    """Simple exponential moving average for short-horizon 1m candles."""
+    k = 2.0 / (period + 1.0)
+    ema = float(values[0])
+    for val in values[1:]:
+        ema = (float(val) - ema) * k + ema
+    return ema
+
+
+def analyze_1m_fast_scalp(candles_1m):
+    """Lightweight closed-bar 1m micro-momentum analyzer for fast regular scalps."""
+    empty = {
+        "available": False,
+        "bias": "NEUTRAL",
+        "fast_scalp_signal": "NONE",
+        "volume_ratio": 0.0,
+        "atr_1m": 0.0,
+        "ema_9": 0.0,
+        "ema_21": 0.0,
+    }
+    try:
+        if not isinstance(candles_1m, dict):
+            return empty
+        opens = [float(x) for x in candles_1m.get("o") or []]
+        highs = [float(x) for x in candles_1m.get("h") or []]
+        lows = [float(x) for x in candles_1m.get("l") or []]
+        closes = [float(x) for x in candles_1m.get("c") or []]
+        vols = [float(x) for x in candles_1m.get("v") or []]
+        if min(len(opens), len(highs), len(lows), len(closes), len(vols)) < 25:
+            return empty
+        ema_9 = _ema(closes[-30:], 9)
+        ema_21 = _ema(closes[-40:], 21)
+        prev_vols = vols[-21:-1]
+        avg_vol = sum(prev_vols) / len(prev_vols) if prev_vols else 0.0
+        vol_ratio = (vols[-1] / avg_vol) if avg_vol > 0 else 0.0
+        trs = [
+            max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+            for i in range(-14, 0)
+        ]
+        atr_1m = sum(trs) / len(trs)
+        last_3_bull = sum(1 for i in (-3, -2, -1) if closes[i] > opens[i])
+        last_3_bear = sum(1 for i in (-3, -2, -1) if closes[i] < opens[i])
+        if ema_9 > ema_21 and closes[-1] > ema_9:
+            bias = "BULLISH"
+        elif ema_9 < ema_21 and closes[-1] < ema_9:
+            bias = "BEARISH"
+        else:
+            bias = "NEUTRAL"
+        fast_signal = "NONE"
+        if bias == "BULLISH" and closes[-1] > opens[-1] and last_3_bull >= 2 and vol_ratio >= 1.25:
+            fast_signal = "BULLISH_1M_SCALP"
+        elif bias == "BEARISH" and closes[-1] < opens[-1] and last_3_bear >= 2 and vol_ratio >= 1.25:
+            fast_signal = "BEARISH_1M_SCALP"
+        return {
+            "available": True,
+            "bias": bias,
+            "fast_scalp_signal": fast_signal,
+            "volume_ratio": round(vol_ratio, 2),
+            "atr_1m": round(atr_1m, 4),
+            "ema_9": round(ema_9, 4),
+            "ema_21": round(ema_21, 4),
+        }
+    except Exception:
+        return empty
+
+
 class RegimeAnalystAgent:
     """
     Agent 1: Market Regime & Technical Analyst.
@@ -812,6 +878,19 @@ class RegimeAnalystAgent:
         candles_1d = verified(candles_1d, "D", 20)
         candles_1w = verified(candles_1w, "W", 2)
 
+        # Optional 1-minute candles for fast regular scalp confirmation (single lightweight call)
+        candles_1m = None
+        try:
+            candles_1m_res = self.client.get_candles(
+                symbol, resolution="1", from_time=now - (60 * 121), to_time=now
+            )
+            raw_1m = candles_1m_res.get("result", {}) if (candles_1m_res and candles_1m_res.get("success")) else None
+            candles_1m = verified(raw_1m, "1", 25)
+        except Exception as e:
+            logger.debug(f"RegimeAnalyst: 1m fetch optional fallback: {e}")
+            candles_1m = None
+        macro_1m = analyze_1m_fast_scalp(candles_1m)
+
         # Level-2 Order Book
         orderbook_res = self.client.get_orderbook(symbol)
         orderbook_data = orderbook_res.get("result") if (orderbook_res and orderbook_res.get("success")) else None
@@ -833,6 +912,8 @@ class RegimeAnalystAgent:
         analysis["_raw_candles_15m"] = candles_15m
         analysis["_raw_candles_1h"] = candles_1h
         analysis["_raw_candles_5m"] = candles_5m
+        analysis["_raw_candles_1m"] = candles_1m
+        analysis["macro_1m"] = macro_1m
 
         # Live Ticker Ingestion
         ticker_res = self.client.get_ticker(symbol) or {}

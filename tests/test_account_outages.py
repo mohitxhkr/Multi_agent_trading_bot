@@ -26,7 +26,7 @@ def test_signed_read_retries_with_fresh_timestamp_and_recovers():
     assert a["signature"] != b["signature"]
 
 
-@pytest.mark.parametrize("method, attempts", [("GET", 2), ("POST", 1)])
+@pytest.mark.parametrize("method, attempts", [("GET", 3), ("POST", 1)])
 def test_gateway_html_is_discarded_and_post_is_not_replayed(method, attempts):
     client = DeltaExchangeClient("test", "secret")
     response = MagicMock(status_code=503, text="<html>private</html>")

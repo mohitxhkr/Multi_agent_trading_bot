@@ -36,7 +36,9 @@ def account_error(response):
     if code in ("SignatureExpired", "signature_expired"):
         return "Delta signature expired. Check server clock and network delay"
     if code == "NETWORK_ERROR":
-        return "Delta account connection failed"
+        detail = error.get("detail") if isinstance(error, dict) else None
+        suffix = f" ({detail})" if detail in ("timeout", "ssl", "dns", "connection") else ""
+        return f"Delta account connection failed{suffix}"
     if isinstance(status, int) and status >= 400:
         return f"Delta account request failed (HTTP {status})"
     return "Delta account response missing or invalid"
@@ -173,7 +175,8 @@ class DeltaExchangeClient:
                 }
             headers["api-key"] = self.api_key
 
-        for attempt in range(2):
+        max_attempts = 3 if method == "GET" else 2
+        for attempt in range(max_attempts):
             if authenticated:
                 # Delta expires signed requests after five seconds. Sign each attempt.
                 timestamp = str(int(time.time()))
@@ -188,11 +191,11 @@ class DeltaExchangeClient:
                     timeout=self.timeout
                 )
 
-                if method == "GET" and response.status_code in (502, 503, 504) and attempt == 0:
-                    time.sleep(1.0)
+                if method == "GET" and response.status_code in (502, 503, 504) and attempt < max_attempts - 1:
+                    time.sleep(0.8 * (attempt + 1))
                     continue
-                if response.status_code == 429 and attempt == 0 and not single_attempt:
-                    time.sleep(1.5)
+                if response.status_code == 429 and attempt < max_attempts - 1 and not single_attempt:
+                    time.sleep(1.5 * (attempt + 1))
                     continue
 
                 try:
@@ -218,14 +221,29 @@ class DeltaExchangeClient:
                 return data
 
             except requests.exceptions.RequestException as e:
-                # A timed-out order may already have been accepted by the venue.
-                if method == "GET" and attempt == 0:
-                    time.sleep(1.0)
+                err_name = type(e).__name__.lower()
+                if isinstance(e, requests.exceptions.Timeout) or "timeout" in err_name:
+                    detail = "timeout"
+                elif isinstance(e, requests.exceptions.SSLError) or "ssl" in err_name:
+                    detail = "ssl"
+                elif "name" in str(e).lower() or "dns" in str(e).lower() or "resolve" in str(e).lower():
+                    detail = "dns"
+                else:
+                    detail = "connection"
+                # Reset stale keep-alive socket before retrying idempotent GET requests.
+                if method == "GET" and attempt < max_attempts - 1:
+                    try:
+                        self.session.close()
+                    except Exception:
+                        pass
+                    self.session = requests.Session()
+                    time.sleep(0.8 * (attempt + 1))
                     continue
                 return {
                     "success": False,
                     "error": {
                         "code": "NETWORK_ERROR",
+                        "detail": detail,
                         "message": str(e)
                     }
                 }

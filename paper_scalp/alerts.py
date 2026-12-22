@@ -9,7 +9,8 @@ import time
 
 from .worker import IST, TICK, candles, delayed_limit, signal, utc
 from .demo import ActionUnverified, Blocked, DemoSafety, add_plan, demo, plan, reconcile, require, submit, validate
-from .workflow import qualify
+# SC29 workflow disabled — regular trades/scalps only.
+qualify = None
 
 LOG = logging.getLogger("demo-scalps")
 STATUS = {"state":"starting", "continuous":True, "rr":2}

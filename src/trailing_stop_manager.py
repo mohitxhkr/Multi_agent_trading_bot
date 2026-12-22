@@ -356,6 +356,7 @@ class TrailingStopManager:
                 self._monitor_lock.release()
 
     def _stop_warning(self, symbol, issue):
+        import html
         warnings = vars(self).setdefault("_stop_warnings", {})
         if not issue:
             warnings.pop(symbol, None)
@@ -365,7 +366,8 @@ class TrailingStopManager:
         if old != key or time.time()-when >= 300:
             warnings[symbol] = (key, time.time())
             self.owner_alert(self.telegram.send_message,
-                f"\U0001f6a8 <b>{symbol} stop protection unverified</b>\n{issue}. Check Delta immediately.")
+                f"\U0001f6a8 <b>{html.escape(str(symbol))} stop protection unverified</b>\n"
+                f"{html.escape(str(issue))}. Check Delta immediately.")
 
     def _monitor_once(self):
         positions_res = self.client.get_positions()
@@ -632,12 +634,6 @@ class TrailingStopManager:
                 if sl_order and issue:
                     continue
             # Retrieve or initialize state
-            # The demo monitor owns SC29 trailing only while it verifies both
-            # exchange children. Resume normal protection if that heartbeat stops.
-            fixed = getattr(self, "demo_brackets", {}).get(symbol)
-            if (fixed and abs(size) in (1,2) and (fixed[2] if len(fixed)>2 else -1)*size>0 and entry_price == fixed[0]
-                    and time.monotonic() - fixed[1] < 20 and sl_order and tp_order):
-                continue
             pos_state = self.state.get(symbol)
             # Migrate the old restart fallback even if the state file survived.
             if (pos_state and not pos_state.get("entry_order_ids") and not pos_state.get("risk_source")

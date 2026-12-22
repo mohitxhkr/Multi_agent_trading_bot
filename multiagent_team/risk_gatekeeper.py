@@ -271,10 +271,6 @@ class RiskGatekeeperAgent:
             return {"gate_decision": "REJECTED", "reason": "Invalid position quantity"}
         is_scale_in = bool(setup.get("is_scale_in", False))
 
-        manager = getattr(self,"position_manager",None)
-        if is_scale_in and "scalp_history" not in setup and symbol in getattr(manager,"demo_brackets",{}):
-            return {"gate_decision":"REJECTED","reason":"Use the dedicated SC29 scale-in confirmation."}
-
         # Strict Portfolio Concurrency Cap (Max 2 active positions total across portfolio)
         if len(active_positions) >= 2:
             return {
@@ -470,7 +466,7 @@ class RiskGatekeeperAgent:
                 "reason": f"NO_TRADE: Minimum tradable quantity ({lot_size} contracts, risk ${min_contract_risk:.2f}) exceeds permitted risk budget (${calculated_dollar_risk:.2f})."
             }
 
-        contracts = 1 if "scalp_history" in setup else aligned_contracts
+        contracts = aligned_contracts
 
         # 6. Fixed 25x Leverage (clamped only by product/config max & liquidation safety buffer)
         prod_max_lev = 50
@@ -492,12 +488,25 @@ class RiskGatekeeperAgent:
             min_lev_floor = max_lev_ceiling = DEMO_LEVERAGE
         else:
             min_lev_floor = min(10, max_lev_ceiling)
-        notional_total = contracts * per_contract_notional
-        target_margin = max(usable_capital * 0.55, 1e-6)
         if leverage is None or int(leverage) <= 0:
             leverage = min(25, max_lev_ceiling)
         else:
             leverage = max(min_lev_floor, min(int(leverage), max_lev_ceiling))
+
+        # Capital allocation cap: keep margin per trade within ~10-20% of total equity.
+        alloc_max_pct = float(getattr(config, "capital_alloc_max_pct", 0.20))
+        max_margin_usd = min(total_usdt * alloc_max_pct, usable_capital * 0.95)
+        margin_per_contract = (per_contract_notional / leverage) if leverage > 0 else per_contract_notional
+        if margin_per_contract > 0 and max_margin_usd > 0:
+            max_by_margin = (int(max_margin_usd / margin_per_contract) // lot_size) * lot_size
+            if max_by_margin < lot_size:
+                return {
+                    "gate_decision": "NO_TRADE",
+                    "contracts": 0,
+                    "reason": f"NO_TRADE: 1 minimum lot requires ${lot_size * margin_per_contract:.2f} margin, exceeding {alloc_max_pct:.0%} capital cap (${max_margin_usd:.2f})."
+                }
+            contracts = min(contracts, max_by_margin)
+        notional_total = contracts * per_contract_notional
         
         # Query authoritative maintenance margin rate (MMR) from product info
         mmr = float(pinfo.get("maintenance_margin_rate") or 0.01) if pinfo else 0.01

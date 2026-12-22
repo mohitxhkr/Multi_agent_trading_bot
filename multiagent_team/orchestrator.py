@@ -82,8 +82,8 @@ class MultiAgentTradingOrchestrator:
 
         target_rr_ratio = max(2.0 if india_demo(self.client) else system_config.min_reward_to_risk, target_rr_ratio)
         self.risk_manager = RiskManager(
-            max_risk_per_trade_pct=float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.02")),
-            max_dollar_risk_per_trade=float(os.getenv("MAX_DOLLAR_RISK_PER_TRADE", "25.00")),
+            max_risk_per_trade_pct=float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.05")),
+            max_dollar_risk_per_trade=float(os.getenv("MAX_DOLLAR_RISK_PER_TRADE", "50.00")),
             max_concurrent_positions=system_config.max_portfolio_concurrency,
             max_daily_drawdown_pct=float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.03")),
             max_allowed_leverage=int(os.getenv("MAX_ALLOWED_LEVERAGE", "50")),
@@ -139,7 +139,8 @@ class MultiAgentTradingOrchestrator:
                 and trade.get("regular_profile") == "sweep" and not trade.get("is_scale_in")):
             expected = "BULLISH" if trade["side"] == "buy" else "BEARISH"
             opposite = "BEARISH" if expected == "BULLISH" else "BULLISH"
-            if snapshot["15m"] == expected and (snapshot["1h"], snapshot["4h"]).count(opposite) == 1:
+            if (isinstance(snapshot, dict) and snapshot.get("15m") == expected
+                    and (snapshot.get("1h"), snapshot.get("4h")).count(opposite) == 1):
                 return None
         return warning
 
@@ -233,9 +234,12 @@ class MultiAgentTradingOrchestrator:
                 # Agent 4 compresses display scores above 90. Compare the original
                 # thresholds in points, and never trust inconsistent metadata.
                 profile = c.get("regular_profile")
-                if profile is not None and (profile not in REGULAR_FLOORS
-                        or not math.isfinite(float(c.get("regular_floor")))):
-                    raise ValueError("invalid regular profile")
+                raw_floor = c.get("regular_floor")
+                if profile is not None:
+                    if profile not in REGULAR_FLOORS or raw_floor is None:
+                        raise ValueError("invalid regular profile")
+                    if not math.isfinite(float(raw_floor)):
+                        raise ValueError("invalid regular profile")
                 points = sc_c
                 breakdown = c.get("confluence_breakdown")
                 if isinstance(breakdown, dict) and "raw_score" in breakdown:

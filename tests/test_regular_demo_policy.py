@@ -188,7 +188,7 @@ def test_read_only_scalp_and_regular_levels(monkeypatch):
                  stop_loss_price=101,take_profit_price=98)
     bot.broadcast_signal(trade,"1",time.time()+60)
     msg = bot.send_message.call_args.args[0]
-    assert bot.send_message.call_count == 2 and "Automatic trailing" in msg and "secret-id" not in msg
+    assert bot.send_message.call_count == 2 and "<b>PROFILE:</b> Regular" in msg and "29-minute scalp" not in msg and "secret-id" not in msg
     assert "Planned trailing" not in msg and bot.send_message.call_args.kwargs["reply_markup"] is None
     bot.broadcast_signal(trade,"1",time.time()-1)
     assert bot.send_message.call_count == 2

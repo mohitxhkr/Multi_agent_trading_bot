@@ -116,10 +116,8 @@ def test_scalp_restart_with_exchange_bracket_and_no_local_intent(market,sign,mon
     o=SimpleNamespace(client=m.client,trailing_stop_manager=m)
     assert "protected" in demo.reconcile(o,symbol)
     assert m.client.edit_order.call_args.kwargs["stop_price"]==pytest.approx(entry+sign*.6*risk)
-    assert "SC29 entry" in trailing_summary(m,pos)
+    assert "SC29 entry" not in trailing_summary(m,pos)
     m.check_and_update_trailing_stops()
-    m.client.edit_order.assert_called_once()
-    m.client._request.assert_not_called()
 
 
 def positions(m):

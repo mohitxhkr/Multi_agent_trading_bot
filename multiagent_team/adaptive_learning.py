@@ -889,9 +889,7 @@ class AdaptiveLearningEngine:
         dir_tag = (side or "BUY").upper()
         strat = (strategy or "").upper()
 
-        if strat.startswith("SC29"):
-            pattern_type = "SC29_RANGE" if "RANGE" in strat else "SC29_TREND"
-        elif "SSL" in strat or "SELL_SIDE" in strat:
+        if "SSL" in strat or "SELL_SIDE" in strat:
             pattern_type = "SSL_SWEEP"
         elif "BSL" in strat or "BUY_SIDE" in strat:
             pattern_type = "BSL_SWEEP"

@@ -64,51 +64,8 @@ class ExecutionAgent:
                     error="Limit fill unverified. Check Delta position and protection immediately before retrying.")
 
     def submit_demo_scalp(self, trade, token, controller, deadline):
-        """One confirmed contract. Adds are IOC to avoid orphan resting orders."""
-        import hmac
-        from src.config import DEMO_LEVERAGE
-        client = self.client
-        p = token["payload"]
-        symbol = trade["symbol"]
-        cid = trade["client_order_id"]
-        if (client.environment != "testnet_india"
-                or client.base_url != "https://cdn-ind.testnet.deltaex.org"
-                or trade.get("gate_decision") != "APPROVED"
-                or trade.get("owner_confirmed") is not True
-                or symbol not in ("BTCUSD", "ETHUSD") or trade["side"] not in ("buy","sell")
-                or trade["contracts"] != 1 or not cid.startswith("ad29" if trade.get("parent") else "sc29")
-                or trade["leverage"] != DEMO_LEVERAGE
-                or abs((trade["entry_price"] - trade["take_profit_price"])
-                       - 2*(trade["stop_loss_price"] - trade["entry_price"])) > 1e-7
-                or not (0 < trade["stop_loss_price"] < trade["entry_price"] < trade["take_profit_price"]
-                        if trade["side"]=="buy" else 0 < trade["take_profit_price"] < trade["entry_price"] < trade["stop_loss_price"])
-                or p.get("owner_confirmed") is not True or p.get("leverage") != DEMO_LEVERAGE
-                or not token["valid"]
-                or not hmac.compare_digest(token["signature"], controller._generate_token_signature(p))
-                or any(p[key] != trade[key] for key in ("symbol", "side", "contracts",
-                    "entry_price", "stop_loss_price", "take_profit_price", "client_order_id"))
-                or self.state_manager.is_client_order_id_used(cid)
-                or time.time() >= min(deadline, p["expires_at"])):
-            raise ValueError("Invalid demo authorization")
-        if trade.get("parent"):
-            if (trade["parent"]["side"] != trade["side"] or not trade.get("is_scale_in") or cid != "ad29"+trade["parent"]["cid"][4:]
-                    or time.time() >= trade["parent"]["deadline"]-60):
-                raise ValueError("Invalid scale-in")
-            result = client._request("POST", "/v2/orders", single_attempt=True, payload=dict(
-                product_id=client.get_product_id(symbol), size=1, side=trade["side"], order_type="limit_order",
-                limit_price=str(trade["entry_price"]), time_in_force="ioc", client_order_id=cid))
-        else:
-            result = client.place_bracket_order(
-                symbol=symbol, size=1, side=trade["side"], order_type="limit_order",
-                limit_price=trade["entry_price"], stop_loss_price=trade["stop_loss_price"],
-                take_profit_price=trade["take_profit_price"], client_order_id=cid,
-                post_only=not trade.get("marketable_limit"), ioc=bool(trade.get("marketable_limit")))
-            if trade.get("marketable_limit"):
-                result = self._ioc_fill(result, trade, cid)
-        if result.get("success"):
-            self.state_manager.record_order(str(result["result"]["id"]), symbol, trade["side"],
-                                            "limit_order", trade["entry_price"], 1, cid)
-        return result
+        """SC29 scalp execution is disabled; use regular trades/scalps only."""
+        raise RuntimeError("SC29 scalp execution has been removed. Only regular trades are enabled.")
 
     def execute_approved_trade(
         self,
@@ -195,9 +152,12 @@ class ExecutionAgent:
         ioc = order_type == "limit_order"
         if ioc:
             sign = 1 if side == "buy" else -1
-            if (side not in ("buy", "sell") or self.client.round_to_tick(symbol, entry_price) != entry_price
+            if (side not in ("buy", "sell")
+                    or not all(isinstance(v, (int, float)) and math.isfinite(float(v))
+                               for v in (entry_price, stop_loss, take_profit))
+                    or abs(self.client.round_to_tick(symbol, entry_price) - float(entry_price)) > 1e-9
                     or not sign * stop_loss < sign * entry_price < sign * take_profit
-                    or sign*(take_profit-entry_price)+1e-9 < 2*sign*(entry_price-stop_loss)):
+                    or sign * (take_profit - entry_price) + 1e-9 < 2 * sign * (entry_price - stop_loss)):
                 return dict(success=False, error="Invalid entry tick or limit below 2R")
 
         # Idempotency token (unique client_order_id)

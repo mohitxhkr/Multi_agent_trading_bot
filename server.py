@@ -59,8 +59,6 @@ def proposal_history_status():
     from multiagent_team.proposal_history import ready
     return ready()
 
-_paper_health = lambda: {"state": "not started"}
-
 _HEALTH_PATHS = frozenset(["/", "/health", "/status", "/ping", "/healthz"])
 
 
@@ -194,7 +192,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 "architecture": "6-Layer 11-Agent System",
                 "status": scanner_status["status"],
                 "cycles_completed": scanner_status["cycle_count"],
-                "paper_scalp": _paper_health(),
                 "regular_trailing_age_s": {
                     s: int(time.time()-p["last_trailing_check"]) if p.get("last_trailing_check") else None
                     for s, p in (dict(_active_orchestrator.trailing_stop_manager.state).items()
@@ -202,7 +199,6 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                     if s in ("BTCUSD", "ETHUSD") and not p.get("pending_exit")
                 },
                 "history_ready": proposal_history_status(),
-                "revision": os.getenv("RENDER_GIT_COMMIT","")[:10],
                 "demo_leverage": DEMO_LEVERAGE if _active_orchestrator and india_demo(_active_orchestrator.client) else None,
                 "entry_symbols": list(_active_orchestrator.symbols) if _active_orchestrator else [],
                 "last_scan_status": scanner_status.get("last_scan_status"),
@@ -317,15 +313,7 @@ def run_scanner_loop():
     tg_thread = threading.Thread(target=run_telegram_command_listener, args=(orchestrator,), daemon=True)
     tg_thread.start()
 
-    # Separate demo-only proposals share the existing Telegram listener.
-    global _paper_health
-    try:
-        from paper_scalp.alerts import snapshot, start
-        _paper_health = snapshot
-        start(orchestrator)
-    except Exception as exc:
-        logger.warning("Paper alerts unavailable (%s)", type(exc).__name__)
-
+    # SC29 scalp monitor disabled — regular scalp/trade scanner only.
     interval = int(os.getenv("SCAN_INTERVAL_SECONDS", "120"))
     scanner_status["status"] = "ACTIVE_SCANNING"
     logger.info(f"24/7 Scanner thread active. Scan cadence: every {interval}s.")

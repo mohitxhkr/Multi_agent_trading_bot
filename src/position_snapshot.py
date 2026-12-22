@@ -106,23 +106,17 @@ def trailing_summary(manager, pos):
     unavailable = "🛡️ Trailing status unverified"
     if not manager or not entry:
         return unavailable
-    fixed = getattr(manager, "demo_brackets", {})
-    scalp = fixed.get(symbol) if isinstance(fixed, dict) else None
-    if (scalp and len(scalp) >= 5 and scalp[0] == entry and scalp[2] == sign
-            and scalp[4] == abs(size) and 0 <= time.monotonic()-scalp[1] < 20):
-        risk, source = positive(scalp[3]), "SC29 entry bracket"
-    else:
-        states = getattr(manager, "state", {})
-        state = states.get(symbol) if isinstance(states, dict) else None
-        if (not state or state.get("side") != ("buy" if sign == 1 else "sell")
-                or state.get("entry_price") != entry or state.get("contracts") != abs(size)):
-            return unavailable
-        risk = positive(state.get("risk_per_unit"))
-        source = state.get("risk_source", "registered entry")
-        if not risk:
-            return "⚠️ Trailing paused · original risk unavailable"
-        if not 0 <= time.time()-state.get("last_trailing_check", 0) < 60:
-            return unavailable
+    states = getattr(manager, "state", {})
+    state = states.get(symbol) if isinstance(states, dict) else None
+    if (not state or state.get("side") != ("buy" if sign == 1 else "sell")
+            or state.get("entry_price") != entry or state.get("contracts") != abs(size)):
+        return unavailable
+    risk = positive(state.get("risk_per_unit"))
+    source = state.get("risk_source", "registered entry")
+    if not risk:
+        return "⚠️ Trailing paused · original risk unavailable"
+    if not 0 <= time.time()-state.get("last_trailing_check", 0) < 60:
+        return unavailable
     if not risk:
         return unavailable
     return f"🛡️ {source} · 1R ${risk:,.2f} · +1.2R at ${entry+sign*1.2*risk:,.2f}"

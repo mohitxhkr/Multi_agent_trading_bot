@@ -47,16 +47,28 @@ class SystemConfig(BaseModel):
     # 2. Hard Risk Limits (Non-Negotiable Absolute Ceilings)
     # -------------------------------------------------------------------------
     max_risk_per_trade_pct: float = Field(
-        default_factory=lambda: float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.02")),
+        default_factory=lambda: float(os.getenv("MAX_RISK_PER_TRADE_PCT", "0.05")),
         ge=0.001,
         le=0.10,
-        description="Max percentage of total equity risked on a single trade (0.1% to 10.0%, default 2.0%)"
+        description="Max percentage of total equity risked on a single trade (0.1% to 10.0%, default 5.0%)"
     )
     max_dollar_risk_per_trade: float = Field(
-        default_factory=lambda: float(os.getenv("MAX_DOLLAR_RISK_PER_TRADE", "25.00")),
+        default_factory=lambda: float(os.getenv("MAX_DOLLAR_RISK_PER_TRADE", "50.00")),
         ge=0.50,
         le=500.0,
         description="Absolute hard dollar cap on any single trade loss"
+    )
+    capital_alloc_min_pct: float = Field(
+        default_factory=lambda: float(os.getenv("CAPITAL_ALLOC_MIN_PCT", "0.10")),
+        ge=0.01,
+        le=0.50,
+        description="Target minimum margin allocation per trade as a fraction of total capital (default: 10%)"
+    )
+    capital_alloc_max_pct: float = Field(
+        default_factory=lambda: float(os.getenv("CAPITAL_ALLOC_MAX_PCT", "0.20")),
+        ge=0.05,
+        le=0.50,
+        description="Maximum margin allocation per trade as a fraction of total capital (default: 20%)"
     )
     max_daily_drawdown_pct: float = Field(
         default_factory=lambda: float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", "0.03")),

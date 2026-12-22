@@ -7,7 +7,6 @@ from src.telegram_bot import TelegramConfirmationBot
 from src.telegram_subscriber_manager import TelegramSubscriberManager
 from tests.candle_fixtures import trend_snapshot
 from tests.test_regular_demo_policy import demo, proposal
-from paper_scalp.test_alerts import case
 from paper_scalp import alerts, demo as scalp
 
 
@@ -51,29 +50,6 @@ def test_regular_full_after_market_checks(monkeypatch):
     o.telegram_bot.portfolio_signal.assert_called_once()
     o.telegram_bot.request_trade_confirmation.assert_not_called()
     client.get_wallet_balances.assert_not_called()
-
-
-def test_full_scalp_no_approval(case,monkeypatch):
-    o,t=case
-    end=t["signal_end"]
-    o.client.get_positions.return_value=dict(success=True,result=[dict(product_symbol=s,size=1) for s in ("BTCUSD","ETHUSD")])
-    monkeypatch.setattr(alerts,"signal",lambda *args:dict(kind="regime_short",sign=-1,signal=end,sideways=True,atr=100))
-    monkeypatch.setattr(alerts,"candles",lambda *args:dict(c=[47000],v=[5]))
-    monkeypatch.setattr(alerts,"delayed_limit",lambda *args:47010)
-    monkeypatch.setattr(alerts.time,"time",lambda:end+65)
-    monkeypatch.setattr(scalp,"market_checks",Mock())
-    monkeypatch.setattr(alerts,"qualify",Mock())
-    with pytest.raises(scalp.Blocked,match="read-only"):
-        alerts.candidate(o,"BTCUSD",end)
-    alerts.qualify.assert_called_once()
-    scalp.market_checks.assert_called_once()
-    o.telegram_bot.portfolio_signal.assert_called_once()
-    o.client.set_leverage.assert_not_called()
-    o.time_machine.simulate_demo_scalp.return_value=dict(passed=False)
-    alerts.qualify.side_effect=scalp.Blocked("TIME_MACHINE_VETO")
-    with pytest.raises(scalp.Blocked,match="TIME_MACHINE_VETO"):
-        alerts.candidate(o,"BTCUSD",end)
-    o.telegram_bot.portfolio_signal.assert_called_once()
 
 
 @pytest.mark.parametrize("raw", ["456", "TELEGRAM_SUBSCRIBER_CHAT_IDS=456", '["456","456"]'])

@@ -512,13 +512,12 @@ class TelegramConfirmationBot:
         strategy = re.sub(r"_\d+(?:\.\d+)?pts$", "", strategy).removeprefix("Institutional_")
         score = spec.get("score")
         setup = safe(strategy.replace("_"," "))
-        scalp = "scalp_history" in spec
-        adding = spec.get("is_scale_in") or (scalp and spec.get("parent"))
+        adding = bool(spec.get("is_scale_in"))
         title = ("🔥 <b>[SCALE-IN: ADDING TO WINNER]</b>" if owner and adding else
                  "🎯 <b>[NEW TRADE PROPOSAL]</b>" if owner else "📢 <b>[TRADE SIGNAL PROPOSAL]</b>")
         direction = "🟢 LONG" if side == "LONG" else "🔴 SHORT"
         divider = "━━━━━━━━━━━━━━━━━━━━━━"
-        profile = "29-minute scalp" if scalp else "Regular"
+        profile = "Regular"
         readonly = not owner and spec.get("portfolio_full")
         if readonly:
             title = "📢 <b>READ-ONLY SIGNAL</b>\n<b>Portfolio full — no paper order placed.</b>"
@@ -535,8 +534,6 @@ class TelegramConfirmationBot:
         if trend:
             icons = {"BULLISH": "↗", "BEARISH": "↘", "NEUTRAL": "→"}
             frames = [f"{tf} {icons.get(trend.get(tf), '—')}" for tf in ("15m", "1h", "4h")]
-            if scalp:
-                frames.insert(0, "5m range" if spec.get("sideways") else "5m up" if side=="LONG" else "5m down")
             lines.append("📈 " + " · ".join(frames))
         assessment = spec.get("entry_quality")
         if assessment and assessment.get("rank") is not None:
@@ -568,8 +565,6 @@ class TelegramConfirmationBot:
             if spec.get("required_margin_usd") is not None:
                 size += f" · margin ${float(spec['required_margin_usd']):,.2f}"
             lines.extend([divider, "💼 <b>Order Size:</b> " + size])
-            if scalp and spec.get("contract_value"):
-                risk = qty * float(spec["contract_value"]) * abs(entry-sl)
             mult = float(spec.get("conviction_multiplier") or 1)
             if mult>1:
                 lines.append(f"Size multiplier · {mult:.2f}x")
@@ -579,7 +574,7 @@ class TelegramConfirmationBot:
 
         if owner and risk is not None:
             label = "Added risk" if adding else "Risk"
-            lines.append(f"💵 <b>{label}:</b> ${float(risk):,.2f} USD" + (" before costs" if scalp else " estimated"))
+            lines.append(f"💵 <b>{label}:</b> ${float(risk):,.2f} USD estimated")
             if spec.get("contract_value") and qty:
                 gross = qty * float(spec["contract_value"]) * abs(tp-entry)
                 lines.append(f"💰 <b>Gross Reward:</b> ${gross:,.2f} USD")
@@ -602,15 +597,9 @@ class TelegramConfirmationBot:
             for prefix, val in extra:
                 if val:
                     lines.append(f"{prefix}<i>{safe(val, 140)}</i>")
-        if owner or scalp:
+        if owner:
             lines.append("")
-        if scalp and not readonly:
-            lines.append("🛡️ <b>Automatic trailing</b> · starts at +1.2R")
-            if not owner:
-                lines.append("Exit 29 minutes from original fill")
-                lines.append("➕ Scale-in · original deadline applies" if spec.get("parent") else "⏱ Post-only limit")
-                lines.append("Valid until " + safe(spec.get("approve_by", "expiry")) + " · proposal only")
-        elif owner and not spec.get("is_scale_in") and entry > 0 and abs(entry-sl) > 0:
+        if owner and not spec.get("is_scale_in") and entry > 0 and abs(entry-sl) > 0:
             from src.trade_policy import trailing_levels, reserved_cost
             volatile = bool(spec.get("is_high_volatility"))
             if rr > 1.2:
@@ -630,15 +619,6 @@ class TelegramConfirmationBot:
         if owner:
             lines.extend(["🎯 Initial TP · may advance near each target",
                           "🛡️ Move → SL · 2R → 1R · 3R → 2R · 4R → 3R · 5R → 4R · …"])
-        if owner and scalp:
-            if spec.get("parent"):
-                lines.extend([f"➕ IOC {side.lower()} · parent {safe(spec['parent']['cid'])} · taker fee possible",
-                              "🛡️ Tighten stop before adding. Tighter stop remains even if unfilled.",
-                              f"⏱ Original exit {safe(spec['exit_at'])}. Close if protection fails."])
-            else:
-                lines.extend([f"⏱ Post-only {side.lower()} · cancel unfilled · {safe(spec['cancel_at'])}",
-                              "🛡️ Confirm authorizes leverage, bracket entry and reduce-only exit "
-                              "if protection fails or 29 minutes elapse from the fill minute."])
         zones = self._zone_lines(spec)
         if zones:
             lines.extend([divider, "🌐 <b>Live market zones</b>", *zones])
@@ -658,16 +638,12 @@ class TelegramConfirmationBot:
                     text += f"\n{asset} Sentiment: {safe(local['sentiment'])}"
                 lines.append(text)
 
-        lines.extend([divider, section(spec, scalp=scalp), divider])
+        lines.extend([divider, section(spec, scalp=False), divider])
         if owner:
             if spec.get("trade_id"):
                 lines.append("ID · <code>"+safe(spec["trade_id"],40)+"</code>")
-            if scalp or signal:
-                lines.append("<i>Execution · Delta India testnet</i>" if scalp else "<i>Execution · TESTNET ORDER</i>")
-            if scalp:
-                deadline = safe(spec["approve_by"])
-                lines.append("⌛ Expired" if deadline == "expired" else f"⏳ Approve before {deadline}.")
-                return "\n".join(lines)
+            if signal:
+                lines.append("<i>Execution · TESTNET ORDER</i>")
             expiry = f"{seconds//60}m" if seconds%60 == 0 else f"{seconds}s"
             lines.append(f"<i>Tap below to approve or decline · {expiry}</i>")
         else:
@@ -869,9 +845,9 @@ class TelegramConfirmationBot:
                     if price_drift_pct > self.max_price_drift_pct:
                         self.answer_callback(cb_id, f"⚠️ Aborted: Price drifted {price_drift_pct:.2f}%!")
                         self._record_approval_audit(trade_id, user_info, "ABORTED_PRICE_DRIFT", f"Price drifted {price_drift_pct:.2f}%", trade_spec)
-                        drift_sub = f"🛑 <b>ABORTED: PRICE DRIFTED ({price_drift_pct:.2f}% shift).</b>\n<i>Mark moved to ${cur_mark:.4f} while awaiting confirmation. Capital protected.</i>"
+                        drift_sub = f"🛑 <b>ABORTED: PRICE DRIFTED ({price_drift_pct:.2f}% shift).</b>\n<i>Mark moved to ${cur_mark:,.2f} while awaiting confirmation. Capital protected.</i>"
                         if re.search(prompt_pattern, proposal_text):
-                            drift_text = re.sub(prompt_pattern, drift_sub, proposal_text)
+                            drift_text = re.sub(prompt_pattern, lambda _: drift_sub, proposal_text)
                         else:
                             drift_text = proposal_text + f"\n\n{drift_sub}"
                         _edit(msg_id, drift_text, {"inline_keyboard": []})
@@ -1185,24 +1161,27 @@ class TelegramConfirmationBot:
         if not msg_id or not base_text:
             return False
 
+        import html
         import re
         prompt_pattern = r"<i>Tap below to approve or decline.*?</i>"
         executing_pattern = r"⚡ <b>CONFIRMED BY AUTHORIZED USER! EXECUTING ON DELTA EXCHANGE...</b>"
+        detail_safe = html.escape(str(detail or ""))
+        status_safe = html.escape(str(status or ""))
 
         if status == "EXECUTED":
-            status_text = f"✅ <b>ORDER EXECUTED ON DELTA EXCHANGE!</b>\n<i>{detail}</i>"
+            status_text = f"✅ <b>ORDER EXECUTED ON DELTA EXCHANGE!</b>\n<i>{detail_safe}</i>"
         elif status == "BLOCKED":
-            status_text = f"🛑 <b>EXECUTION BLOCKED BY SAFETY GATE:</b>\n<code>{detail}</code>\n<i>Capital protected.</i>"
+            status_text = f"🛑 <b>EXECUTION BLOCKED BY SAFETY GATE:</b>\n<code>{detail_safe}</code>\n<i>Capital protected.</i>"
         elif status in ["FAILED", "ERROR"]:
-            status_text = f"🛑 <b>EXECUTION FAILED ON DELTA EXCHANGE:</b>\n<code>{detail}</code>\n<i>Capital protected.</i>"
+            status_text = f"🛑 <b>EXECUTION FAILED ON DELTA EXCHANGE:</b>\n<code>{detail_safe}</code>\n<i>Capital protected.</i>"
         else:
-            status_text = f"ℹ️ <b>STATUS: {status}</b>\n<i>{detail}</i>"
+            status_text = f"ℹ️ <b>STATUS: {status_safe}</b>\n<i>{detail_safe}</i>"
 
         new_text = base_text
         if re.search(executing_pattern, new_text):
-            new_text = re.sub(executing_pattern, status_text, new_text)
+            new_text = re.sub(executing_pattern, lambda _: status_text, new_text)
         elif re.search(prompt_pattern, new_text):
-            new_text = re.sub(prompt_pattern, status_text, new_text)
+            new_text = re.sub(prompt_pattern, lambda _: status_text, new_text)
         else:
             new_text = new_text + "\n\n" + status_text
 
@@ -1393,9 +1372,7 @@ class TelegramConfirmationBot:
                 is_admin = self._is_user_authorized(from_user, chat_id=cb_chat_id)
 
                 if cb_data.startswith("sc29:"):
-                    handler = getattr(self, "demo_scalp_callback", None)
-                    answer = handler(cb) if handler and is_admin else "Expired or unauthorized"
-                    self.answer_callback(cb_id, answer)
+                    self.answer_callback(cb_id, "SC29 scalp has been disabled. Use regular /trade proposals.")
                     continue
 
                 if cb_data.startswith("confirm_") or cb_data.startswith("reject_"):
@@ -1467,26 +1444,28 @@ class TelegramConfirmationBot:
                             try:
                                 res = orch.propose_on_demand_trade(symbol=target_sym, chat_id=cb_chat_id)
                                 if res and not res.get("notified"):
+                                    import html
                                     if res.get("status") == "REJECTED":
                                         self.send_message(
                                             f"🛡️ <b>[TRADE PROPOSAL VETOED BY RISK CONTROLLER]</b>\n"
                                             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                                            f"• <b>Target Symbol:</b> <code>{target_sym}</code>\n"
+                                            f"• <b>Target Symbol:</b> <code>{html.escape(str(target_sym))}</code>\n"
                                             f"• <b>Evaluation:</b> 🛑 <b>REJECTED IN BACKGROUND</b>\n"
-                                            f"• <b>Veto Reason:</b> <code>{res.get('reason', 'Risk parameters exceeded')}</code>\n"
-                                            f"• <b>Protection Code:</b> <code>{res.get('code', 'RISK_VETO')}</code>\n"
+                                            f"• <b>Veto Reason:</b> <code>{html.escape(str(res.get('reason', 'Risk parameters exceeded')))}</code>\n"
+                                            f"• <b>Protection Code:</b> <code>{html.escape(str(res.get('code', 'RISK_VETO')))}</code>\n"
                                             f"━━━━━━━━━━━━━━━━━━━━━━\n"
                                             f"💡 <i>Capital protected. Zero risk incurred.</i>",
                                             chat_id=cb_chat_id
                                         )
                                     elif res.get("status") == "FAILED":
                                         self.send_message(
-                                            f"⚠️ <b>Trade Evaluation Failed:</b>\n<code>{res.get('reason') or res.get('error')}</code>",
+                                            f"⚠️ <b>Trade Evaluation Failed:</b>\n<code>{html.escape(str(res.get('reason') or res.get('error')))}</code>",
                                             chat_id=cb_chat_id
                                         )
                             except Exception as we:
+                                import html
                                 logger.error(f"Error in trade worker thread: {we}", exc_info=True)
-                                self.send_message(f"⚠️ Error evaluating {target_sym}: {we}", chat_id=cb_chat_id)
+                                self.send_message(f"⚠️ Error evaluating {html.escape(str(target_sym))}: {html.escape(str(we))}", chat_id=cb_chat_id)
 
                         threading.Thread(target=_trade_worker, daemon=True).start()
                     else:
@@ -1590,11 +1569,12 @@ class TelegramConfirmationBot:
                     status_lines.append("New proposals paused until the account can be verified.")
                 status_lines.append(orchestrator.system_monitor.scan_summary())
 
+                import html
                 if active_pos:
                     status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
                     status_lines.append("📊 <b>ACTIVE RUNNING POSITION:</b>")
                     for p in active_pos:
-                        sym = p.get("product_symbol") or p.get("symbol")
+                        sym = html.escape(str(p.get("product_symbol") or p.get("symbol") or ""))
                         raw_size = float(p["size"])
                         dir_tag = "🟢 LONG" if raw_size > 0 else "🔴 SHORT"
                         ent = float(p.get("entry_price", 0))
@@ -1602,7 +1582,7 @@ class TelegramConfirmationBot:
                         pnl = float(p.get("unrealized_pnl", 0))
                         pnl_str = f"+${pnl:.2f}" if pnl >= 0 else f"-${abs(pnl):.2f}"
                         status_lines.append(f"• <b>{sym} {dir_tag}:</b> {abs(raw_size):,} contracts")
-                        status_lines.append(f"  Entry: <code>${ent:.5f}</code> | Mark: <code>${mark:.5f}</code> | PnL: <b>{pnl_str}</b>")
+                        status_lines.append(f"  Entry: <code>${ent:,.2f}</code> | Mark: <code>${mark:,.2f}</code> | PnL: <b>{pnl_str}</b>")
 
                 status_lines.append("━━━━━━━━━━━━━━━━━━━━━━")
                 status_lines.append("⚡ <i>Type /positions for active trades, /trade to propose, or /levels for chart.</i>")
@@ -1612,7 +1592,7 @@ class TelegramConfirmationBot:
 
         elif cmd in ["/scan", "/market"]:
             # Route to breakout levels which gives clear, structured market plans and candlestick chart
-            self._handle_command("/levels", orchestrator, full_text="/levels", chat_id=target_chat)
+            self._handle_command("/levels", orchestrator, full_text="/levels", chat_id=target_chat, is_admin=is_admin)
 
         elif cmd in ["/positions", "/pos", "/portfolio", "/openpositions"]:
             if not is_admin:
@@ -1652,10 +1632,12 @@ class TelegramConfirmationBot:
                         pnl = float(p.get("unrealized_pnl", 0))
 
                         # Look up active bracket SL and TP orders
+                        import html
                         pid = p.get("product_id")
                         sl_price = tp_price = "None" if orders_known else "Unknown"
                         from src.stop_verification import stop_issue
                         stop_warning = "missing or unknown stop"
+                        matched_stop = False
                         for o in open_orders:
                             same = (str(o.get("product_id")) == str(pid) if pid and o.get("product_id")
                                     else (o.get("product_symbol") or o.get("symbol")) == sym)
@@ -1666,7 +1648,10 @@ class TelegramConfirmationBot:
                             qty = o.get("size") if qty is None else qty
                             coverage = f" · {abs(float(qty)):g}/{contracts:g}" if qty is not None else ""
                             if s_type == "stop_loss_order" and o.get("stop_price"):
-                                stop_warning = stop_issue(o, sym, pid, raw_size, mark)
+                                issue = stop_issue(o, sym, pid, raw_size, mark)
+                                if not matched_stop or issue is not None:
+                                    stop_warning = issue
+                                matched_stop = True
                                 sl_price = f"${float(o['stop_price']):,.2f}{coverage}"
                             elif s_type == "take_profit_order" and (o.get("stop_price") or o.get("limit_price")):
                                 tp_price = f"${float(o.get('stop_price') or o['limit_price']):,.2f}{coverage}"
@@ -1676,13 +1661,13 @@ class TelegramConfirmationBot:
                         if margin:
                             pnl_badge += f" ({pnl/margin:+.2%})"
 
-                        lines.append(f"• <b>{sym}</b> {dir_str}")
-                        lines.append(f"  ↳ Contracts: <b>{contracts:,}</b> ({details})")
-                        lines.append(f"  ↳ Entry: <code>${ent:.5f}</code> | Current Mark: <code>${mark:.5f}</code>")
+                        lines.append(f"• <b>{html.escape(str(sym))}</b> {dir_str}")
+                        lines.append(f"  ↳ Contracts: <b>{contracts:,}</b> ({html.escape(str(details))})")
+                        lines.append(f"  ↳ Entry: <code>${ent:,.2f}</code> | Current Mark: <code>${mark:,.2f}</code>")
                         lines.append(f"  ↳ Stop Loss: <code>{sl_price}</code> | Take Profit: <code>{tp_price}</code>")
                         lines.append(f"  ↳ Unrealized PnL: <b>{pnl_badge}</b>")
                         if stop_warning:
-                            lines.append(f"\U0001f6a8 <b>Protection unverified</b> - {stop_warning}. Check Delta now.")
+                            lines.append(f"\U0001f6a8 <b>Protection unverified</b> - {html.escape(str(stop_warning))}. Check Delta now.")
                         lines.append(trailing_summary(getattr(orchestrator, "trailing_stop_manager", None), p))
                         lines.append("")
                     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
@@ -1815,25 +1800,29 @@ class TelegramConfirmationBot:
                         elif code == "USER_REJECTED_OR_EXPIRED" or status == "TIMEOUT":
                             pass
                         elif status == "REJECTED":
+                            import html
                             reply(
                                 f"🛡️ <b>[TRADE PROPOSAL VETOED BY RISK CONTROLLER]</b>\n"
                                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                                f"• <b>Target Symbol:</b> <code>{target_sym or 'Universe'}</code>\n"
+                                f"• <b>Target Symbol:</b> <code>{html.escape(str(target_sym or 'Universe'))}</code>\n"
                                 f"• <b>Evaluation:</b> 🛑 <b>REJECTED IN BACKGROUND</b>\n"
-                                f"• <b>Veto Reason:</b> <code>{res.get('reason', 'Safety criteria failed')}</code>\n"
-                                f"• <b>Protection Code:</b> <code>{code or 'RISK_VETO'}</code>\n"
+                                f"• <b>Veto Reason:</b> <code>{html.escape(str(res.get('reason', 'Safety criteria failed')))}</code>\n"
+                                f"• <b>Protection Code:</b> <code>{html.escape(str(code or 'RISK_VETO'))}</code>\n"
                                 f"━━━━━━━━━━━━━━━━━━━━━━\n"
                                 f"💡 <i>Capital protected. Proposal withheld. Zero risk incurred.</i>"
                             )
                         elif status == "FAILED":
-                            reply(f"⚠️ <b>Trade Generation Failed:</b> <code>{res.get('error', res.get('reason', 'Exchange error'))}</code>")
+                            import html
+                            reply(f"⚠️ <b>Trade Generation Failed:</b> <code>{html.escape(str(res.get('error', res.get('reason', 'Exchange error'))))}</code>")
                         else:
-                            reply(f"ℹ️ <b>Trade Search Result:</b> <code>{res.get('reason', res.get('code', 'No setup available this cycle.'))}</code>")
+                            import html
+                            reply(f"ℹ️ <b>Trade Search Result:</b> <code>{html.escape(str(res.get('reason', res.get('code', 'No setup available this cycle.'))))}</code>")
                     else:
                         reply("⚠️ Orchestrator does not support on-demand trade generator.")
                 except Exception as te:
+                    import html
                     logger.error(f"Error in on-demand trade worker: {te}", exc_info=True)
-                    reply(f"⚠️ Error evaluating trade on {target_sym or 'universe'}: {te}")
+                    reply(f"⚠️ Error evaluating trade on {html.escape(str(target_sym or 'universe'))}: {html.escape(str(te))}")
 
             threading.Thread(target=_async_trade_task, daemon=True).start()
 
@@ -1926,7 +1915,8 @@ class TelegramConfirmationBot:
             try:
                 orders_res = client.get_open_orders()
                 if not orders_res.get("success"):
-                    err = orders_res.get("error", "Failed to query Delta orders")
+                    import html
+                    err = html.escape(str(orders_res.get("error", "Failed to query Delta orders")))
                     reply(f"⚠️ <b>Could not fetch orders from Delta Exchange:</b>\n<code>{err}</code>")
                     return
 
@@ -1934,14 +1924,15 @@ class TelegramConfirmationBot:
                 if not open_orders:
                     reply("📋 <b>No pending orders on orderbook.</b>")
                 else:
+                    import html
                     lines = ["📋 <b>[PENDING ORDERS ON DELTA EXCHANGE]</b>", "━━━━━━━━━━━━━━━━━━━━━━"]
                     for o in open_orders:
-                        oid = o.get("id")
-                        sym = o.get("product_symbol")
-                        side = o.get("side", "").upper()
-                        sz = o.get("size")
+                        oid = html.escape(str(o.get("id")))
+                        sym = html.escape(str(o.get("product_symbol") or ""))
+                        side = html.escape(str(o.get("side") or "").upper())
+                        sz = html.escape(str(o.get("size")))
                         lp = float(o.get("limit_price") or 0)
-                        lines.append(f"• <b>#{oid}</b>: <b>{sym} {side}</b> | {sz} contracts @ <code>${lp:,.4f}</code>")
+                        lines.append(f"• <b>#{oid}</b>: <b>{sym} {side}</b> | {sz} contracts @ <code>${lp:,.2f}</code>")
                     lines.append("━━━━━━━━━━━━━━━━━━━━━━")
                     lines.append("⚡ <i>Orders execute automatically when limit price is filled.</i>")
                     reply("\n".join(lines))
@@ -2362,8 +2353,10 @@ class TelegramConfirmationBot:
                           self.subscriber_manager.get_active_subscribers(topic="levels")} - {str(self.chat_id), ""}
             delivery = getattr(self, "_last_signal_delivery", "No signal broadcast since restart")
             from src.telegram_subscriber_manager import subscriber_setting
+            import html
             raw, source = subscriber_setting()
-            env_enabled = source if raw or source == "unavailable" else "empty"
+            env_enabled = html.escape(str(source if raw or source == "unavailable" else "empty"))
+            delivery = html.escape(str(delivery))
             subs = self.subscriber_manager.load_subscribers()
             lines = [
                 "👥 <b>[DELTA AI SUBSCRIBER ANALYTICS]</b>",
@@ -2381,8 +2374,8 @@ class TelegramConfirmationBot:
             for s in list(subs.values())[:10]:
                 status_icon = "🟢" if s.get("active", True) else "⚪"
                 role_tag = "👑 Admin" if s.get("role") == "admin" else "👤 Guest"
-                uname = f"@{s.get('username')}" if s.get("username") else s.get("name", "User")
-                lines.append(f"{status_icon} <code>{s.get('chat_id')}</code> ({uname}) · {role_tag}")
+                uname = html.escape(str(f"@{s.get('username')}" if s.get("username") else s.get("name", "User")))
+                lines.append(f"{status_icon} <code>{html.escape(str(s.get('chat_id')))}</code> ({uname}) · {role_tag}")
             reply("\n".join(lines))
 
         elif cmd in ["/broadcast_levels", "/broadcastlevels"]:
@@ -2436,7 +2429,7 @@ class TelegramConfirmationBot:
                     "• <code>/sample</code> — Test interactive confirmation proposal card\n"
                     "• <code>/help</code> — Show this command manual\n"
                     "━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "🎯 <b>Primary Assets:</b> BTC, ETH, SOL\n"
+                    "🎯 <b>Primary Assets:</b> BTC, ETH (Regular trades &amp; scalps)\n"
                     "🛡️ <b>Capital Safety:</b> Zero trades execute without your explicit button confirmation."
                 )
             else:

@@ -114,7 +114,7 @@ def test_volatility_belongs_to_asset_not_portfolio(tmp_path,monkeypatch):
 def test_range_and_trend_learning_do_not_share_breakout_key():
     engine = AdaptiveLearningEngine.__new__(AdaptiveLearningEngine)
     assert len({engine._derive_pattern_key("ETHUSD","sell",s,{})
-                for s in ("SC29 range","SC29 trend","Breakout")}) == 3
+                for s in ("SSL_SWEEP","BSL_SWEEP","EMA_PULLBACK","Breakout")}) == 4
 
 
 def test_failed_break_cannot_reach_sizing():

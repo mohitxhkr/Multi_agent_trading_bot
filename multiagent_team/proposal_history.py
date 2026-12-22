@@ -46,7 +46,7 @@ def snapshot(symbol, scalp, end):
 def warm():
     while True:
         end = int(time.time())//DAY*DAY
-        for scalp in (False,True):
+        for scalp in (False,):
             for symbol in ENTRY_SYMBOLS:
                 key = (symbol,scalp)
                 if _snapshots.get(key,(None,))[0] == end:

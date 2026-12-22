@@ -235,9 +235,9 @@ class TelegramConfirmationBot:
             logger.error(f"Telegram network error: {e}")
             return None
 
-    def send_alert(self, text: str, chat_id: Optional[str] = None) -> bool:
+    def send_alert(self, text: str, chat_id: Optional[str] = None, parse_mode: str = "HTML") -> bool:
         """Alias for send_message to ensure compatibility with emergency alerts."""
-        return bool(self.send_message(text, parse_mode="Markdown", chat_id=chat_id))
+        return bool(self.send_message(text, parse_mode=parse_mode, chat_id=chat_id))
 
     def send_photo(
         self,
@@ -338,6 +338,34 @@ class TelegramConfirmationBot:
                 successful_sends += 1
         return successful_sends
 
+    def remove_inline_buttons(
+        self,
+        message_id: Optional[int],
+        chat_id: Optional[str] = None
+    ) -> bool:
+        """Remove inline keyboard buttons from an existing Telegram message."""
+        if not self.is_configured or not message_id:
+            return False
+        target_chat = chat_id or getattr(self, "_active_command_chat_id", None) or self.chat_id
+        try:
+            url = f"{self.base_url}/editMessageReplyMarkup"
+            payload: Dict[str, Any] = {
+                "chat_id": target_chat,
+                "message_id": message_id,
+                "reply_markup": {"inline_keyboard": []},
+            }
+            data = telegram_request(url, json=payload)
+            if data.get("ok"):
+                return True
+            desc = str(data.get("description") or "")
+            if "message is not modified" in desc.lower():
+                return True
+            logger.warning("Telegram editMessageReplyMarkup failed (msg=%s): %s", message_id, desc)
+            return False
+        except Exception as e:
+            logger.error(f"Telegram editMessageReplyMarkup error: {e}")
+            return False
+
     def edit_message_text(
         self,
         message_id: int,
@@ -345,26 +373,35 @@ class TelegramConfirmationBot:
         reply_markup: Optional[Dict[str, Any]] = None,
         chat_id: Optional[str] = None
     ) -> bool:
-        """Edit an existing Telegram message."""
+        """Edit an existing Telegram message, clearing buttons even if text edit fails."""
         if not self.is_configured:
             return False
 
         target_chat = chat_id or getattr(self, "_active_command_chat_id", None) or self.chat_id
+        clear_buttons = isinstance(reply_markup, dict) and reply_markup.get("inline_keyboard") == []
         try:
             url = f"{self.base_url}/editMessageText"
             payload: Dict[str, Any] = {
                 "chat_id": target_chat,
                 "message_id": message_id,
-                "text": text,
+                "text": str(text)[:4090],
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True
             }
             if reply_markup is not None:
                 payload["reply_markup"] = reply_markup
 
-            return telegram_request(url, json=payload).get("ok", False)
+            data = telegram_request(url, json=payload)
+            if data.get("ok"):
+                return True
+            logger.warning("Telegram editMessageText failed (msg=%s): %s", message_id, data.get("description"))
+            if clear_buttons:
+                self.remove_inline_buttons(message_id, chat_id=target_chat)
+            return False
         except Exception as e:
             logger.error(f"Telegram editMessage error: {e}")
+            if clear_buttons:
+                self.remove_inline_buttons(message_id, chat_id=target_chat)
             return False
 
     def answer_callback(self, callback_query_id: str, text: str, show_alert: bool = False) -> bool:
@@ -756,6 +793,8 @@ class TelegramConfirmationBot:
 
         info = self._active_trade_confirmations.get(trade_id)
         if not info:
+            if message_id:
+                self.remove_inline_buttons(message_id, chat_id=chat_id or self.chat_id)
             if trade_id in self._confirmed_trade_ids:
                 self.answer_callback(cb_id, "⚠️ This trade has already been confirmed and executed.")
             else:
@@ -1395,6 +1434,7 @@ class TelegramConfirmationBot:
                         # pyrefly: ignore[unexpected-keyword]
                         self.answer_callback(cb_id, "⛔ Security Veto: Emergency closeall is restricted to the administrator.", show_alert=True)
                         continue
+                    self.remove_inline_buttons(cb.get("message", {}).get("message_id"), chat_id=cb_chat_id)
                     self.answer_callback(cb_id, "🚨 Flattening all positions now...")
                     orch = orchestrator or getattr(self, "_active_orchestrator", None)
                     if orch:
@@ -1413,14 +1453,17 @@ class TelegramConfirmationBot:
                         # pyrefly: ignore[unexpected-keyword]
                         self.answer_callback(cb_id, "⛔ Security Veto: Restricted to administrator.", show_alert=True)
                         continue
+                    self.remove_inline_buttons(cb.get("message", {}).get("message_id"), chat_id=cb_chat_id)
                     self.answer_callback(cb_id, "Cancelled.")
                     self.send_message("✅ Emergency close cancelled. Protective trailing stops remain active.", chat_id=cb_chat_id)
                     continue
                 elif cb_data.startswith("sample_confirm_"):
+                    self.remove_inline_buttons(cb.get("message", {}).get("message_id"), chat_id=cb_chat_id)
                     self.answer_callback(cb_id, "✅ Sample trade proposal approved (Demo Mode).")
                     self.send_message("✅ <b>[SAMPLE PROPOSAL CONFIRMED]</b>\n<i>Demonstration successful. In live trading, this triggers pre-execution safety validation and bracket order submission on Delta Exchange.</i>", chat_id=cb_chat_id)
                     continue
                 elif cb_data.startswith("sample_reject_"):
+                    self.remove_inline_buttons(cb.get("message", {}).get("message_id"), chat_id=cb_chat_id)
                     self.answer_callback(cb_id, "❌ Sample trade proposal declined (Demo Mode).")
                     self.send_message("❌ <b>[SAMPLE PROPOSAL DECLINED]</b>\n<i>Demonstration successful. Capital remained 100% in cash USD.</i>", chat_id=cb_chat_id)
                     continue

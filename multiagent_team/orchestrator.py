@@ -1133,6 +1133,10 @@ class MultiAgentTradingOrchestrator:
             if attempt == 3 or time.monotonic() + 2 >= deadline:
                 break
             time.sleep(2)
+        logger.warning(
+            "LIMIT_NOT_REACHED %s %s approved=%s after %d IOC attempt(s)",
+            trade.get("symbol"), trade.get("side"), trade.get("entry_price"), ioc_attempts,
+        )
         return dict(passed=False, failure_code="LIMIT_NOT_REACHED",
                     reason="Approved limit unavailable within confirmation window. No order sent."), None
 

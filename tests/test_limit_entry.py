@@ -64,12 +64,36 @@ def test_never_chase_or_resubmit(setup):
     bot.client.place_bracket_order.assert_not_called()
     tick.update(ask=100,bid=100)
     row.update(unfilled_size=3,average_fill_price=None)
+    # Verified zero fill allows 1 bounded retry at the exact same approved price with a fresh client_order_id.
+    bot.client.place_bracket_order.side_effect = [
+        dict(success=True, result=dict(row, client_order_id="testcid")),
+        dict(success=True, result=dict(row, client_order_id="testcid_r1")),
+    ]
     gate,result = bot._submit_confirmed(trade)
     assert result["status"]=="UNFILLED" and not result["success"]
-    bot.client.place_bracket_order.assert_called_once()
+    assert bot.client.place_bracket_order.call_count == 2
+    first_call, second_call = bot.client.place_bracket_order.call_args_list
+    assert first_call.kwargs["limit_price"] == second_call.kwargs["limit_price"] == 100
+    assert first_call.kwargs["client_order_id"] == "testcid"
+    assert second_call.kwargs["client_order_id"] == "testcid_r1"
     bot.client.place_order.assert_not_called()
     bot.client.place_protective_stop.assert_not_called()
     bot.execution_agent.state_manager.save_position.assert_not_called()
+
+
+def test_verified_zero_fill_succeeds_on_bounded_retry(setup):
+    bot,trade,tick,row = setup
+    tick.update(ask=100,bid=100)
+    unfilled = dict(row, client_order_id="testcid", unfilled_size=3, average_fill_price=None)
+    filled = dict(row, client_order_id="testcid_r1", unfilled_size=0, average_fill_price=100)
+    bot.client.place_bracket_order.side_effect = [
+        dict(success=True, result=unfilled),
+        dict(success=True, result=filled),
+    ]
+    gate,result = bot._submit_confirmed(trade)
+    assert gate["passed"] and result["success"] and result["contracts"] == 3
+    assert bot.client.place_bracket_order.call_count == 2
+    assert bot.client.place_bracket_order.call_args_list[1].kwargs["limit_price"] == 100
 
 
 def test_timeout_unknown_fill_no_market_fallback(setup):

@@ -1093,7 +1093,12 @@ class MultiAgentTradingOrchestrator:
     def _submit_confirmed(self, trade):
         # Keep the limit local until marketable. No resting regular order can
         # survive a restart, expiry or halt. Recheck the full gate after waiting.
+        # Allow 1 bounded retry ONLY on a verified zero-fill IOC at the exact same
+        # approved price (with a fresh client_order_id). Never chase or retry UNKNOWN.
         deadline = time.monotonic() + 20
+        base_cid = str(trade.get("client_order_id") or "")
+        ioc_attempts = 0
+        max_ioc_attempts = 2
         for attempt in range(4):
             with ENTRY_LOCK:
                 if attempt and (time.monotonic() >= deadline or approval_expired(trade, time.time())):
@@ -1102,13 +1107,28 @@ class MultiAgentTradingOrchestrator:
                 if safety.get("passed"):
                     if attempt and time.monotonic() >= deadline:
                         break
+                    ioc_attempts += 1
                     result = self.execution_agent.execute_approved_trade(
-                        trade, order_type="limit_order", execution_token=safety.get("token"))
-                    if result and result.get("success") and result.get("contracts"):
+                        trade, order_type="limit_order", execution_token=safety.get("token")) or {}
+                    if result.get("success") and result.get("contracts"):
                         # IOC can partially fill. Monitor and report only the filled quantity.
                         trade["contracts"] = result["contracts"]
-                    return safety, result or {}
-                if safety.get("failure_code") != "LIMIT_WAIT":
+                        return safety, result
+                    if (result.get("status") == "UNFILLED"
+                            and ioc_attempts < max_ioc_attempts
+                            and attempt < 3
+                            and time.monotonic() + 1 < deadline
+                            and not approval_expired(trade, time.time())):
+                        new_cid = f"{base_cid[:24]}_r{ioc_attempts}" if base_cid else f"ioc_r{ioc_attempts}_{int(time.time())}"
+                        logger.info(
+                            "IOC verified zero fill for %s %s @ %s (attempt %d/%d); retrying with fresh cid=%s after safety recheck",
+                            trade.get("symbol"), trade.get("side"), trade.get("entry_price"),
+                            ioc_attempts, max_ioc_attempts, new_cid,
+                        )
+                        trade["client_order_id"] = new_cid
+                    else:
+                        return safety, result
+                elif safety.get("failure_code") != "LIMIT_WAIT":
                     return safety, None
             if attempt == 3 or time.monotonic() + 2 >= deadline:
                 break

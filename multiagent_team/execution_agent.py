@@ -29,6 +29,37 @@ class ExecutionAgent:
         self.state_manager = state_manager or StateManager()
         self.telegram = telegram or TelegramNotifier()
 
+    def _log_executable_book(self, symbol: str, side: str, entry_price: float, contracts: int) -> None:
+        """Log fresh execution-venue bid/ask and matching depth right before IOC submit."""
+        try:
+            res = self.client._request(
+                "GET",
+                f"/v2/l2orderbook/{symbol}",
+                params={"depth": 10},
+                authenticated=False,
+                base_url_override=getattr(self.client, "base_url", None),
+            )
+            book = res.get("result") if isinstance(res, dict) and res.get("success") is True else None
+            if not isinstance(book, dict):
+                logger.info("IOC book check %s %s approved=%.4f qty=%s book=unavailable", symbol, side, entry_price, contracts)
+                return
+            buys = book.get("buy") if isinstance(book.get("buy"), list) else []
+            sells = book.get("sell") if isinstance(book.get("sell"), list) else []
+            top_bid = float(buys[0]["price"]) if buys else 0.0
+            top_bid_qty = float(buys[0]["size"]) if buys else 0.0
+            top_ask = float(sells[0]["price"]) if sells else 0.0
+            top_ask_qty = float(sells[0]["size"]) if sells else 0.0
+            if side == "buy":
+                matching_qty = sum(float(r["size"]) for r in sells if float(r["price"]) <= entry_price + 1e-9)
+            else:
+                matching_qty = sum(float(r["size"]) for r in buys if float(r["price"]) >= entry_price - 1e-9)
+            logger.info(
+                "IOC book check %s %s approved=%.4f qty=%s bid=%.4f(%.2f) ask=%.4f(%.2f) matching_qty=%.2f",
+                symbol, side, entry_price, contracts, top_bid, top_bid_qty, top_ask, top_ask_qty, matching_qty,
+            )
+        except Exception as exc:
+            logger.debug("IOC book check skipped for %s (%s)", symbol, type(exc).__name__)
+
     def _ioc_fill(self, response, trade, cid):
         """Resolve a single submission by client ID. Never resubmit on ambiguity."""
         row = response.get("result") if response.get("success") else None
@@ -44,6 +75,11 @@ class ExecutionAgent:
                             or not left.is_integer() or not 0 <= left <= size):
                         break
                     if left == size:
+                        logger.warning(
+                            "IOC verified zero fill %s %s cid=%s approved=%.4f size=%s unfilled=%s state=%s",
+                            trade["symbol"], trade["side"], cid, float(trade["entry_price"]),
+                            size, left, row.get("state"),
+                        )
                         return dict(success=False, status="UNFILLED",
                                     error="Limit unfilled. No contracts entered.")
                     price = float(row.get("average_fill_price") or row.get("avg_fill_price"))
@@ -402,6 +438,8 @@ class ExecutionAgent:
             try:
                 if approval_expired(decision, time.time(), execution_token):
                     return {"success": False, "error": "Approval expired before submission"}
+                if ioc:
+                    self._log_executable_book(symbol, side, entry_price, contracts)
                 order_res = self.client.place_bracket_order(
                     symbol=symbol,
                     size=contracts,

@@ -26,9 +26,9 @@ services:
       - key: TELEGRAM_NOTIFICATIONS_ENABLED
         value: "true"
       - key: MAX_RISK_PER_TRADE_PCT
-        value: "0.01"
+        value: "0.05"
       - key: MAX_DOLLAR_RISK_PER_TRADE
-        value: "4.00"
+        value: "50.00"
       - key: MAX_DAILY_DRAWDOWN_PCT
         value: "0.03"
       - key: MAX_WEEKLY_DRAWDOWN_PCT
@@ -49,10 +49,10 @@ services:
         value: "25"
       - key: ALT_LEVERAGE
         value: "25"
-      - key: CAPITAL_ALLOCATION_MIN_PCT
-        value: "0.75"
-      - key: CAPITAL_ALLOCATION_MAX_PCT
-        value: "1.00"
+      - key: CAPITAL_ALLOC_MIN_PCT
+        value: "0.10"
+      - key: CAPITAL_ALLOC_MAX_PCT
+        value: "0.20"
       - key: PRIMARY_SYMBOLS
         value: "BTCUSD,ETHUSD"
       - key: DEFAULT_SYMBOLS
